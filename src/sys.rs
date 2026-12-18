@@ -615,7 +615,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     nat!(v, "svc:std.sys.Stdio.is_tty", |it, a, t| Ok(Value::Bool(unsafe { libc::isatty(fd_of(a, 0)?) } == 1)));
     nat!(v, "svc:std.sys.Stdio.read_in", |it, a, t| {
         let mut buf = vec![0u8; 65536];
-        let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        let n = crate::gil::blocking(|| unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) });
         if n < 0 {
             return Err(it.io_err(errno(), ""));
         }
@@ -918,7 +918,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     nat!(v, "svc:std.sys.Fs.read_some", |it, a, t| {
         let fd = fd_raw(it, arg(a, 0));
         let mut buf = vec![0u8; 65536];
-        let r = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        let r = crate::gil::blocking(|| unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) });
         if r < 0 {
             return Err(it.io_err(errno(), ""));
         }
@@ -945,7 +945,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
             "Unlock" => libc::LOCK_UN,
             _ => libc::LOCK_EX,
         };
-        if unsafe { libc::flock(fd, op) } != 0 {
+        if crate::gil::blocking(|| unsafe { libc::flock(fd, op) }) != 0 {
             return Err(it.io_err(errno(), ""));
         }
         Ok(Value::Unit)
@@ -1142,7 +1142,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         let fd = int(a, 0)? as i32;
         let n = crate::stdlib::bs(a, 1)?.len();
         let mut buf = vec![0u8; n];
-        let r = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, n) };
+        let r = crate::gil::blocking(|| unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, n) });
         if r < 0 {
             return Err(it.errno_err(errno()));
         }
@@ -1443,7 +1443,9 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     });
     nat!(v, "svc:std.sys.ProcSys.wait", |it, a, t| unsafe {
         let mut st: i32 = 0;
-        let r = libc::waitpid(int(a, 0)? as i32, &mut st, int(a, 2)? as i32);
+        let (pid, flags) = (int(a, 0)? as i32, int(a, 2)? as i32);
+        // a wait that can block lets other tasks run meanwhile
+        let r = if flags & libc::WNOHANG != 0 { libc::waitpid(pid, &mut st, flags) } else { crate::gil::blocking(|| libc::waitpid(pid, &mut st, flags)) };
         if r < 0 {
             return Err(it.errno_err(errno()));
         }
@@ -1649,7 +1651,11 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
                 libc::pollfd { fd: f.as_int().unwrap_or(-1) as i32, events: ev, revents: 0 }
             })
             .collect();
-        let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        let r = if timeout_ms == 0 {
+            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 0) }
+        } else {
+            crate::gil::blocking(|| unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) })
+        };
         if r < 0 {
             let e = errno();
             if e != libc::EINTR {
@@ -1820,7 +1826,7 @@ fn net_recv(it: &mut Interp, a: &mut Vec<Value>, max: usize) -> R<Value> {
     let fd = fd_raw(it, arg(a, 0));
     let mut buf = vec![0u8; max.max(1)];
     loop {
-        let r = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, max, 0) };
+        let r = crate::gil::blocking(|| unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, max, 0) });
         if r < 0 {
             let e = errno();
             if e == libc::EINTR {
