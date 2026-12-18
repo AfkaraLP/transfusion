@@ -677,8 +677,13 @@ impl Interp {
         // Evaluate args first (they may read the receiver), then take the receiver.
         let mut vals = self.eval_args(args)?;
         let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
+        // a receiver that is not a place is evaluated exactly once
+        let mut tmp: Option<Value> = if temp_rooted(recv) { Some(self.peek_place(recv)?) } else { None };
         let (target, shared) = {
-            let rv = self.peek_place(recv)?;
+            let rv = match &tmp {
+                Some(v) => v.clone(),
+                None => self.peek_place(recv)?,
+            };
             // a handle to shared state (channel, task, flag) is used in place: taking it out for the
             // call would hide it from other tasks while the call blocks
             let shared = matches!(rv, Value::Native(_));
@@ -705,14 +710,19 @@ impl Interp {
             MethodTarget::Fn(fid) => {
                 let cf = self.compiled(fid)?;
                 let recv_mut = cf.params.first().map(|p| p.1 == Mode::Mut).unwrap_or(false);
-                let rv = if recv_mut { self.take_place(recv)? } else { self.peek_place(recv)? };
+                let rv = match tmp.take() {
+                    Some(v) => v,
+                    None if recv_mut => self.take_place(recv)?,
+                    None => self.peek_place(recv)?,
+                };
+                let is_tmp = temp_rooted(recv);
                 let mut all = Vec::with_capacity(vals.len() + 1);
                 all.push(rv.clone());
                 let backup = if has_mut { Some(vals.clone()) } else { None };
                 all.extend(vals);
                 match self.call_fn(fid, all) {
                     Ok((v, finals)) => {
-                        if recv_mut {
+                        if recv_mut && !is_tmp {
                             self.put_place(recv, finals[0].clone())?;
                         }
                         if has_mut {
@@ -725,7 +735,7 @@ impl Interp {
                         Ok(v)
                     }
                     Err(e) => {
-                        if recv_mut {
+                        if recv_mut && !is_tmp {
                             let _ = self.put_place(recv, rv);
                         }
                         if let Some(b) = backup {
@@ -736,22 +746,34 @@ impl Interp {
                 }
             }
             MethodTarget::Native(nid) => {
-                let rv = self.take_place(recv)?;
+                let is_tmp = tmp.is_some();
+                let rv = match tmp.take() {
+                    Some(v) => v,
+                    None => self.take_place(recv)?,
+                };
                 let mut all = Vec::with_capacity(vals.len() + 1);
                 all.push(rv);
                 all.extend(vals);
                 let r = crate::stdlib::call_native(self, nid, &mut all, &[]);
                 let rv = std::mem::take(&mut all[0]);
-                self.put_place(recv, rv)?;
+                if !is_tmp {
+                    self.put_place(recv, rv)?;
+                }
                 if has_mut {
                     self.write_back(args, &all[1..], None)?;
                 }
                 r
             }
             MethodTarget::Builtin => {
-                let mut rv = self.take_place(recv)?;
+                let is_tmp = tmp.is_some();
+                let mut rv = match tmp.take() {
+                    Some(v) => v,
+                    None => self.take_place(recv)?,
+                };
                 let r = crate::methods::call_method(self, &mut rv, m, &mut vals, line);
-                self.put_place(recv, rv)?;
+                if !is_tmp {
+                    self.put_place(recv, rv)?;
+                }
                 if has_mut {
                     self.write_back(args, &vals, None)?;
                 }
@@ -784,7 +806,37 @@ impl Interp {
         }
     }
 
+    fn slice_bounds(&mut self, start: &Node, end: &Option<Box<Node>>, len: usize) -> R<(usize, usize)> {
+        let a = self.eval(start)?.as_int().unwrap_or(0).max(0) as usize;
+        let b = match end {
+            Some(e) => self.eval(e)?.as_int().unwrap_or(0).max(0) as usize,
+            None => len,
+        };
+        if a > b || b > len {
+            return trap(format!("slice {}..{} out of range for length {}", a, b, len));
+        }
+        Ok((a, b))
+    }
+
+    fn slice_of(&mut self, base: &Place, start: &Node, end: &Option<Box<Node>>) -> R<Value> {
+        let whole = self.peek_place(base)?;
+        match &whole {
+            Value::Bytes(b) | Value::Str(b) => {
+                let (x, y) = self.slice_bounds(start, end, b.len())?;
+                Ok(Value::bytes(b[x..y].to_vec()))
+            }
+            Value::List(l) => {
+                let (x, y) = self.slice_bounds(start, end, l.len())?;
+                Ok(Value::list(l[x..y].to_vec()))
+            }
+            other => trap(format!("cannot take a mutable slice of {}", self.debug_value(other))),
+        }
+    }
+
     pub fn take_place(&mut self, p: &Place) -> R<Value> {
+        if let Place::Slice(base, start, end) = p {
+            return self.slice_of(base, start, end);
+        }
         match self.modify_place(p, |v| Ok(std::mem::take(v))) {
             Err(Ctrl::Trap(m)) if m == "BYTES_INDEX" || m == "PSEUDO_FIELD" => self.peek_slow(p),
             r => r,
@@ -794,6 +846,33 @@ impl Interp {
     pub fn put_place(&mut self, p: &Place, val: Value) -> R<()> {
         if let Place::Temp(_) = p {
             return Ok(());
+        }
+        if let Place::Slice(base, start, _) = p {
+            let at = self.eval(start)?.as_int().unwrap_or(0).max(0) as usize;
+            return self.modify_place(base, |whole| match (&mut *whole, &val) {
+                (Value::Bytes(_) | Value::Str(_), Value::Bytes(b) | Value::Str(b)) => crate::methods::write_at(whole, at, b),
+                (Value::List(l), Value::List(n)) => {
+                    let l = Rc::make_mut(l);
+                    if at + n.len() > l.len() {
+                        return trap("slice write-back out of range");
+                    }
+                    for (k, x) in n.iter().enumerate() {
+                        l[at + k] = x.clone();
+                    }
+                    Ok(())
+                }
+                (Value::List(l), Value::Bytes(n)) => {
+                    let l = Rc::make_mut(l);
+                    if at + n.len() > l.len() {
+                        return trap("slice write-back out of range");
+                    }
+                    for (k, x) in n.iter().enumerate() {
+                        l[at + k] = Value::u8(*x);
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            });
         }
         let mut val = Some(val);
         let r = self.modify_place(p, |v| {
@@ -814,6 +893,7 @@ impl Interp {
         match p {
             Place::Local(s) => Ok(self.frames[self.cur][*s as usize].clone()),
             Place::Temp(n) => self.eval(n),
+            Place::Slice(base, start, end) => self.slice_of(base, start, end),
             _ => match self.modify_place(p, |v| Ok(v.clone())) {
                 Err(Ctrl::Trap(m)) if m == "BYTES_INDEX" || m == "PSEUDO_FIELD" => self.peek_slow(p),
                 r => r,
@@ -838,6 +918,12 @@ impl Interp {
             Place::Temp(n) => {
                 let mut v = self.eval(n)?;
                 f(&mut v)
+            }
+            Place::Slice(..) => {
+                let mut v = self.take_place(p)?;
+                let r = f(&mut v);
+                self.put_place(p, v)?;
+                r
             }
             Place::Path(root, elems) => {
                 let keys = self.eval_path(elems)?;
@@ -947,6 +1033,9 @@ fn navigate<'a>(prog: &Program, mut v: &'a mut Value, keys: &[PathKey], _elems: 
                             sym_str(*f).parse::<usize>().unwrap_or(usize::MAX)
                         } else if matches!(v, Value::Struct(_) | Value::Enum(_)) {
                             return trap(format!("no field {} on {}", sym_str(*f), describe(prog, v)));
+                        } else if sym_str(*f) == "items" && matches!(v, Value::List(_) | Value::Bytes(_) | Value::Unit) {
+                            // `buf.items` is the buffer itself
+                            continue;
                         } else {
                             return trap("PSEUDO_FIELD");
                         }
@@ -1312,7 +1401,7 @@ impl Interp {
                 Err(Ctrl::Fail(val))
             }
             Node::TryPost(x) => self.eval(x),
-            Node::Default(a, b, keep) => match self.eval(a) {
+            Node::Default(a, b, keep, propagate) => match self.eval(a) {
                 Ok(v) => {
                     if !*keep {
                         match v.as_option() {
@@ -1331,7 +1420,7 @@ impl Interp {
                     }
                     Ok(v)
                 }
-                Err(Ctrl::Fail(_)) => self.eval(b),
+                Err(Ctrl::Fail(_)) if !*propagate => self.eval(b),
                 Err(e) => Err(e),
             },
             Node::TryOpt(x) => match self.eval(x) {
@@ -2756,5 +2845,14 @@ pub fn compare(prog: &Program, a: &Value, b: &Value) -> Option<Ordering> {
             Some(Ordering::Equal)
         }
         _ => None,
+    }
+}
+
+/// Whether a place is rooted in a temporary value (a call result and the like), not a variable.
+fn temp_rooted(p: &Place) -> bool {
+    match p {
+        Place::Temp(_) => true,
+        Place::Path(root, _) | Place::Slice(root, ..) => temp_rooted(root),
+        _ => false,
     }
 }

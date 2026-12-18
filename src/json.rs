@@ -389,6 +389,9 @@ impl<'a> P<'a> {
         if self.i + 4 > self.d.len() {
             return Err((self.i, "bad unicode escape".into()));
         }
+        if !self.d[self.i..self.i + 4].iter().all(|c| c.is_ascii_hexdigit()) {
+            return Err((self.i, "bad unicode escape".into()));
+        }
         let s = std::str::from_utf8(&self.d[self.i..self.i + 4]).map_err(|_| (self.i, "bad unicode escape".to_string()))?;
         let v = u32::from_str_radix(s, 16).map_err(|_| (self.i, "bad unicode escape".to_string()))?;
         self.i += 4;

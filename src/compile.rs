@@ -294,6 +294,37 @@ impl<'p> Compiler<'p> {
         }
     }
 
+    /// `mut place.slice_mut(a, b)` (and the other mutable views) as an argument.
+    fn slice_place(&mut self, e: &Expr) -> Option<Place> {
+        let (callee, args) = match &e.kind {
+            ExprKind::Call(c, a) => (c, a),
+            _ => return None,
+        };
+        let (recv, m) = match &callee.kind {
+            ExprKind::Field(r, m) => (r, m.as_str()),
+            _ => return None,
+        };
+        if !matches!(m, "slice_mut" | "slice_u8_mut" | "view_of_mut" | "view_mut" | "view_range_mut") {
+            return None;
+        }
+        let mut recv: &Expr = recv;
+        if let ExprKind::Field(inner, f) = &recv.kind {
+            if f == "items" {
+                recv = inner;
+            }
+        }
+        let place = self.place(recv);
+        if matches!(place, Place::Temp(_)) {
+            return None;
+        }
+        let start = match args.first() {
+            Some(a) => self.expr(&a.expr),
+            None => Node::Lit(Value::u64(0)),
+        };
+        let end = args.get(1).map(|a| Box::new(self.expr(&a.expr)));
+        Some(Place::Slice(Box::new(place), Box::new(start), end))
+    }
+
     /// Is the root of a field chain a value (local / layer var / non-path expression)?
     fn path_root_is_value(&self, e: &Expr) -> bool {
         match &e.kind {
@@ -310,6 +341,9 @@ impl<'p> Compiler<'p> {
         args.iter()
             .map(|a| {
                 if a.mode == Mode::Mut {
+                    if let Some(place) = self.slice_place(&a.expr) {
+                        return Arg { mode: Mode::Mut, node: Node::Unit, place: Some(place) };
+                    }
                     let place = self.place(&a.expr);
                     Arg { mode: Mode::Mut, node: Node::Unit, place: Some(place) }
                 } else {
@@ -455,7 +489,8 @@ impl<'p> Compiler<'p> {
             ExprKind::Try(inner) => Node::TryPost(Box::new(self.expr(inner))),
             ExprKind::Default(a, b) => {
                 let keep = is_optionish(b);
-                Node::Default(Box::new(self.expr(a)), Box::new(self.expr(b)), keep)
+                let propagate = matches!(a.kind, ExprKind::Try(_));
+                Node::Default(Box::new(self.expr(a)), Box::new(self.expr(b)), keep, propagate)
             }
             ExprKind::StructLit(path, fields, base) => self.struct_lit(path, fields, base, line),
             ExprKind::DotStructLit(name, fields) => {

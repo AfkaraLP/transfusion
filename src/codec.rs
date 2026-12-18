@@ -18,12 +18,32 @@ pub fn base64_encode(d: &[u8]) -> String {
     out
 }
 
+/// Canonical base64: padding exactly as needed (or none, for the unpadded alphabets) and zero
+/// trailing bits.
 pub fn base64_decode(s: &[u8], url: bool) -> Option<Vec<u8>> {
-    let mut out = vec![];
+    base64_decode_mode(s, url, !url)
+}
+
+pub fn base64_decode_mode(s: &[u8], url: bool, padded: bool) -> Option<Vec<u8>> {
+    let pads = s.iter().rev().take_while(|&&c| c == b'=').count();
+    let body = &s[..s.len() - pads];
+    if padded {
+        if s.len() % 4 != 0 || pads > 2 {
+            return None;
+        }
+        if pads > 0 && (body.len() % 4) + pads != 4 {
+            return None;
+        }
+    } else if pads > 0 || body.len() % 4 == 1 {
+        return None;
+    }
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
     let mut acc = 0u32;
     let mut bits = 0;
-    let mut pad = 0;
-    for &c in s {
+    for &c in body {
         let v = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
@@ -32,15 +52,8 @@ pub fn base64_decode(s: &[u8], url: bool) -> Option<Vec<u8>> {
             b'/' if !url => 63,
             b'-' if url => 62,
             b'_' if url => 63,
-            b'=' => {
-                pad += 1;
-                continue;
-            }
             _ => return None,
         };
-        if pad > 0 {
-            return None;
-        }
         acc = (acc << 6) | v as u32;
         bits += 6;
         if bits >= 8 {
@@ -48,7 +61,8 @@ pub fn base64_decode(s: &[u8], url: bool) -> Option<Vec<u8>> {
             out.push((acc >> bits) as u8);
         }
     }
-    if !url && (s.len() % 4 != 0) {
+    // the bits after the last byte must be zero
+    if bits > 0 && acc & ((1 << bits) - 1) != 0 {
         return None;
     }
     Some(out)

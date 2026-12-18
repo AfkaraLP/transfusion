@@ -1921,6 +1921,8 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
                 "flag"
             } else if k == "fnref" {
                 "fnref"
+            } else if k == "running" {
+                "task"
             } else {
                 "other"
             }
@@ -1930,17 +1932,15 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
         eprintln!("[{:?}] chan {:p} {} (in {})", std::thread::current().id(), Rc::as_ptr(&cell), name, it.stack.last().map(|f| it.prog.fns[*f as usize].name.clone()).unwrap_or_default());
     }
     match (kind, name) {
-        ("task", "join") | ("task", "join_ok") => {
-            let r = task_join(it, recv)?;
-            if name == "join_ok" {
-                if let Value::Enum(e) = &r {
-                    if e.var == 0 {
-                        return Ok(e.fields[0].clone());
-                    }
-                    return fail(e.fields[0].clone());
-                }
+        ("task", "join") => task_join(it, recv),
+        ("task", "join_ok") => {
+            // the task's value when it finished normally; none when it failed or trapped
+            match task_join(it, recv) {
+                Ok(Value::Enum(e)) if e.ty == RESULT_ID => Ok(if e.var == 0 { Value::some(e.fields[0].clone()) } else { Value::none() }),
+                Ok(v) => Ok(Value::some(v)),
+                Err(Ctrl::Trap(_)) => Ok(Value::none()),
+                Err(e) => Err(e),
             }
-            Ok(r)
         }
         ("channel", "send") | ("channel", "push") => {
             let x = std::mem::take(&mut a[0]);

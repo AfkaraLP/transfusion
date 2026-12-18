@@ -82,6 +82,8 @@ pub enum Place {
     Path(Box<Place>, Vec<PathElem>),
     // not assignable: evaluate expression into a temporary
     Temp(Box<Node>),
+    /// `place.slice_mut(start, end)` passed as `mut`: a window whose changes are written back into place.
+    Slice(Box<Place>, Box<Node>, Option<Box<Node>>),
 }
 
 pub struct Arg {
@@ -184,7 +186,8 @@ pub enum Node {
     Return(Option<Box<Node>>),
     Fail(Box<Node>),
     TryPost(Box<Node>),
-    Default(Box<Node>, Box<Node>, bool),
+    /// `a ?? b`: keep (b is an option itself), propagate (a ends in `?`, so its failure is not caught).
+    Default(Box<Node>, Box<Node>, bool, bool),
     TryOpt(Box<Node>),
     TryCatch(Box<Node>, Vec<Arm>),
     Provide(Vec<ProvideItem>, Box<Node>),

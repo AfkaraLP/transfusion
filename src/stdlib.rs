@@ -529,8 +529,10 @@ pub fn natives() -> Vec<(&'static str, NativeFn)> {
     });
     nat!(v, "std.enc.base64_decode", |it, a, t| {
         let s = bs(a, 0)?.into_owned();
-        let url = matches!(it.variant_name(arg(a, 1)).as_deref(), Some("UrlSafe") | Some("UrlSafeNoPad"));
-        match crate::codec::base64_decode(&s, url) {
+        let mode = it.variant_name(arg(a, 1)).unwrap_or("Standard");
+        let url = mode.starts_with("UrlSafe");
+        let padded = !mode.ends_with("NoPad");
+        match crate::codec::base64_decode_mode(&s, url, padded) {
             Some(b) => {
                 let n = b.len();
                 crate::methods::push_bytes(&mut a[2], &b);
