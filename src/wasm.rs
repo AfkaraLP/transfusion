@@ -75,6 +75,9 @@ pub enum Ty {
     Opt(Rc<Ty>),
     Array(Rc<Ty>, u32),
     Slice(Rc<Ty>),
+    Tuple(Rc<Vec<Ty>>),
+    /// A closure: a function table index and an environment address.
+    Fn(Rc<Vec<Ty>>, Rc<Ty>),
 }
 
 impl Ty {
@@ -184,6 +187,8 @@ pub struct Wasm {
     strings: HashMap<String, u32>,
     const_addrs: HashMap<u32, u32>,
     exports: Vec<(String, u32)>,
+    /// Functions closures call through, by table index.
+    table: Vec<u32>,
 }
 
 fn prim(name: &str) -> Option<Ty> {
@@ -212,6 +217,7 @@ impl Wasm {
             strings: HashMap::new(),
             const_addrs: HashMap::new(),
             exports: vec![],
+            table: vec![],
         }
     }
 
@@ -244,6 +250,24 @@ impl Wasm {
                 Ty::Array(Rc::new(et), n as u32)
             }
             TypeExpr::Tuple(ts) if ts.is_empty() => Ty::Unit,
+            TypeExpr::Tuple(ts) => {
+                let mut v = vec![];
+                for t in ts {
+                    v.push(self.resolve_type(ns, t, line)?);
+                }
+                Ty::Tuple(Rc::new(v))
+            }
+            TypeExpr::Fn(ps, r) => {
+                let mut v = vec![];
+                for t in ps {
+                    v.push(self.resolve_type(ns, t, line)?);
+                }
+                let r = match r {
+                    Some(r) => self.resolve_type(ns, r, line)?,
+                    None => Ty::Unit,
+                };
+                Ty::Fn(Rc::new(v), Rc::new(r))
+            }
             _ => return err(line, format!("unsupported type {:?}", t)),
         })
     }
@@ -327,6 +351,20 @@ impl Wasm {
         Ok(l)
     }
 
+    fn tuple_layout(&mut self, ts: &[Ty]) -> CResult<(Vec<u32>, u32, u32)> {
+        let mut offs = vec![];
+        let mut off = 0;
+        let mut al = 1;
+        for t in ts {
+            let (s, a) = self.size_align(t)?;
+            off = align_up(off, a);
+            offs.push(off);
+            off += s;
+            al = al.max(a);
+        }
+        Ok((offs, align_up(off, al), al))
+    }
+
     fn size_align(&mut self, t: &Ty) -> CResult<(u32, u32)> {
         Ok(match t {
             Ty::Unit | Ty::Never => (0, 1),
@@ -338,7 +376,11 @@ impl Wasm {
             Ty::IntLit => (8, 8),
             Ty::F32 => (4, 4),
             Ty::F64 | Ty::FloatLit => (8, 8),
-            Ty::Slice(_) => (8, 4),
+            Ty::Slice(_) | Ty::Fn(..) => (8, 4),
+            Ty::Tuple(ts) => {
+                let (_, s, a) = self.tuple_layout(ts)?;
+                (s, a)
+            }
             Ty::Struct(s) => {
                 let l = self.struct_layout(*s)?;
                 (l.size, l.align)
@@ -367,12 +409,12 @@ impl Wasm {
             Ty::IntLit => Class::Scalar(I64),
             Ty::F32 => Class::Scalar(F32),
             Ty::F64 | Ty::FloatLit => Class::Scalar(F64),
-            Ty::Slice(_) => Class::Slice,
+            Ty::Slice(_) | Ty::Fn(..) => Class::Slice,
             Ty::Enum(e) => match self.enum_layout(*e) {
                 Ok(l) if l.plain => Class::Scalar(I32),
                 _ => Class::Agg,
             },
-            Ty::Struct(_) | Ty::Opt(_) | Ty::Array(..) => Class::Agg,
+            Ty::Struct(_) | Ty::Opt(_) | Ty::Array(..) | Ty::Tuple(_) => Class::Agg,
         }
     }
 
@@ -421,19 +463,27 @@ impl Wasm {
     /// The wasm parameter and result types of a Blood function: an aggregate result comes back through a
     /// leading address parameter; `mut` parameters other than slices are addresses.
     fn abi(&mut self, sig: &Sig) -> (Vec<u8>, Vec<u8>) {
+        self.abi_of(&sig.params, &sig.ret, false)
+    }
+
+    /// The wasm signature of a function; a closure takes its environment after the result address.
+    fn abi_of(&mut self, params: &[(String, Ty, Mode)], ret: &Ty, env: bool) -> (Vec<u8>, Vec<u8>) {
         let mut ps = vec![];
-        let ret_agg = self.class(&sig.ret) == Class::Agg;
+        let ret_agg = self.class(ret) == Class::Agg;
         if ret_agg {
             ps.push(I32);
         }
-        for (_, t, m) in &sig.params {
+        if env {
+            ps.push(I32);
+        }
+        for (_, t, m) in params {
             if *m == Mode::Mut && self.class(t) != Class::Slice {
                 ps.push(I32);
             } else {
                 ps.extend(self.valtypes(t));
             }
         }
-        let rs = if ret_agg { vec![] } else { self.valtypes(&sig.ret) };
+        let rs = if ret_agg { vec![] } else { self.valtypes(ret) };
         (ps, rs)
     }
 
@@ -456,6 +506,17 @@ impl Wasm {
         self.data.extend_from_slice(s.as_bytes());
         self.data.push(0);
         self.strings.insert(s.to_string(), a);
+        a
+    }
+
+    fn bytes(&mut self, b: &[u8]) -> u32 {
+        let key = format!("\u{0}b{}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>());
+        if let Some(a) = self.strings.get(&key) {
+            return *a;
+        }
+        let a = DATA_BASE + self.data.len() as u32;
+        self.data.extend_from_slice(b);
+        self.strings.insert(key, a);
         a
     }
 
@@ -558,6 +619,17 @@ impl Wasm {
                     self.store_value(addr + vl.offs[i], ft, &fields[i])?;
                 }
             }
+            Ty::Tuple(ts) => {
+                let items: Vec<Value> = match v {
+                    Value::List(l) => l.to_vec(),
+                    _ => return Err(format!("constant {:?} is not a tuple", v)),
+                };
+                let (offs, _, _) = self.tuple_layout(ts)?;
+                for (k, t) in ts.iter().enumerate() {
+                    self.store_value(addr + offs[k], t, &items[k])?;
+                }
+            }
+            Ty::Fn(..) => return Err("a closure cannot be a constant".into()),
             Ty::Opt(inner) => match v.as_option() {
                 Some(Some(x)) => {
                     let x = x.clone();
@@ -1043,7 +1115,7 @@ impl<'w> Fx<'w> {
             return Ok(t.clone());
         }
         let s = self.snapshot();
-        let r = self.gen(e, want);
+        let r = self.expr(e, want);
         self.restore(s);
         let t = r?;
         // literal-only expressions keep their literal type so callers can retype them
@@ -1063,10 +1135,13 @@ impl<'w> Fx<'w> {
     /// Whether `e` is made of untyped literals only, so its type comes from context.
     fn is_literal(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Int(_, None) | ExprKind::Float(_, None) => true,
+            ExprKind::Int(_, None) | ExprKind::Float(_, None) | ExprKind::Char(_) => true,
             ExprKind::Unary("-", x) => self.is_literal(x),
             ExprKind::Binary(op, a, b) if is_arith(op) || *op == "<<" || *op == ">>" => self.is_literal(a) && self.is_literal(b),
             ExprKind::Block(b) => b.stmts.len() == 1 && matches!(&b.stmts[0], Stmt::Expr(x) if self.is_literal(x)),
+            ExprKind::If(_, t, Some(e)) => {
+                t.stmts.len() == 1 && matches!(&t.stmts[0], Stmt::Expr(x) if self.is_literal(x)) && self.is_literal(e)
+            }
             _ => false,
         }
     }
@@ -1093,6 +1168,17 @@ impl<'w> Fx<'w> {
 
     /// The type a variable initialised by a bare literal takes, from its first use in `rest`.
     fn infer_from_uses(&mut self, name: &str, rest: &[Stmt]) -> Option<Ty> {
+        // later statements are typed with their own variables declared: in a snapshot
+        let snap = self.snapshot();
+        let saved = std::mem::take(&mut self.memo);
+        self.scopes.push(vec![]);
+        let r = self.infer_stmts(name, rest);
+        self.restore(snap);
+        self.memo = saved;
+        r
+    }
+
+    fn infer_stmts(&mut self, name: &str, rest: &[Stmt]) -> Option<Ty> {
         for s in rest {
             match s {
                 Stmt::Let { pat, ty, init, .. } => {
@@ -1112,6 +1198,19 @@ impl<'w> Fx<'w> {
                     if matches!(pat, Pat::Bind(n) | Pat::BindMode(n, _) if n == name) {
                         return None;
                     }
+                    if let Pat::Bind(n) | Pat::BindMode(n, _) = pat {
+                        let ns = self.ns.clone();
+                        let t = match (ty, init) {
+                            (Some(te), _) => self.w.resolve_type(&ns, te, 0).ok(),
+                            (None, Some(e)) => self.ty(e, None).ok().map(settle),
+                            _ => None,
+                        };
+                        if let Some(t) = t {
+                            if let Ok(st) = self.storage(&t) {
+                                self.declare(n, t, st);
+                            }
+                        }
+                    }
                 }
                 Stmt::Expr(e) => {
                     if let Some(t) = self.use_in(name, e) {
@@ -1125,7 +1224,10 @@ impl<'w> Fx<'w> {
     }
 
     fn use_in_block(&mut self, name: &str, b: &Block) -> Option<Ty> {
-        self.infer_from_uses(name, &b.stmts)
+        self.scopes.push(vec![]);
+        let r = self.infer_stmts(name, &b.stmts);
+        self.scopes.pop();
+        r
     }
 
     fn use_in(&mut self, name: &str, e: &Expr) -> Option<Ty> {
@@ -1215,14 +1317,52 @@ impl<'w> Fx<'w> {
                 .or_else(|| self.use_in_block(name, t))
                 .or_else(|| els.as_ref().and_then(|x| self.use_in(name, x))),
             ExprKind::While(c, b, _) => self.use_in(name, c).or_else(|| self.use_in_block(name, b)),
-            ExprKind::For(_, _, it, b, _) => self.use_in(name, it).or_else(|| self.use_in_block(name, b)),
-            ExprKind::Match(s, arms) => {
-                if let Some(t) = self.use_in(name, s) {
+            ExprKind::For(pat, _, it, b, _) => {
+                if let Some(t) = self.use_in(name, it) {
                     return Some(t);
                 }
+                self.scopes.push(vec![]);
+                if let Pat::Bind(v) | Pat::BindMode(v, _) = &**pat {
+                    if v == name {
+                        self.scopes.pop();
+                        return None;
+                    }
+                    let et = match &it.kind {
+                        ExprKind::Range(Some(lo), Some(hi), _) => {
+                            let a = self.ty(lo, None).ok().and_then(|t| t.concrete());
+                            let b = self.ty(hi, None).ok().and_then(|t| t.concrete());
+                            Some(a.or(b).unwrap_or(Ty::Int(IntTy::I64)))
+                        }
+                        _ => match self.ty(it, None) {
+                            Ok(Ty::Array(et, _)) | Ok(Ty::Slice(et)) => Some((*et).clone()),
+                            _ => None,
+                        },
+                    };
+                    if let Some(et) = et {
+                        if let Ok(st) = self.storage(&et) {
+                            self.declare(v, et, st);
+                        }
+                    }
+                }
+                let r = self.use_in_block(name, b);
+                self.scopes.pop();
+                r
+            }
+            ExprKind::Match(sc, arms) => {
+                if let Some(t) = self.use_in(name, sc) {
+                    return Some(t);
+                }
+                let st = self.ty(sc, None).ok().map(settle);
+                let scrut = st.as_ref().and_then(|st| self.scrutinee(sc, st).ok());
                 for a in arms {
-                    if let Some(t) = self.use_in(name, &a.body) {
-                        return Some(t);
+                    self.scopes.push(vec![]);
+                    if let (Some(st), Some(scrut)) = (&st, &scrut) {
+                        let _ = self.pat_bind(&a.pat, scrut, st, 0);
+                    }
+                    let r = self.use_in(name, &a.body);
+                    self.scopes.pop();
+                    if r.is_some() {
+                        return r;
                     }
                 }
                 None
@@ -1307,10 +1447,18 @@ impl<'w> Fx<'w> {
     /// A named constant, native constant or enum variant reached by a path.
     fn gen_path(&mut self, segs: &[String], line: u32, want: Option<&Ty>) -> CResult<Ty> {
         let prog = self.w.prog.clone();
-        let (item, n) = match prog.lookup(&self.ns, segs) {
+        let (mut item, mut n) = match prog.lookup(&self.ns, segs) {
             Some(x) => x,
             None => return err(line, format!("unknown name {}", segs.join("."))),
         };
+        if let ItemRef::Fn(_) = item {
+            // a file's private constant shares its name with a function elsewhere
+            let full = format!("{}.{}", self.ns.join("."), segs[0]);
+            if let Some(cid) = prog.consts.iter().position(|c| c.name == full) {
+                item = ItemRef::Const(cid as u32);
+                n = 1;
+            }
+        }
         match item {
             ItemRef::Const(cid) => {
                 let c = &prog.consts[cid as usize];
@@ -1347,7 +1495,22 @@ impl<'w> Fx<'w> {
                         return Ok(t);
                     }
                 }
-                for f in &segs[n..] {
+                for (k, f) in segs[n..].iter().enumerate() {
+                    if f == "len" && n + k + 1 == segs.len() {
+                        match &t {
+                            Ty::Array(_, len) => {
+                                self.i64c(*len as i64);
+                                return Ok(Ty::Int(IntTy::U64));
+                            }
+                            Ty::Slice(_) => {
+                                self.get(d.base);
+                                self.load_i32(d.off + 4);
+                                self.op(0xad);
+                                return Ok(Ty::Int(IntTy::U64));
+                            }
+                            _ => {}
+                        }
+                    }
                     let (ft, fd) = self.field_of(&t, d, f, line)?;
                     t = ft;
                     d = fd;
@@ -1436,6 +1599,15 @@ impl<'w> Fx<'w> {
                     None => err(line, format!("no field {} on {}", f, self.w.prog.structs[*sid as usize].name)),
                 }
             }
+            Ty::Tuple(ts) => {
+                let k: usize = f.parse().map_err(|_| format!("line {}: no field {} on a tuple", line, f))?;
+                let ts = ts.clone();
+                let (offs, _, _) = self.w.tuple_layout(&ts)?;
+                match ts.get(k) {
+                    Some(t) => Ok((t.clone(), Dest { base: d.base, off: d.off + offs[k] })),
+                    None => err(line, format!("no field {} on a tuple", f)),
+                }
+            }
             _ => err(line, format!("no field {} on {:?}", f, t)),
         }
     }
@@ -1489,7 +1661,7 @@ impl<'w> Fx<'w> {
                         return Ok(((*et).clone(), Dest { base: at, off: 0 }));
                     }
                     Ty::Slice(et) => {
-                        self.gen(b, None)?;
+                        self.expr(b, None)?;
                         let len = self.local(I32);
                         let ptr = self.local(I32);
                         self.set(len);
@@ -1548,7 +1720,7 @@ impl<'w> Fx<'w> {
     fn index_value(&mut self, i: &Expr, bound: i64) -> CResult<u32> {
         let it = self.ty(i, Some(&Ty::Int(IntTy::U64)))?;
         let it = if it.is_lit() { Ty::Int(IntTy::U64) } else { it };
-        self.gen(i, Some(&it))?;
+        self.expr(i, Some(&it))?;
         let idx = self.local(I32);
         if int_bits(&it) == 64 {
             // an index beyond u32 is out of bounds
@@ -1587,7 +1759,7 @@ impl<'w> Fx<'w> {
 
     // ------------------------------------------------ expressions
 
-    fn gen(&mut self, e: &Expr, want: Option<&Ty>) -> CResult<Ty> {
+    fn expr(&mut self, e: &Expr, want: Option<&Ty>) -> CResult<Ty> {
         let line = e.line;
         match &e.kind {
             ExprKind::Int(v, sfx) => {
@@ -1626,12 +1798,23 @@ impl<'w> Fx<'w> {
                 self.i32c(*b as i32);
                 Ok(Ty::Bool)
             }
+            ExprKind::Char(c) => {
+                let e2 = Expr::new(ExprKind::Int(*c as u128, None), line);
+                self.expr(&e2, want)
+            }
+            ExprKind::BStr(bytes) => {
+                let a = self.w.bytes(bytes);
+                self.i32c(a as i32);
+                self.i32c(bytes.len() as i32);
+                Ok(Ty::Slice(Rc::new(Ty::Int(IntTy::U8))))
+            }
+            ExprKind::Closure(c) => self.closure(c, want, line),
             ExprKind::Unit => Ok(Ty::Unit),
             ExprKind::Ident(n) => match self.find(n) {
                 Some(i) => self.read_local(i),
                 None => self.gen_path(&[n.clone()], line, want),
             },
-            ExprKind::Move(x) => self.gen(x, want),
+            ExprKind::Move(x) => self.expr(x, want),
             ExprKind::Attributed(attrs, x) => {
                 let saved = self.wrap;
                 for a in attrs {
@@ -1639,7 +1822,7 @@ impl<'w> Fx<'w> {
                         self.wrap = attr_string(a).as_deref() == Some("wrap");
                     }
                 }
-                let r = self.gen(x, want);
+                let r = self.expr(x, want);
                 self.wrap = saved;
                 r
             }
@@ -1667,7 +1850,7 @@ impl<'w> Fx<'w> {
                 let bt = self.ty(b, None)?;
                 match (&bt, f.as_str()) {
                     (Ty::Slice(_), "len") => {
-                        self.gen(b, None)?;
+                        self.expr(b, None)?;
                         let len = self.local(I32);
                         self.set(len);
                         self.op(0x1a);
@@ -1701,7 +1884,7 @@ impl<'w> Fx<'w> {
                 Ok(Ty::Unit)
             }
             ExprKind::Call(callee, args) => self.gen_call(callee, args, want, None, line),
-            ExprKind::StructLit(..) | ExprKind::DotStructLit(..) | ExprKind::Array(_) | ExprKind::Repeat(..) => {
+            ExprKind::StructLit(..) | ExprKind::DotStructLit(..) | ExprKind::Array(_) | ExprKind::Repeat(..) | ExprKind::Tuple(_) => {
                 let t = self.agg_type(e, want)?;
                 let (s, a) = self.w.size_align(&t)?;
                 let o = self.slot(s, a);
@@ -1728,7 +1911,7 @@ impl<'w> Fx<'w> {
                     let res = self.loops[k].result.clone();
                     match res {
                         Some((t, Store::Reg(r))) => {
-                            self.gen(v, Some(&t))?;
+                            self.expr(v, Some(&t))?;
                             self.write_reg(r, &t);
                         }
                         Some((t, Store::Mem(d))) => {
@@ -1755,7 +1938,7 @@ impl<'w> Fx<'w> {
                             self.gen_into(v, &ret, Dest { base: s, off: 0 })?;
                         }
                         None => {
-                            self.gen(v, Some(&ret))?;
+                            self.expr(v, Some(&ret))?;
                         }
                     }
                 }
@@ -1766,7 +1949,7 @@ impl<'w> Fx<'w> {
                 Ok(Ty::Never)
             }
             ExprKind::Assert(c, _) => {
-                self.gen(c, Some(&Ty::Bool))?;
+                self.expr(c, Some(&Ty::Bool))?;
                 self.op(0x45);
                 self.open(0x04);
                 self.trap("assertion failed");
@@ -1777,7 +1960,7 @@ impl<'w> Fx<'w> {
                 let ns = self.ns.clone();
                 let to = self.w.resolve_type(&ns, te, line)?;
                 let from = settle(self.ty(x, None)?);
-                self.gen(x, Some(&from))?;
+                self.expr(x, Some(&from))?;
                 self.convert(&from, &to, line)?;
                 Ok(to)
             }
@@ -1821,7 +2004,7 @@ impl<'w> Fx<'w> {
                 (et.clone(), ptr, len)
             }
             Ty::Slice(et) => {
-                self.gen(b, None)?;
+                self.expr(b, None)?;
                 let len = self.local(I32);
                 let ptr = self.local(I32);
                 self.set(len);
@@ -1834,7 +2017,7 @@ impl<'w> Fx<'w> {
         let z = self.local(I32);
         match lo {
             Some(x) => {
-                self.gen(x, Some(&Ty::Int(IntTy::U64)))?;
+                self.expr(x, Some(&Ty::Int(IntTy::U64)))?;
                 self.op(0xa7);
             }
             None => self.i32c(0),
@@ -1842,7 +2025,7 @@ impl<'w> Fx<'w> {
         self.set(a);
         match hi {
             Some(x) => {
-                self.gen(x, Some(&Ty::Int(IntTy::U64)))?;
+                self.expr(x, Some(&Ty::Int(IntTy::U64)))?;
                 self.op(0xa7);
                 if incl {
                     self.i32c(1);
@@ -1900,7 +2083,7 @@ impl<'w> Fx<'w> {
                     }
                     return Ok(t);
                 }
-                let t = self.gen(x, want)?;
+                let t = self.expr(x, want)?;
                 match &t {
                     Ty::F32 => self.op(0x8c),
                     Ty::F64 => self.op(0x9a),
@@ -1922,7 +2105,7 @@ impl<'w> Fx<'w> {
                 Ok(t)
             }
             "!" | "~" => {
-                let t = self.gen(x, want)?;
+                let t = self.expr(x, want)?;
                 match &t {
                     Ty::Bool => self.op(0x45),
                     Ty::Int(_) => {
@@ -1963,28 +2146,28 @@ impl<'w> Fx<'w> {
     fn gen_binary(&mut self, op: &str, a: &Expr, b: &Expr, want: Option<&Ty>, line: u32) -> CResult<Ty> {
         match op {
             "&&" => {
-                self.gen(a, Some(&Ty::Bool))?;
+                self.expr(a, Some(&Ty::Bool))?;
                 self.open_t(0x04, I32);
-                self.gen(b, Some(&Ty::Bool))?;
+                self.expr(b, Some(&Ty::Bool))?;
                 self.else_();
                 self.i32c(0);
                 self.end();
                 return Ok(Ty::Bool);
             }
             "||" => {
-                self.gen(a, Some(&Ty::Bool))?;
+                self.expr(a, Some(&Ty::Bool))?;
                 self.open_t(0x04, I32);
                 self.i32c(1);
                 self.else_();
-                self.gen(b, Some(&Ty::Bool))?;
+                self.expr(b, Some(&Ty::Bool))?;
                 self.end();
                 return Ok(Ty::Bool);
             }
             "<<" | ">>" => {
                 let t = if self.is_literal(a) { want.filter(|t| t.is_int()).cloned().unwrap_or(Ty::Int(IntTy::I64)) } else { settle(self.ty(a, want)?) };
-                self.gen(a, Some(&t))?;
+                self.expr(a, Some(&t))?;
                 let rt = if self.is_literal(b) { t.clone() } else { settle(self.ty(b, None)?) };
-                self.gen(b, Some(&rt))?;
+                self.expr(b, Some(&rt))?;
                 let (lw, rw) = (int_bits(&t) == 64, int_bits(&rt) == 64);
                 if lw && !rw {
                     self.op(0xad);
@@ -2008,8 +2191,8 @@ impl<'w> Fx<'w> {
             _ => {}
         }
         let ot = self.operand_type(a, b, if is_cmp(op) { None } else { want })?;
-        self.gen(a, Some(&ot))?;
-        self.gen(b, Some(&ot))?;
+        self.expr(a, Some(&ot))?;
+        self.expr(b, Some(&ot))?;
         if is_cmp(op) {
             self.compare(op, &ot, line)?;
             return Ok(Ty::Bool);
@@ -2340,6 +2523,16 @@ impl<'w> Fx<'w> {
                 let et = settle(self.ty(x, None)?);
                 Ok(Ty::Array(Rc::new(et), n as u32))
             }
+            ExprKind::Tuple(items) => {
+                if let Some(t @ Ty::Tuple(_)) = want {
+                    return Ok(t.clone());
+                }
+                let mut ts = vec![];
+                for x in items {
+                    ts.push(settle(self.ty(x, None)?));
+                }
+                Ok(Ty::Tuple(Rc::new(ts)))
+            }
             _ => err(e.line, "not an aggregate literal"),
         }
     }
@@ -2347,7 +2540,7 @@ impl<'w> Fx<'w> {
     /// Evaluate `e`, of type `t`, into the memory at `d`, which nothing `e` reads overlaps.
     fn gen_into(&mut self, e: &Expr, t: &Ty, d: Dest) -> CResult<()> {
         if self.w.class(t) != Class::Agg {
-            let got = self.gen(e, Some(t))?;
+            let got = self.expr(e, Some(t))?;
             if got == Ty::Never {
                 return Ok(());
             }
@@ -2428,6 +2621,17 @@ impl<'w> Fx<'w> {
                 self.end();
                 Ok(())
             }
+            ExprKind::Tuple(items) => {
+                let ts = match t {
+                    Ty::Tuple(ts) => ts.clone(),
+                    _ => return err(line, "tuple for a non-tuple"),
+                };
+                let (offs, _, _) = self.w.tuple_layout(&ts)?;
+                for (k, x) in items.iter().enumerate() {
+                    self.gen_into(x, &ts[k], Dest { base: d.base, off: d.off + offs[k] })?;
+                }
+                Ok(())
+            }
             ExprKind::DotVariant(name) => match t {
                 Ty::Enum(en) => {
                     self.variant_value(*en, name, line, Some(d))?;
@@ -2469,7 +2673,7 @@ impl<'w> Fx<'w> {
                 r
             }
             _ => {
-                let got = self.gen(e, Some(t))?;
+                let got = self.expr(e, Some(t))?;
                 if got == Ty::Never {
                     return Ok(());
                 }
@@ -2611,21 +2815,21 @@ impl<'w> Fx<'w> {
                                 let t = want.cloned().unwrap();
                                 let et = self.ty(e, Some(&t))?;
                                 if et == Ty::Never {
-                                    self.gen(e, Some(&t))?;
+                                    self.expr(e, Some(&t))?;
                                     result = Ty::Never;
                                 } else if et == Ty::Unit && t != Ty::Unit {
                                     // a statement ending a block that has a value
-                                    self.gen(e, None)?;
+                                    self.expr(e, None)?;
                                     result = Ty::Unit;
                                 } else {
                                     self.gen_into(e, &t, d)?;
                                     result = t;
                                 }
                             }
-                            None => result = self.gen(e, want)?,
+                            None => result = self.expr(e, want)?,
                         }
                     } else {
-                        let t = self.gen(e, None)?;
+                        let t = self.expr(e, None)?;
                         if t != Ty::Never {
                             self.drop_value(&t);
                         }
@@ -2688,7 +2892,7 @@ impl<'w> Fx<'w> {
         if let Some(e) = init {
             match &store {
                 Store::Reg(r) => {
-                    let got = self.gen(e, Some(&t))?;
+                    let got = self.expr(e, Some(&t))?;
                     if got != Ty::Never {
                         self.coerce_top(&got, &t, line)?;
                         self.write_reg(*r, &t);
@@ -2726,7 +2930,7 @@ impl<'w> Fx<'w> {
             if let Some(i) = self.find(n) {
                 if let Store::Reg(reg) = self.locals[i].store.clone() {
                     if bin.is_empty() {
-                        let got = self.gen(r, Some(&lt))?;
+                        let got = self.expr(r, Some(&lt))?;
                         self.coerce_top(&got, &lt, line)?;
                         self.write_reg(reg, &lt);
                     } else {
@@ -2752,7 +2956,7 @@ impl<'w> Fx<'w> {
         }
         let (_, d) = self.mem_of(l, None)?;
         if bin.is_empty() {
-            let got = self.gen(r, Some(&lt))?;
+            let got = self.expr(r, Some(&lt))?;
             self.coerce_top(&got, &lt, line)?;
         } else {
             self.load_from(&lt, d)?;
@@ -2765,7 +2969,7 @@ impl<'w> Fx<'w> {
     fn compound(&mut self, op: &str, t: &Ty, r: &Expr, line: u32) -> CResult<()> {
         if op == "<<" || op == ">>" {
             let rt = if self.is_literal(r) { t.clone() } else { settle(self.ty(r, None)?) };
-            self.gen(r, Some(&rt))?;
+            self.expr(r, Some(&rt))?;
             let (lw, rw) = (int_bits(t) == 64, int_bits(&rt) == 64);
             if lw && !rw {
                 self.op(0xad);
@@ -2786,7 +2990,7 @@ impl<'w> Fx<'w> {
             }
             return Ok(());
         }
-        let got = self.gen(r, Some(t))?;
+        let got = self.expr(r, Some(t))?;
         self.coerce_top(&got, t, line)?;
         self.arith(op, t, line)
     }
@@ -2840,13 +3044,13 @@ impl<'w> Fx<'w> {
     fn branch(&mut self, e: &Expr, t: &Ty, res: Res) -> CResult<()> {
         match res {
             Res::None => {
-                let got = self.gen(e, Some(t))?;
+                let got = self.expr(e, Some(t))?;
                 if got != Ty::Never {
                     self.drop_value(&got);
                 }
             }
             Res::Reg(r) => {
-                let got = self.gen(e, Some(t))?;
+                let got = self.expr(e, Some(t))?;
                 if got != Ty::Never {
                     self.coerce_top(&got, t, e.line)?;
                     self.write_reg(r, t);
@@ -2893,7 +3097,7 @@ impl<'w> Fx<'w> {
         let res_t = if t == Ty::Never { Ty::Unit } else { t.clone() };
         let res = self.result_slot(&res_t, dest)?;
         self.scopes.push(vec![]);
-        self.gen(c, Some(&Ty::Bool))?;
+        self.expr(c, Some(&Ty::Bool))?;
         self.open(0x04);
         self.branch(&the, &res_t, res)?;
         if let Some(e) = els {
@@ -2915,7 +3119,7 @@ impl<'w> Fx<'w> {
         self.open(0x03);
         let cont = self.depth;
         self.scopes.push(vec![]);
-        self.gen(c, Some(&Ty::Bool))?;
+        self.expr(c, Some(&Ty::Bool))?;
         self.op(0x45);
         self.br_if(brk);
         self.loops.push(LoopCx { label: label.clone(), brk, cont, result: None });
@@ -3063,10 +3267,10 @@ impl<'w> Fx<'w> {
             let vt = if int_bits(&t) == 64 { I64 } else { I32 };
             let i = self.local(vt);
             let end = self.local(vt);
-            let g = self.gen(lo, Some(&t))?;
+            let g = self.expr(lo, Some(&t))?;
             self.coerce_top(&g, &t, line)?;
             self.set(i);
-            let g = self.gen(hi, Some(&t))?;
+            let g = self.expr(hi, Some(&t))?;
             self.coerce_top(&g, &t, line)?;
             self.set(end);
             self.open(0x02);
@@ -3127,7 +3331,7 @@ impl<'w> Fx<'w> {
                 ((**et).clone(), ptr, len)
             }
             Ty::Slice(et) => {
-                self.gen(it, None)?;
+                self.expr(it, None)?;
                 let len = self.local(I32);
                 let ptr = self.local(I32);
                 self.set(len);
@@ -3200,14 +3404,14 @@ impl<'w> Fx<'w> {
             }
             Class::Unit => Scrut::Reg(u32::MAX),
             Class::Scalar(vt) => {
-                let g = self.gen(e, Some(t))?;
+                let g = self.expr(e, Some(t))?;
                 self.coerce_top(&g, t, e.line)?;
                 let r = self.local(vt);
                 self.set(r);
                 Scrut::Reg(r)
             }
             Class::Slice => {
-                self.gen(e, Some(t))?;
+                self.expr(e, Some(t))?;
                 let p = self.local(I32);
                 let l = self.local(I32);
                 self.set(l);
@@ -3301,7 +3505,7 @@ impl<'w> Fx<'w> {
             }
             Pat::Lit(e) => {
                 self.scrut_load(s, t)?;
-                let g = self.gen(e, Some(t))?;
+                let g = self.expr(e, Some(t))?;
                 self.coerce_top(&g, t, line)?;
                 self.compare("==", t, line)?;
             }
@@ -3309,13 +3513,13 @@ impl<'w> Fx<'w> {
                 let mut parts = 0;
                 if let Some(lo) = lo {
                     self.scrut_load(s, t)?;
-                    self.gen(lo, Some(t))?;
+                    self.expr(lo, Some(t))?;
                     self.compare(">=", t, line)?;
                     parts += 1;
                 }
                 if let Some(hi) = hi {
                     self.scrut_load(s, t)?;
-                    self.gen(hi, Some(t))?;
+                    self.expr(hi, Some(t))?;
                     self.compare(if *incl { "<=" } else { "<" }, t, line)?;
                     parts += 1;
                 }
@@ -3367,7 +3571,23 @@ impl<'w> Fx<'w> {
                     self.end();
                 }
             }
-            Pat::Tuple(_) | Pat::Slice(_) => return err(line, "tuple and slice patterns are not supported in wasm"),
+            Pat::Tuple(ps) => {
+                let (ts, d) = match (t, s) {
+                    (Ty::Tuple(ts), Scrut::Mem(d)) => (ts.clone(), *d),
+                    _ => return err(line, "tuple pattern on a non-tuple"),
+                };
+                let (offs, _, _) = self.w.tuple_layout(&ts)?;
+                self.i32c(1);
+                for (k, p) in ps.iter().enumerate() {
+                    if matches!(p, Pat::Wild | Pat::Bind(_) | Pat::BindMode(..) | Pat::Rest) {
+                        continue;
+                    }
+                    let fd = Dest { base: d.base, off: d.off + offs[k] };
+                    self.pat_test(p, &Scrut::Mem(fd), &ts[k], line)?;
+                    self.op(0x71);
+                }
+            }
+            Pat::Slice(_) => return err(line, "slice patterns are not supported in wasm"),
         }
         Ok(())
     }
@@ -3458,6 +3678,17 @@ impl<'w> Fx<'w> {
                     self.pat_bind(p, s, t, line)?;
                 }
             }
+            Pat::Tuple(ps) => {
+                let (ts, d) = match (t, s) {
+                    (Ty::Tuple(ts), Scrut::Mem(d)) => (ts.clone(), *d),
+                    _ => return err(line, "tuple pattern on a non-tuple"),
+                };
+                let (offs, _, _) = self.w.tuple_layout(&ts)?;
+                for (k, p) in ps.iter().enumerate() {
+                    let fd = Dest { base: d.base, off: d.off + offs[k] };
+                    self.pat_bind(p, &Scrut::Mem(fd), &ts[k], line)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -3515,7 +3746,7 @@ impl<'w> Fx<'w> {
             self.br_if(next);
             self.pat_bind(&a.pat, &scrut, &st, line)?;
             if let Some(g) = &a.guard {
-                self.gen(g, Some(&Ty::Bool))?;
+                self.expr(g, Some(&Ty::Bool))?;
                 self.op(0x45);
                 self.br_if(next);
             }
@@ -3544,4 +3775,1386 @@ enum Res {
 enum VArgs<'a> {
     Pos(&'a [Arg]),
     Named(&'a [(String, Expr)]),
+}
+
+/// What a call's argument is: a source expression, or the receiver already evaluated.
+#[derive(Clone, Copy)]
+enum CallArg<'a> {
+    Expr(&'a Expr, Mode),
+}
+
+impl<'w> Fx<'w> {
+    // ------------------------------------------------ calls
+
+    fn gen_call(&mut self, callee: &Expr, args: &[Arg], want: Option<&Ty>, dest: Option<Dest>, line: u32) -> CResult<Ty> {
+        // `.Variant(payload)` and `Some(x)`
+        let dot = match &callee.kind {
+            ExprKind::DotVariant(n) => Some(n.clone()),
+            ExprKind::Ident(n) if n == "Some" && self.find(n).is_none() => Some(n.clone()),
+            _ => None,
+        };
+        if let Some(name) = dot {
+            let t = match want {
+                Some(t @ (Ty::Enum(_) | Ty::Opt(_))) => t.clone(),
+                _ if name == "Some" && args.len() == 1 => {
+                    let it = settle(self.ty(&args[0].expr, None)?);
+                    Ty::Opt(Rc::new(it))
+                }
+                _ => return err(line, format!(".{}(..) needs a known enum type", name)),
+            };
+            let d = self.agg_dest(&t, dest)?;
+            match &t {
+                Ty::Opt(inner) if name == "Some" && args.len() == 1 => {
+                    let inner = (**inner).clone();
+                    self.some_into(&inner, &args[0].expr, d)?
+                }
+                Ty::Enum(eid) => self.variant_into(*eid, &name, VArgs::Pos(args), d, line)?,
+                _ => return err(line, format!(".{} for {:?}", name, t)),
+            }
+            return self.agg_result(&t, d, dest);
+        }
+        // a closure held in a variable
+        if let ExprKind::Ident(n) = &callee.kind {
+            if let Some(i) = self.find(n) {
+                if let Ty::Fn(ps, ret) = self.locals[i].ty.clone() {
+                    return self.call_closure(i, &ps, &ret, args, dest, line);
+                }
+            }
+        }
+        // a method on a value
+        if let ExprKind::Field(recv, m) = &callee.kind {
+            if self.value_root(recv) {
+                return self.gen_method(recv, m, args, want, dest, line);
+            }
+        }
+        let segs = match path_of(callee) {
+            Some(s) => s,
+            None => return err(line, "unsupported callee"),
+        };
+        let prog = self.w.prog.clone();
+        match prog.lookup(&self.ns, &segs) {
+            Some((ItemRef::Fn(fid), n)) if n == segs.len() => {
+                let cargs: Vec<CallArg> = args.iter().map(|a| CallArg::Expr(&a.expr, a.mode)).collect();
+                self.call_fn(fid, &cargs, dest, line)
+            }
+            Some((ItemRef::Native(id), n)) if n == segs.len() => {
+                let name = prog.natives[id as usize];
+                let xs: Vec<&Expr> = args.iter().map(|a| &a.expr).collect();
+                self.gen_native(name, &xs, want, dest, line)
+            }
+            Some((ItemRef::Struct(sid), n)) if n == segs.len() => {
+                let t = Ty::Struct(sid);
+                let l = self.w.struct_layout(sid)?;
+                let d = self.agg_dest(&t, dest)?;
+                let fields: Vec<(String, Expr)> = args.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| l.names[i].clone()), a.expr.clone())).collect();
+                self.struct_into(sid, &fields, None, d, line)?;
+                self.agg_result(&t, d, dest)
+            }
+            Some((ItemRef::Enum(eid), n)) if n + 1 == segs.len() => {
+                let t = Ty::Enum(eid);
+                if self.w.class(&t) != Class::Agg {
+                    return self.variant_value(eid, &segs[n], line, dest);
+                }
+                let d = self.agg_dest(&t, dest)?;
+                self.variant_into(eid, &segs[n], VArgs::Pos(args), d, line)?;
+                self.agg_result(&t, d, dest)
+            }
+            // `value.method(...)` where the value is a constant
+            _ if segs.len() >= 2 => {
+                let recv = match &callee.kind {
+                    ExprKind::Field(r, _) => r,
+                    _ => return err(line, format!("unknown function {}", segs.join("."))),
+                };
+                self.gen_method(recv, segs.last().unwrap(), args, want, dest, line)
+            }
+            _ => err(line, format!("unknown function {}", segs.join("."))),
+        }
+    }
+
+    fn agg_dest(&mut self, t: &Ty, dest: Option<Dest>) -> CResult<Dest> {
+        Ok(match dest {
+            Some(d) => d,
+            None => {
+                let (s, a) = self.w.size_align(t)?;
+                let o = self.slot(s, a);
+                self.fp_dest(o)
+            }
+        })
+    }
+
+    fn agg_result(&mut self, t: &Ty, d: Dest, dest: Option<Dest>) -> CResult<Ty> {
+        if dest.is_none() {
+            self.addr(d);
+        }
+        Ok(t.clone())
+    }
+
+    /// Call a Blood function; with an aggregate result, `dest` receives it.
+    fn call_fn(&mut self, fid: u32, args: &[CallArg], dest: Option<Dest>, line: u32) -> CResult<Ty> {
+        let sig = self.w.sig(fid)?;
+        let idx = self.w.fn_ref(fid);
+        if args.len() != sig.params.len() {
+            return err(line, format!("{} takes {} arguments, given {}", self.w.prog.fns[fid as usize].name, sig.params.len(), args.len()));
+        }
+        let ret_agg = self.w.class(&sig.ret) == Class::Agg;
+        let mut rd = None;
+        if ret_agg {
+            // the callee writes its result while it may still read its arguments: a fresh slot unless the
+            // destination is already one
+            let d = match dest {
+                Some(d) if d.base == self.fp => d,
+                _ => {
+                    let (s, a) = self.w.size_align(&sig.ret)?;
+                    let o = self.slot(s, a);
+                    self.fp_dest(o)
+                }
+            };
+            rd = Some(d);
+            self.addr(d);
+        }
+        let mut writebacks = vec![];
+        for (k, a) in args.iter().enumerate() {
+            let (_, pt, pm) = &sig.params[k];
+            let CallArg::Expr(e, _) = *a;
+            let pc = self.w.class(pt);
+            if *pm == Mode::Mut && pc != Class::Slice {
+                // pass an address; a variable held in wasm locals goes through a slot and back
+                if let ExprKind::Ident(n) = &e.kind {
+                    if let Some(i) = self.find(n) {
+                        if let Store::Reg(r) = self.locals[i].store.clone() {
+                            let t = self.locals[i].ty.clone();
+                            let (s, al) = self.w.size_align(&t)?;
+                            let o = self.slot(s, al);
+                            let d = self.fp_dest(o);
+                            self.read_local(i)?;
+                            self.store_to(&t, d)?;
+                            self.addr(d);
+                            writebacks.push((r, t, d));
+                            continue;
+                        }
+                    }
+                }
+                let (_, d) = self.mem_of(e, Some(pt))?;
+                self.addr(d);
+                continue;
+            }
+            if let Ty::Slice(_) = pt {
+                let at = self.ty(e, Some(pt))?;
+                if let Ty::Array(_, n) = at {
+                    let (_, d) = self.mem_of(e, None)?;
+                    self.addr(d);
+                    self.i32c(n as i32);
+                    continue;
+                }
+            }
+            let g = self.expr(e, Some(pt))?;
+            self.coerce_top(&g, pt, line)?;
+        }
+        self.op(0x10);
+        self.imm(idx);
+        for (r, t, d) in writebacks {
+            self.load_from(&t, d)?;
+            self.write_reg(r, &t);
+        }
+        let ret = sig.ret.clone();
+        if let Some(d) = rd {
+            match dest {
+                Some(dd) if dd.base == d.base && dd.off == d.off => {}
+                Some(dd) => {
+                    let (s, _) = self.w.size_align(&ret)?;
+                    self.copy(dd, d, s);
+                }
+                None => self.addr(d),
+            }
+        }
+        Ok(ret)
+    }
+
+    fn gen_method(&mut self, recv: &Expr, m: &str, args: &[Arg], want: Option<&Ty>, dest: Option<Dest>, line: u32) -> CResult<Ty> {
+        let rt = self.ty(recv, None)?;
+        // methods of user types
+        let tname = match &rt {
+            Ty::Struct(s) => Some(self.w.prog.structs[*s as usize].name.clone()),
+            Ty::Enum(e) => Some(self.w.prog.enums[*e as usize].name.clone()),
+            _ => None,
+        };
+        if let Some(tn) = tname {
+            let full = format!("{}.{}", tn, m);
+            if let Some(ItemRef::Fn(fid)) = self.w.prog.items.get(&full).cloned() {
+                let mut cargs = vec![CallArg::Expr(recv, Mode::Plain)];
+                cargs.extend(args.iter().map(|a| CallArg::Expr(&a.expr, a.mode)));
+                return self.call_fn(fid, &cargs, dest, line);
+            }
+        }
+        match (&rt, m) {
+            (Ty::Slice(_), "eq") => {
+                let fid = match self.w.prog.lookup(&[], &["__wasm".to_string(), "bytes_eq".to_string()]) {
+                    Some((ItemRef::Fn(f), 2)) => f,
+                    _ => return err(line, "no bytes_eq"),
+                };
+                let cargs = vec![CallArg::Expr(recv, Mode::Plain), CallArg::Expr(&args[0].expr, Mode::Plain)];
+                return self.call_fn(fid, &cargs, dest, line);
+            }
+            (Ty::Slice(_) | Ty::Array(..), "len") => {
+                let e = Expr::new(ExprKind::Field(Box::new(recv.clone()), "len".into()), line);
+                return self.expr(&e, want);
+            }
+            _ => {}
+        }
+        // numeric methods: the receiver's type, or for a literal the context's
+        let t = if rt.is_lit() {
+            let other = args.first().and_then(|a| if self.is_literal(&a.expr) { None } else { self.try_ty(&a.expr) }).and_then(|t| t.concrete());
+            match (other, want.and_then(|w| w.concrete())) {
+                (Some(t), _) => t,
+                (None, Some(w)) if (w.is_float() || w.is_int()) && !m.starts_with("to_") => w,
+                _ => settle(rt.clone()),
+            }
+        } else {
+            rt.clone()
+        };
+        let mut xs: Vec<&Expr> = vec![recv];
+        xs.extend(args.iter().map(|a| &a.expr));
+        self.math(m, &t, &xs, line)
+    }
+
+    /// A call of a std native.
+    fn gen_native(&mut self, name: &str, xs: &[&Expr], want: Option<&Ty>, dest: Option<Dest>, line: u32) -> CResult<Ty> {
+        if name == "std.Default.default" {
+            let t = match want {
+                Some(t) => t.clone(),
+                None => return err(line, "std.Default.default() needs a known type"),
+            };
+            if self.w.class(&t) == Class::Agg {
+                let d = self.agg_dest(&t, dest)?;
+                self.zero_into(&t, d, line)?;
+                return self.agg_result(&t, d, dest);
+            }
+            match self.w.class(&t) {
+                Class::Scalar(I64) => self.i64c(0),
+                Class::Scalar(F32) => self.f32c(0.0),
+                Class::Scalar(F64) => self.f64c(0.0),
+                Class::Scalar(_) => self.i32c(0),
+                Class::Slice => {
+                    self.i32c(0);
+                    self.i32c(0);
+                }
+                _ => {}
+            }
+            return Ok(t);
+        }
+        let (t, m) = if let Some(m) = name.strip_prefix("std.f64.") {
+            (Ty::F64, m)
+        } else if let Some(m) = name.strip_prefix("std.f32.") {
+            (Ty::F32, m)
+        } else {
+            return err(line, format!("{} is not supported in wasm", name));
+        };
+        if m == "from_bits" {
+            let it = Ty::Int(if t == Ty::F32 { IntTy::U32 } else { IntTy::U64 });
+            let g = self.expr(xs[0], Some(&it))?;
+            self.coerce_top(&g, &it, line)?;
+            self.op(if t == Ty::F32 { 0xbe } else { 0xbf });
+            return Ok(t);
+        }
+        self.math(m, &t, xs, line)
+    }
+
+    /// A numeric method `m` on a value of type `t`: `xs[0]` is the receiver.
+    fn math(&mut self, m: &str, t: &Ty, xs: &[&Expr], line: u32) -> CResult<Ty> {
+        let arg = |k: usize| -> CResult<&Expr> { xs.get(k).copied().ok_or_else(|| format!("line {}: {} needs more arguments", line, m)) };
+        // conversions
+        if let Some(to) = m.strip_prefix("to_").filter(|_| m != "to_bits") {
+            let tt = match prim(to) {
+                Some(tt) => tt,
+                None => return err(line, format!("no method {} on {:?}", m, t)),
+            };
+            let g = self.expr(arg(0)?, Some(t))?;
+            self.coerce_top(&g, t, line)?;
+            if *t == Ty::F64 && tt == Ty::F32 {
+                // f64 to f32: a result of zero is +0
+                self.op(0xb6);
+                let v = self.local(F32);
+                self.set(v);
+                self.f32c(0.0);
+                self.get(v);
+                self.get(v);
+                self.f32c(0.0);
+                self.op(0x5b);
+                self.op(0x1b);
+                return Ok(tt);
+            }
+            self.convert(t, &tt, line)?;
+            return Ok(tt);
+        }
+        if m == "to_bits" {
+            self.expr(arg(0)?, Some(t))?;
+            return Ok(match t {
+                Ty::F32 => {
+                    self.op(0xbc);
+                    Ty::Int(IntTy::U32)
+                }
+                Ty::F64 => {
+                    self.op(0xbd);
+                    Ty::Int(IntTy::U64)
+                }
+                _ => return err(line, "to_bits on a non-float"),
+            });
+        }
+        if t.is_int() {
+            return self.int_math(m, t, xs, line);
+        }
+        let f64_ = match t {
+            Ty::F64 => true,
+            Ty::F32 => false,
+            _ => return err(line, format!("no method {} on {:?}", m, t)),
+        };
+        let vt = if f64_ { F64 } else { F32 };
+        let o = |a: u8, b: u8| if f64_ { a } else { b };
+        let mut push = |fx: &mut Self, k: usize| -> CResult<()> {
+            let e = xs.get(k).copied().ok_or_else(|| format!("line {}: {} needs more arguments", line, m))?;
+            let g = fx.expr(e, Some(t))?;
+            if g.is_int() && !g.is_lit() {
+                fx.convert(&g, t, line)?;
+            } else if g == Ty::F32 && f64_ {
+                fx.op(0xbb);
+            }
+            Ok(())
+        };
+        match m {
+            "abs" | "sqrt" | "floor" | "ceil" | "trunc" => {
+                push(self, 0)?;
+                self.op(match m {
+                    "abs" => o(0x99, 0x8b),
+                    "sqrt" => o(0x9f, 0x91),
+                    "floor" => o(0x9c, 0x8e),
+                    "ceil" => o(0x9b, 0x8d),
+                    _ => o(0x9d, 0x8f),
+                });
+                Ok(t.clone())
+            }
+            "min" | "max" => {
+                // Rust semantics: NaN loses
+                push(self, 0)?;
+                push(self, 1)?;
+                self.fminmax(m == "min", vt);
+                Ok(t.clone())
+            }
+            "clamp" => {
+                push(self, 0)?;
+                push(self, 1)?;
+                self.fminmax(false, vt);
+                push(self, 2)?;
+                self.fminmax(true, vt);
+                Ok(t.clone())
+            }
+            "copysign" => {
+                push(self, 0)?;
+                push(self, 1)?;
+                self.op(o(0xa6, 0x98));
+                Ok(t.clone())
+            }
+            "round" => {
+                // half away from zero: trunc(x + copysign(0.5 - ulp/2, x))
+                push(self, 0)?;
+                let x = self.local(vt);
+                self.tee(x);
+                self.op(o(0x9d, 0x8f));
+                let tr = self.local(vt);
+                self.tee(tr);
+                self.get(tr);
+                if f64_ { self.f64c(1.0) } else { self.f32c(1.0) }
+                self.get(x);
+                self.op(o(0xa6, 0x98));
+                self.op(o(0xa0, 0x92));
+                self.get(x);
+                self.get(tr);
+                self.op(o(0xa1, 0x93));
+                self.op(o(0x99, 0x8b));
+                if f64_ { self.f64c(0.5) } else { self.f32c(0.5) }
+                // |x - trunc(x)| < 0.5 keeps trunc(x)
+                self.op(o(0x63, 0x5d));
+                self.op(0x1b);
+                Ok(t.clone())
+            }
+            "fract" => {
+                push(self, 0)?;
+                let x = self.local(vt);
+                self.tee(x);
+                self.get(x);
+                self.op(o(0x9d, 0x8f));
+                self.op(o(0xa1, 0x93));
+                Ok(t.clone())
+            }
+            "signum" => {
+                push(self, 0)?;
+                let x = self.local(vt);
+                self.tee(x);
+                if f64_ { self.f64c(1.0) } else { self.f32c(1.0) }
+                self.get(x);
+                self.op(o(0xa6, 0x98));
+                self.get(x);
+                self.get(x);
+                self.op(o(0x61, 0x5b));
+                self.op(0x1b);
+                Ok(t.clone())
+            }
+            "is_finite" | "is_nan" | "is_infinite" | "is_sign_negative" | "is_sign_positive" => {
+                push(self, 0)?;
+                let x = self.local(vt);
+                self.set(x);
+                match m {
+                    "is_nan" => {
+                        self.get(x);
+                        self.get(x);
+                        self.op(o(0x62, 0x5c));
+                    }
+                    "is_finite" => {
+                        // x - x is 0 only for finite x
+                        self.get(x);
+                        self.get(x);
+                        self.op(o(0xa1, 0x93));
+                        if f64_ { self.f64c(0.0) } else { self.f32c(0.0) }
+                        self.op(o(0x61, 0x5b));
+                    }
+                    "is_infinite" => {
+                        self.get(x);
+                        self.op(o(0x99, 0x8b));
+                        if f64_ { self.f64c(f64::INFINITY) } else { self.f32c(f32::INFINITY) }
+                        self.op(o(0x61, 0x5b));
+                    }
+                    _ => {
+                        self.get(x);
+                        if f64_ {
+                            self.op(0xbd);
+                            self.i64c(0);
+                            self.op(0x53);
+                        } else {
+                            self.op(0xbc);
+                            self.i32c(0);
+                            self.op(0x48);
+                        }
+                        if m == "is_sign_positive" {
+                            self.op(0x45);
+                        }
+                    }
+                }
+                Ok(Ty::Bool)
+            }
+            "mul_add" => {
+                push(self, 0)?;
+                push(self, 1)?;
+                self.op(o(0xa2, 0x94));
+                push(self, 2)?;
+                self.op(o(0xa0, 0x92));
+                Ok(t.clone())
+            }
+            "powi" => {
+                push(self, 0)?;
+                let g = self.expr(arg(1)?, Some(&Ty::Int(IntTy::I32)))?;
+                self.convert(&settle(g), t, line)?;
+                self.lib_call("pow", 2, f64_, line)?;
+                Ok(t.clone())
+            }
+            _ => {
+                let (lib, n) = match m {
+                    "sin" | "cos" | "tan" | "exp" | "exp2" | "expm1" | "ln" | "log2" | "log10" | "ln_1p" | "atan" | "asin" | "acos" | "tanh" | "sinh" | "cosh" | "cbrt" => (m, 1),
+                    "pow" | "powf" => ("pow", 2),
+                    "atan2" | "hypot" | "log" => (m, 2),
+                    _ => return err(line, format!("no method {} on {:?}", m, t)),
+                };
+                for k in 0..n {
+                    push(self, k)?;
+                }
+                self.lib_call(lib, n, f64_, line)?;
+                Ok(t.clone())
+            }
+        }
+    }
+
+    /// min or max of the two floats on the stack, ignoring a NaN operand.
+    fn fminmax(&mut self, min: bool, vt: u8) {
+        let f64_ = vt == F64;
+        let b = self.local(vt);
+        let a = self.local(vt);
+        self.set(b);
+        self.set(a);
+        // isnan(a) ? b : (isnan(b) ? a : min/max(a, b))
+        self.get(b);
+        self.get(a);
+        self.get(a);
+        self.get(b);
+        self.op(if min { if f64_ { 0xa4 } else { 0x96 } } else if f64_ { 0xa5 } else { 0x97 });
+        self.get(b);
+        self.get(b);
+        self.op(if f64_ { 0x62 } else { 0x5c });
+        self.op(0x1b);
+        self.get(a);
+        self.get(a);
+        self.op(if f64_ { 0x62 } else { 0x5c });
+        self.op(0x1b);
+    }
+
+    /// Call a function of the bundled math library with `n` floats on the stack.
+    fn lib_call(&mut self, name: &str, n: usize, f64_: bool, line: u32) -> CResult<()> {
+        let fid = match self.w.prog.lookup(&[], &["__wasm".to_string(), name.to_string()]) {
+            Some((ItemRef::Fn(f), 2)) => f,
+            _ => return err(line, format!("{} is not supported in wasm", name)),
+        };
+        let idx = self.w.fn_ref(fid);
+        if !f64_ {
+            if let Some((ItemRef::Fn(f32fid), 2)) = self.w.prog.lookup(&[], &["__wasm".to_string(), format!("{}f", name)]) {
+                let i = self.w.fn_ref(f32fid);
+                self.op(0x10);
+                self.imm(i);
+                return Ok(());
+            }
+            // promote the f32 arguments
+            let mut tmps = vec![];
+            for _ in 0..n {
+                let l = self.local(F32);
+                self.set(l);
+                tmps.push(l);
+            }
+            for l in tmps.into_iter().rev() {
+                self.get(l);
+                self.op(0xbb);
+            }
+        }
+        self.op(0x10);
+        self.imm(idx);
+        if !f64_ {
+            self.op(0xb6);
+        }
+        Ok(())
+    }
+
+    fn int_math(&mut self, m: &str, t: &Ty, xs: &[&Expr], line: u32) -> CResult<Ty> {
+        let t = settle(t.clone());
+        let vt = if int_bits(&t) == 64 { I64 } else { I32 };
+        let push = |fx: &mut Self, k: usize| -> CResult<()> {
+            let e = xs.get(k).copied().ok_or_else(|| format!("line {}: {} needs more arguments", line, m))?;
+            let g = fx.expr(e, Some(&t))?;
+            fx.coerce_top(&g, &t, line)
+        };
+        let lt = |fx: &mut Self| -> CResult<()> { fx.compare("<", &t, line) };
+        match m {
+            "min" | "max" | "clamp" => {
+                let mut steps: Vec<bool> = vec![m == "min"];
+                if m == "clamp" {
+                    steps = vec![false, true];
+                }
+                push(self, 0)?;
+                for (k, is_min) in steps.into_iter().enumerate() {
+                    push(self, k + 1)?;
+                    let b = self.local(vt);
+                    let a = self.local(vt);
+                    self.set(b);
+                    self.set(a);
+                    self.get(a);
+                    self.get(b);
+                    self.get(a);
+                    self.get(b);
+                    lt(self)?;
+                    if !is_min {
+                        self.op(0x45);
+                    }
+                    self.op(0x1b);
+                }
+                Ok(t)
+            }
+            "abs" => {
+                push(self, 0)?;
+                let a = self.local(vt);
+                self.tee(a);
+                if vt == I64 {
+                    self.i64c(0);
+                    self.get(a);
+                    self.op(0x7d);
+                } else {
+                    self.i32c(0);
+                    self.get(a);
+                    self.op(0x6b);
+                }
+                self.get(a);
+                if vt == I64 {
+                    self.i64c(0);
+                } else {
+                    self.i32c(0);
+                }
+                self.compare(">=", &t, line)?;
+                self.op(0x1b);
+                Ok(t)
+            }
+            _ => err(line, format!("no method {} on {:?}", m, t)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- functions and the module
+
+pub const WASM_MATH: &str = include_str!("wasm_math.blood");
+
+fn fn_wraps(d: &FnDecl) -> bool {
+    d.attrs.iter().any(|a| a.path.last().map(|s| s == "overflow").unwrap_or(false) && attr_string(a).as_deref() == Some("wrap"))
+}
+
+impl Wasm {
+    fn compile_fn(&mut self, fid: u32) -> CResult<Func> {
+        let prog = self.prog.clone();
+        let f = &prog.fns[fid as usize];
+        let sig = self.sig(fid)?;
+        let body = match f.decl.body.get()? {
+            Some(b) => b,
+            None => return Err(format!("{} has no body", f.name)),
+        };
+        self.compile_body(&f.name, &f.ns, fn_wraps(&f.decl), &sig.params, &sig.ret, body, f.decl.line, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_body(
+        &mut self,
+        fname: &str,
+        ns: &[String],
+        wrap: bool,
+        params: &[(String, Ty, Mode)],
+        ret: &Ty,
+        body: Rc<Block>,
+        line: u32,
+        caps: Option<Vec<(String, Ty, u32)>>,
+    ) -> CResult<Func> {
+        let (ps, rs) = self.abi_of(params, ret, caps.is_some());
+        let ty = self.type_index(ps.clone(), rs);
+        let sig = Sig { params: params.to_vec(), ret: ret.clone() };
+        let mut fx = Fx {
+            w: self,
+            ns: ns.to_vec(),
+            wrap,
+            locals: vec![],
+            scopes: vec![vec![]],
+            wtypes: ps.clone(),
+            nparams: ps.len() as u32,
+            code: vec![],
+            frame: 0,
+            fp: 0,
+            old_sp: 0,
+            depth: 0,
+            loops: vec![],
+            ret: sig.ret.clone(),
+            sret: None,
+            memo: HashMap::new(),
+        };
+        struct F<'a> {
+            name: &'a str,
+            decl: D,
+        }
+        struct D {
+            line: u32,
+        }
+        let f = F { name: fname, decl: D { line } };
+        let mut pi = 0u32;
+        let ret_agg = fx.w.class(&sig.ret) == Class::Agg;
+        if ret_agg {
+            fx.sret = Some(0);
+            pi = 1;
+        }
+        if let Some(caps) = &caps {
+            for (n, t, off) in caps {
+                fx.declare(n, t.clone(), Store::Mem(Dest { base: pi, off: *off }));
+            }
+            pi += 1;
+        }
+        fx.fp = fx.local(I32);
+        fx.old_sp = fx.local(I32);
+        for (name, t, mode) in &sig.params {
+            let c = fx.w.class(t);
+            if *mode == Mode::Mut && c != Class::Slice {
+                fx.declare(name, t.clone(), Store::Mem(Dest { base: pi, off: 0 }));
+                pi += 1;
+                continue;
+            }
+            match c {
+                Class::Unit => {
+                    fx.declare(name, t.clone(), Store::Reg(u32::MAX));
+                }
+                Class::Scalar(_) => {
+                    fx.declare(name, t.clone(), Store::Reg(pi));
+                    pi += 1;
+                }
+                Class::Slice => {
+                    fx.declare(name, t.clone(), Store::Reg(pi));
+                    pi += 2;
+                }
+                Class::Agg => {
+                    // the caller's value is copied: the callee may change its parameter
+                    let (s, a) = fx.w.size_align(t)?;
+                    let o = fx.slot(s, a);
+                    let d = fx.fp_dest(o);
+                    fx.addr(d);
+                    fx.get(pi);
+                    fx.memcpy(s);
+                    fx.declare(name, t.clone(), Store::Mem(d));
+                    pi += 1;
+                }
+            }
+        }
+        let ret = sig.ret.clone();
+        let be = Expr::new(ExprKind::Block(body.clone()), f.decl.line);
+        if ret_agg {
+            fx.gen_into(&be, &ret, Dest { base: 0, off: 0 }).map_err(|e| format!("{}: {}", f.name, e))?;
+        } else {
+            let g = fx.expr(&be, Some(&ret)).map_err(|e| format!("{}: {}", f.name, e))?;
+            if g == Ty::Never {
+            } else if ret == Ty::Unit {
+                fx.drop_value(&g);
+            } else if g == Ty::Unit {
+                // the body ends in a statement: every path returned already
+                fx.op(0x00);
+            } else {
+                fx.coerce_top(&g, &ret, f.decl.line).map_err(|e| format!("{}: {}", f.name, e))?;
+            }
+        }
+        // epilogue
+        fx.get(fx.old_sp);
+        fx.op(0x24);
+        fx.imm(G_SP);
+        fx.op(0x0b);
+        let frame = align_up(fx.frame, 16);
+        let mut code = vec![];
+        if frame > 0 {
+            code.push(0x23);
+            uleb(&mut code, G_SP as u64);
+            code.push(0x22);
+            uleb(&mut code, fx.old_sp as u64);
+            code.push(0x41);
+            sleb(&mut code, frame as i64);
+            code.push(0x6b);
+            code.push(0x22);
+            uleb(&mut code, fx.fp as u64);
+            code.push(0x24);
+            uleb(&mut code, G_SP as u64);
+        } else {
+            code.push(0x23);
+            uleb(&mut code, G_SP as u64);
+            code.push(0x21);
+            uleb(&mut code, fx.old_sp as u64);
+        }
+        code.extend_from_slice(&fx.code);
+        let locals = fx.wtypes[fx.nparams as usize..].to_vec();
+        Ok(Func { ty, locals, code })
+    }
+
+    fn runtime(&mut self) {
+        let t_void = self.type_index(vec![], vec![]);
+        let t_alloc = self.type_index(vec![I32, I32], vec![I32]);
+        let t_free = self.type_index(vec![I32, I32], vec![]);
+        let t_ptr = self.type_index(vec![], vec![I32]);
+        let t_trap = self.type_index(vec![I32], vec![]);
+        let mut c = Asm::default();
+        c.b(&[0x0b]);
+        self.funcs[F_CTORS as usize] = Some(Func { ty: t_void, locals: vec![], code: c.0 });
+        // size class: n = next power of two >= max(size, 16), cls = log2(n)
+        fn class(c: &mut Asm) {
+            c.get(0);
+            c.i32(16);
+            c.get(0);
+            c.i32(16);
+            c.b(&[0x4b, 0x1b]); // gt_u, select
+            c.i32(1);
+            c.b(&[0x6b, 0x67]); // sub, clz
+            c.set(3);
+            c.i32(32);
+            c.get(3);
+            c.b(&[0x6b]);
+            c.set(3); // cls
+            c.get(3);
+            c.i32(2);
+            c.b(&[0x74]);
+            c.i32(FREE_HEADS as i32);
+            c.b(&[0x6a]);
+            c.set(5); // head address
+        }
+        // blood_alloc(size, align): locals 2 n, 3 cls, 4 p, 5 head/new heap
+        let mut c = Asm::default();
+        class(&mut c);
+        c.i32(1);
+        c.get(3);
+        c.b(&[0x74]);
+        c.set(2);
+        // reuse a freed block of the class
+        c.get(5);
+        c.load(0);
+        c.tee(4);
+        c.i32(0);
+        c.b(&[0x47]);
+        c.get(1);
+        c.i32(17);
+        c.b(&[0x49, 0x71]); // lt_u, and
+        c.b(&[0x04, 0x40]);
+        c.get(5);
+        c.get(4);
+        c.load(0);
+        c.store(0);
+        c.get(4);
+        c.b(&[0x0f, 0x0b]);
+        // bump
+        c.get(1);
+        c.i32(16);
+        c.get(1);
+        c.i32(16);
+        c.b(&[0x4b, 0x1b]);
+        c.set(1);
+        c.gget(G_HEAP);
+        c.get(1);
+        c.b(&[0x6a]);
+        c.i32(1);
+        c.b(&[0x6b]);
+        c.i32(0);
+        c.get(1);
+        c.b(&[0x6b, 0x71]);
+        c.tee(4);
+        c.get(2);
+        c.b(&[0x6a]);
+        c.tee(5);
+        c.b(&[0x3f, 0x00]); // memory.size
+        c.i32(16);
+        c.b(&[0x74, 0x4b]); // shl, gt_u
+        c.b(&[0x04, 0x40]);
+        c.get(5);
+        c.b(&[0x3f, 0x00]);
+        c.i32(16);
+        c.b(&[0x74, 0x6b]);
+        c.i32(65535);
+        c.b(&[0x6a]);
+        c.i32(16);
+        c.b(&[0x76]);
+        c.b(&[0x40, 0x00]); // memory.grow
+        c.i32(-1);
+        c.b(&[0x46, 0x04, 0x40]);
+        c.i32(0);
+        c.b(&[0x0f, 0x0b]);
+        c.b(&[0x0b]);
+        c.get(5);
+        c.gset(G_HEAP);
+        c.get(4);
+        c.b(&[0x0b]);
+        self.funcs[F_ALLOC as usize] = Some(Func { ty: t_alloc, locals: vec![I32; 4], code: c.0 });
+        // blood_free(ptr, size)
+        let mut c = Asm::default();
+        c.get(0);
+        c.b(&[0x45, 0x04, 0x40, 0x0f, 0x0b]);
+        // class() reads the size from local 0: swap through local 2
+        c.get(0);
+        c.set(2);
+        c.get(1);
+        c.set(0);
+        class(&mut c);
+        c.get(2);
+        c.get(5);
+        c.load(0);
+        c.store(0);
+        c.get(5);
+        c.get(2);
+        c.store(0);
+        c.b(&[0x0b]);
+        self.funcs[F_FREE as usize] = Some(Func { ty: t_free, locals: vec![I32; 4], code: c.0 });
+        let mut c = Asm::default();
+        c.gget(G_TRAP);
+        c.b(&[0x0b]);
+        self.funcs[F_TRAP_PTR as usize] = Some(Func { ty: t_ptr, locals: vec![], code: c.0 });
+        let mut c = Asm::default();
+        c.get(0);
+        c.gset(G_TRAP);
+        c.b(&[0x00, 0x0b]);
+        self.funcs[F_TRAP as usize] = Some(Func { ty: t_trap, locals: vec![], code: c.0 });
+    }
+
+    fn emit(&mut self) -> Vec<u8> {
+        let mut out = b"\0asm".to_vec();
+        out.extend_from_slice(&1u32.to_le_bytes());
+        let mut b = vec![];
+        uleb(&mut b, self.types.len() as u64);
+        for (ps, rs) in &self.types {
+            b.push(0x60);
+            uleb(&mut b, ps.len() as u64);
+            b.extend_from_slice(ps);
+            uleb(&mut b, rs.len() as u64);
+            b.extend_from_slice(rs);
+        }
+        section(&mut out, 1, &b);
+        let funcs: Vec<Func> = self.funcs.drain(..).map(|f| f.expect("function compiled")).collect();
+        let mut b = vec![];
+        uleb(&mut b, funcs.len() as u64);
+        for f in &funcs {
+            uleb(&mut b, f.ty as u64);
+        }
+        section(&mut out, 3, &b);
+        if !self.table.is_empty() {
+            let mut b = vec![1, 0x70, 0];
+            uleb(&mut b, self.table.len() as u64);
+            section(&mut out, 4, &b);
+        }
+        // memory: data, then the stack, then the heap
+        let data_end = DATA_BASE + self.data.len() as u32;
+        let stack_top = align_up(data_end, 16) + STACK_SIZE;
+        let heap = stack_top;
+        let pages = (heap + 65535) / 65536 + 1;
+        let mut b = vec![1, 0];
+        uleb(&mut b, pages as u64);
+        section(&mut out, 5, &b);
+        let mut b = vec![3];
+        for v in [stack_top, heap, 0] {
+            b.extend_from_slice(&[I32, 1, 0x41]);
+            sleb(&mut b, v as i64);
+            b.push(0x0b);
+        }
+        section(&mut out, 6, &b);
+        let mut ex: Vec<(String, u8, u32)> = vec![("memory".into(), 2, 0)];
+        ex.push(("__wasm_call_ctors".into(), 0, F_CTORS));
+        ex.push(("blood_alloc".into(), 0, F_ALLOC));
+        ex.push(("blood_free".into(), 0, F_FREE));
+        ex.push(("__blood_last_trap_ptr".into(), 0, F_TRAP_PTR));
+        for (n, i) in &self.exports {
+            ex.push((n.clone(), 0, *i));
+        }
+        let mut b = vec![];
+        uleb(&mut b, ex.len() as u64);
+        for (n, k, i) in &ex {
+            name_bytes(&mut b, n);
+            b.push(*k);
+            uleb(&mut b, *i as u64);
+        }
+        section(&mut out, 7, &b);
+        if !self.table.is_empty() {
+            let mut b = vec![1, 0, 0x41, 0, 0x0b];
+            uleb(&mut b, self.table.len() as u64);
+            for i in &self.table {
+                uleb(&mut b, *i as u64);
+            }
+            section(&mut out, 9, &b);
+        }
+        let mut b = vec![];
+        uleb(&mut b, funcs.len() as u64);
+        for f in &funcs {
+            let mut body = vec![];
+            let mut groups: Vec<(u32, u8)> = vec![];
+            for &t in &f.locals {
+                match groups.last_mut() {
+                    Some(g) if g.1 == t => g.0 += 1,
+                    _ => groups.push((1, t)),
+                }
+            }
+            uleb(&mut body, groups.len() as u64);
+            for (n, t) in groups {
+                uleb(&mut body, n as u64);
+                body.push(t);
+            }
+            body.extend_from_slice(&f.code);
+            uleb(&mut b, body.len() as u64);
+            b.extend_from_slice(&body);
+        }
+        section(&mut out, 10, &b);
+        let data_section = !self.data.is_empty();
+        if data_section {
+            let mut b = vec![1, 0, 0x41];
+            sleb(&mut b, DATA_BASE as i64);
+            b.push(0x0b);
+            uleb(&mut b, self.data.len() as u64);
+            b.extend_from_slice(&self.data);
+            section(&mut out, 11, &b);
+        }
+        // function names, for traces
+        let mut names: Vec<(u32, String)> = vec![
+            (F_CTORS, "__wasm_call_ctors".into()),
+            (F_ALLOC, "blood_alloc".into()),
+            (F_FREE, "blood_free".into()),
+            (F_TRAP_PTR, "__blood_last_trap_ptr".into()),
+            (F_TRAP, "__blood_trap".into()),
+        ];
+        for (fid, i) in &self.fn_index {
+            names.push((*i, self.prog.fns[*fid as usize].name.clone()));
+        }
+        names.sort();
+        let mut sub = vec![];
+        uleb(&mut sub, names.len() as u64);
+        for (i, n) in &names {
+            uleb(&mut sub, *i as u64);
+            name_bytes(&mut sub, n);
+        }
+        let mut b = vec![];
+        name_bytes(&mut b, "name");
+        b.push(1);
+        uleb(&mut b, sub.len() as u64);
+        b.extend_from_slice(&sub);
+        section(&mut out, 0, &b);
+        out
+    }
+}
+
+#[derive(Default)]
+struct Asm(Vec<u8>);
+
+impl Asm {
+    fn b(&mut self, x: &[u8]) {
+        self.0.extend_from_slice(x);
+    }
+    fn get(&mut self, l: u32) {
+        self.0.push(0x20);
+        uleb(&mut self.0, l as u64);
+    }
+    fn set(&mut self, l: u32) {
+        self.0.push(0x21);
+        uleb(&mut self.0, l as u64);
+    }
+    fn tee(&mut self, l: u32) {
+        self.0.push(0x22);
+        uleb(&mut self.0, l as u64);
+    }
+    fn gget(&mut self, g: u32) {
+        self.0.push(0x23);
+        uleb(&mut self.0, g as u64);
+    }
+    fn gset(&mut self, g: u32) {
+        self.0.push(0x24);
+        uleb(&mut self.0, g as u64);
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.push(0x41);
+        sleb(&mut self.0, v as i64);
+    }
+    fn load(&mut self, off: u32) {
+        self.0.extend_from_slice(&[0x28, 2]);
+        uleb(&mut self.0, off as u64);
+    }
+    fn store(&mut self, off: u32) {
+        self.0.extend_from_slice(&[0x36, 2]);
+        uleb(&mut self.0, off as u64);
+    }
+}
+
+/// Compile the functions a wasm module of `entry` exports: the `@export` functions of the entry's root
+/// namespace.
+pub fn build(prog: Rc<Program>, entry: &str) -> Result<Vec<u8>, String> {
+    let root = entry.split('.').next().unwrap_or("").to_string();
+    let mut w = Wasm::new(prog.clone());
+    w.runtime();
+    match prog.lookup(&[], &entry.split('.').map(|s| s.to_string()).collect::<Vec<_>>()) {
+        Some((ItemRef::Fn(_), _)) => {}
+        _ => return Err(format!("no function {}", entry)),
+    }
+    for (fid, f) in prog.fns.iter().enumerate() {
+        if f.ns.first() != Some(&root) {
+            continue;
+        }
+        for a in &f.decl.attrs {
+            if a.path.last().map(|s| s == "export").unwrap_or(false) {
+                let name = attr_string(a).unwrap_or_else(|| f.decl.name.last().cloned().unwrap_or_default());
+                let i = w.fn_ref(fid as u32);
+                w.exports.push((name, i));
+            }
+        }
+    }
+    if let Ok(path) = std::env::var("BLOOD_WASM_ABI") {
+        // name|param kinds|result, for test harnesses
+        let mut out = String::new();
+        let exports = w.exports.clone();
+        let inv: HashMap<u32, u32> = w.fn_index.iter().map(|(f, i)| (*i, *f)).collect();
+        for (name, i) in exports {
+            let sig = w.sig(inv[&i])?;
+            let kind = |t: &Ty| -> String {
+                match t {
+                    Ty::Slice(et) => format!("[{}]", ty_name(et)),
+                    t => ty_name(t),
+                }
+            };
+            let ps: Vec<String> = sig.params.iter().map(|(_, t, m)| format!("{}{}", if *m == Mode::Mut { "mut " } else { "" }, kind(t))).collect();
+            out.push_str(&format!("{}|{}|{}\n", name, ps.join(","), kind(&sig.ret)));
+        }
+        let _ = std::fs::write(path, out);
+    }
+    let mut errors = vec![];
+    while let Some(fid) = w.queue.pop() {
+        let idx = w.fn_index[&fid];
+        match w.compile_fn(fid) {
+            Ok(f) => w.funcs[idx as usize] = Some(f),
+            Err(e) => {
+                errors.push(e);
+                let t = w.type_index(vec![], vec![]);
+                w.funcs[idx as usize] = Some(Func { ty: t, locals: vec![], code: vec![0x0b] });
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(w.emit())
+}
+
+fn ty_name(t: &Ty) -> String {
+    match t {
+        Ty::Int(it) => format!("{:?}", it).to_lowercase(),
+        Ty::F32 => "f32".into(),
+        Ty::F64 => "f64".into(),
+        Ty::Bool => "bool".into(),
+        Ty::Unit => "unit".into(),
+        t => format!("{:?}", t),
+    }
+}
+
+/// Every expression in a block, depth first.
+fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { init, els, .. } => {
+                if let Some(e) = init {
+                    walk_expr(e, f);
+                }
+                if let Some(b) = els {
+                    walk_block(b, f);
+                }
+            }
+            Stmt::Expr(e) => walk_expr(e, f),
+            Stmt::Item(_) => {}
+        }
+    }
+}
+
+fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    use ExprKind::*;
+    match &e.kind {
+        Str(segs) | CStr(segs) => {
+            for s in segs {
+                if let StrSeg::Expr(x) = s {
+                    walk_expr(x, f)
+                }
+            }
+        }
+        Field(x, _) | OptField(x, _) | Generic(x, _) | Unary(_, x) | Try(x) | Fail(x) | TryExpr(x) | Move(x) | Cast(x, _) | Attributed(_, x) | Is(x, _) => walk_expr(x, f),
+        Call(c, args) => {
+            walk_expr(c, f);
+            for a in args {
+                walk_expr(&a.expr, f)
+            }
+        }
+        Index(a, b) | Binary(_, a, b) | Assign(_, a, b) | Default(a, b) | Repeat(a, b) => {
+            walk_expr(a, f);
+            walk_expr(b, f)
+        }
+        Range(a, b, _) => {
+            if let Some(a) = a {
+                walk_expr(a, f)
+            }
+            if let Some(b) = b {
+                walk_expr(b, f)
+            }
+        }
+        StructLit(p, fs, base) => {
+            walk_expr(p, f);
+            for (_, x) in fs {
+                walk_expr(x, f)
+            }
+            if let Some(b) = base {
+                walk_expr(b, f)
+            }
+        }
+        DotStructLit(_, fs) => {
+            for (_, x) in fs {
+                walk_expr(x, f)
+            }
+        }
+        Array(xs) | Tuple(xs) | Provide(xs, _) => {
+            for x in xs {
+                walk_expr(x, f)
+            }
+            if let Provide(_, b) = &e.kind {
+                walk_block(b, f)
+            }
+        }
+        MapLit(kv) => {
+            for (k, v) in kv {
+                walk_expr(k, f);
+                walk_expr(v, f)
+            }
+        }
+        Block(b) | Loop(b, _) | Defer(b) | Errdefer(b) | Fork(b) | Scope(b) => walk_block(b, f),
+        If(c, t, els) => {
+            walk_expr(c, f);
+            walk_block(t, f);
+            if let Some(x) = els {
+                walk_expr(x, f)
+            }
+        }
+        IfLet(_, x, t, els) => {
+            walk_expr(x, f);
+            walk_block(t, f);
+            if let Some(x) = els {
+                walk_expr(x, f)
+            }
+        }
+        Match(x, arms) => {
+            walk_expr(x, f);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    walk_expr(g, f)
+                }
+                walk_expr(&a.body, f)
+            }
+        }
+        TryCatch(b, arms) => {
+            walk_block(b, f);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    walk_expr(g, f)
+                }
+                walk_expr(&a.body, f)
+            }
+        }
+        While(c, b, _) => {
+            walk_expr(c, f);
+            walk_block(b, f)
+        }
+        For(_, _, it, b, _) => {
+            walk_expr(it, f);
+            walk_block(b, f)
+        }
+        Break(_, Some(x)) | Return(Some(x)) => walk_expr(x, f),
+        LoopState(vs, b) => {
+            for (_, _, x) in vs {
+                walk_expr(x, f)
+            }
+            walk_block(b, f)
+        }
+        Comprehension(a, _, b, c) => {
+            walk_expr(a, f);
+            walk_expr(b, f);
+            if let Some(c) = c {
+                walk_expr(c, f)
+            }
+        }
+        Assert(a, b) => {
+            walk_expr(a, f);
+            if let Some(b) = b {
+                walk_expr(b, f)
+            }
+        }
+        Closure(c) => walk_block(&c.body, f),
+        _ => {}
+    }
+}
+
+impl<'w> Fx<'w> {
+    fn closure(&mut self, c: &Rc<Closure>, want: Option<&Ty>, line: u32) -> CResult<Ty> {
+        let ns = self.ns.clone();
+        let (wps, wret) = match want {
+            Some(Ty::Fn(ps, r)) => (Some(ps.clone()), Some(r.clone())),
+            _ => (None, None),
+        };
+        let mut params = vec![];
+        for (k, p) in c.params.iter().enumerate() {
+            let t = match &p.ty {
+                Some(te) => self.w.resolve_type(&ns, te, line)?,
+                None => match wps.as_ref().and_then(|v| v.get(k).cloned()) {
+                    Some(t) => t,
+                    None => return err(line, format!("closure parameter {} needs a type", p.name)),
+                },
+            };
+            params.push((p.name.clone(), t, p.mode));
+        }
+        let ret = match &c.ret {
+            Some(te) => self.w.resolve_type(&ns, te, line)?,
+            None => match wret {
+                Some(r) => (*r).clone(),
+                None => return err(line, "a closure needs a return type"),
+            },
+        };
+        // captured variables are copied into an environment in the frame
+        let mut names: Vec<String> = vec![];
+        walk_block(&c.body, &mut |e| {
+            if let ExprKind::Ident(n) = &e.kind {
+                if !names.contains(n) {
+                    names.push(n.clone())
+                }
+            }
+        });
+        let mut caps = vec![];
+        let mut off = 0;
+        let mut al = 4;
+        for n in names {
+            if params.iter().any(|p| p.0 == n) {
+                continue;
+            }
+            if let Some(i) = self.find(&n) {
+                let t = self.locals[i].ty.clone();
+                let (s, a) = self.w.size_align(&t)?;
+                off = align_up(off, a);
+                caps.push((n, t, off, i));
+                off += s;
+                al = al.max(a);
+            }
+        }
+        let env = self.slot(off.max(1), al);
+        let envd = self.fp_dest(env);
+        for (_, t, o, i) in &caps {
+            self.read_local(*i)?;
+            self.store_to(t, Dest { base: self.fp, off: env + o })?;
+        }
+        let fidx = self.w.funcs.len();
+        self.w.funcs.push(None);
+        let capdecl: Vec<(String, Ty, u32)> = caps.iter().map(|(n, t, o, _)| (n.clone(), t.clone(), *o)).collect();
+        let func = self.w.compile_body("<closure>", &ns, self.wrap, &params, &ret, c.body.clone(), line, Some(capdecl))?;
+        self.w.funcs[fidx] = Some(func);
+        self.w.table.push(fidx as u32);
+        let tidx = self.w.table.len() - 1;
+        self.i32c(tidx as i32);
+        self.addr(envd);
+        Ok(Ty::Fn(Rc::new(params.into_iter().map(|p| p.1).collect()), Rc::new(ret)))
+    }
+
+    fn call_closure(&mut self, i: usize, ps: &[Ty], ret: &Ty, args: &[Arg], dest: Option<Dest>, line: u32) -> CResult<Ty> {
+        if args.len() != ps.len() {
+            return err(line, format!("the closure takes {} arguments", ps.len()));
+        }
+        self.read_local(i)?;
+        let env = self.local(I32);
+        let tidx = self.local(I32);
+        self.set(env);
+        self.set(tidx);
+        let params: Vec<(String, Ty, Mode)> = ps.iter().map(|t| (String::new(), t.clone(), Mode::Plain)).collect();
+        let (wps, wrs) = self.w.abi_of(&params, ret, true);
+        let ty = self.w.type_index(wps, wrs);
+        let ret_agg = self.w.class(ret) == Class::Agg;
+        let mut rd = None;
+        if ret_agg {
+            let d = match dest {
+                Some(d) if d.base == self.fp => d,
+                _ => {
+                    let (s, a) = self.w.size_align(ret)?;
+                    let o = self.slot(s, a);
+                    self.fp_dest(o)
+                }
+            };
+            rd = Some(d);
+            self.addr(d);
+        }
+        self.get(env);
+        for (k, a) in args.iter().enumerate() {
+            let g = self.expr(&a.expr, Some(&ps[k]))?;
+            self.coerce_top(&g, &ps[k], line)?;
+        }
+        self.get(tidx);
+        self.op(0x11);
+        self.imm(ty);
+        self.op(0x00);
+        if let Some(d) = rd {
+            match dest {
+                Some(dd) if dd.base == d.base && dd.off == d.off => {}
+                Some(dd) => {
+                    let (s, _) = self.w.size_align(ret)?;
+                    self.copy(dd, d, s);
+                }
+                None => self.addr(d),
+            }
+        }
+        Ok(ret.clone())
+    }
 }

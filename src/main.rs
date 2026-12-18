@@ -11,6 +11,7 @@ mod net;
 mod methods;
 mod parser;
 mod prelude;
+mod wasm;
 mod program;
 mod stdlib;
 mod simd;
@@ -380,6 +381,34 @@ fn cmd_test(root: &Path, filter: Option<String>, files: Vec<String>) -> i32 {
     }
 }
 
+fn cmd_build_wasm(root: &Path, entry: &str, out: &str) -> i32 {
+    let mut prog = match load_program(root) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    prog.load_source("<wasm-math>", wasm::WASM_MATH.as_bytes(), "std");
+    if !prog.errors.is_empty() {
+        eprintln!("{}", prog.errors.join("\n"));
+        return 1;
+    }
+    match wasm::build(std::rc::Rc::new(prog), entry) {
+        Ok(bytes) => match std::fs::write(out, bytes) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("blood: cannot write {}: {}", out, e);
+                1
+            }
+        },
+        Err(e) => {
+            eprintln!("{}", e);
+            1
+        }
+    }
+}
+
 fn cmd_check(root: &Path) -> i32 {
     let prog = match load_program(root) {
         Ok(p) => p,
@@ -524,7 +553,15 @@ fn main_inner() -> i32 {
         let args: Vec<String> = std::env::args().skip(1).collect();
         return run_entry(prog, &b.entry.clone(), args, &b.c_libs);
     }
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    // `--db STORE`: where `load DIR` records the workspace later commands use
+    let mut db: Option<PathBuf> = None;
+    if let Some(k) = args.iter().position(|a| a == "--db") {
+        if k + 1 < args.len() {
+            db = Some(PathBuf::from(&args[k + 1]));
+            args.drain(k..k + 2);
+        }
+    }
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
     if cmd == "__bench-parse" {
         let srcs: Vec<(String, Vec<u8>)> = args[2..].iter().map(|f| (f.clone(), std::fs::read(f).unwrap())).collect();
@@ -548,7 +585,8 @@ fn main_inner() -> i32 {
         return 0;
     }
     let cwd = std::env::current_dir().unwrap_or_default();
-    let root = || match find_root(&cwd) {
+    let loaded = db.as_ref().and_then(|d| std::fs::read_to_string(d.join("workspace")).ok()).map(|s| PathBuf::from(s.trim()));
+    let root = || match find_root(&cwd).or_else(|| loaded.clone()) {
         Some(r) => r,
         None => {
             eprintln!("blood: no workspace.blood or package.blood found");
@@ -561,7 +599,20 @@ fn main_inner() -> i32 {
             0
         }
         "load" | "fetch" => {
-            let r = root();
+            let r = match args.get(2) {
+                Some(d) => match find_root(Path::new(d)) {
+                    Some(r) => std::fs::canonicalize(&r).unwrap_or(r),
+                    None => {
+                        eprintln!("blood: no workspace.blood or package.blood in {}", d);
+                        return 1;
+                    }
+                },
+                None => root(),
+            };
+            if let Some(d) = &db {
+                let _ = std::fs::create_dir_all(d);
+                let _ = std::fs::write(d.join("workspace"), r.to_string_lossy().as_bytes());
+            }
             match load_program(&r) {
                 Ok(p) => {
                     println!("loaded {} packages", p.packages.len());
@@ -594,6 +645,7 @@ fn main_inner() -> i32 {
         "build" => {
             let mut entry = None;
             let mut out = None;
+            let mut target = String::new();
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -601,7 +653,11 @@ fn main_inner() -> i32 {
                         out = args.get(i + 1).cloned();
                         i += 1;
                     }
-                    "--target" | "--emit-header" | "--std-store" => i += 1,
+                    "--target" => {
+                        target = args.get(i + 1).cloned().unwrap_or_default();
+                        i += 1;
+                    }
+                    "--emit-header" | "--std-store" => i += 1,
                     a if a.starts_with("--") => {}
                     a => entry = Some(a.to_string()),
                 }
@@ -613,6 +669,7 @@ fn main_inner() -> i32 {
                 p.packages.iter().find_map(|p| p.entry.clone())
             });
             match (entry, out) {
+                (Some(e), Some(o)) if target.starts_with("wasm32") => cmd_build_wasm(&r, &e, &o),
                 (Some(e), Some(o)) => cmd_build(&r, &e, &o),
                 (Some(_), None) => 0,
                 _ => {
