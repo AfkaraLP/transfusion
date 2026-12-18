@@ -353,12 +353,24 @@ impl Program {
 
     /// Resolve an item path from a namespace context: returns (item, number of segments consumed).
     pub fn lookup(&self, ns: &[String], segs: &[String]) -> Option<(ItemRef, usize)> {
+        // the base that resolves the most segments wins; ties go to the innermost namespace
+        let mut best: Option<(ItemRef, usize)> = None;
         for k in (0..=ns.len()).rev() {
             if let Some(r) = self.try_base(&ns[..k], segs) {
-                return Some(r);
+                if r.1 == segs.len() {
+                    return Some(r);
+                }
+                if best.as_ref().map(|b| r.1 > b.1).unwrap_or(true) {
+                    best = Some(r);
+                }
             }
         }
-        self.try_base(&["std".to_string()], segs)
+        if let Some(r) = self.try_base(&["std".to_string()], segs) {
+            if best.as_ref().map(|b| r.1 > b.1).unwrap_or(true) {
+                best = Some(r);
+            }
+        }
+        best
     }
 
     pub fn resolve_type(&self, ns: &[String], t: &TypeExpr) -> RType {

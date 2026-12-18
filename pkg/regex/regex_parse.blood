@@ -1,0 +1,755 @@
+/// regex.parse: the text of a split pattern into the tree `regex.pattern` compiles. This is its
+/// first half, for a caller that wants the tree itself: `pat_class` and `pat_escape` read one
+/// class or escape into the scalars it matches, then `parse`/`parse_unicode` read the whole text
+/// and `PatternInfo` derives what later stages need. The frame machine is `regex_parse_tree.blood`;
+/// the scalar sets and folding are `regex_parse_sets.blood`.
+namespace regex;
+
+/// Left-associative binary set operator inside a bracketed character class.
+priv copy enum SetOp {
+    None,
+    And,
+    Diff,
+    SymDiff,
+}
+
+priv fn pat_apply_set_op(op: SetOp, acc: Set, cur: Set) -> Set {
+    match op {
+        SetOp.None => cur,
+        SetOp.And => pat_intersect(acc, cur),
+        SetOp.Diff => pat_difference(acc, cur),
+        SetOp.SymDiff => pat_sym_difference(acc, cur),
+    }
+}
+
+/// A `[ ... ]` class at the cursor, as the scalars it matches, supporting Rust `regex-syntax`
+/// nested `[...]` and left-associative set operations (`&&`, `--`, `~~`).
+priv fn pat_class(mut p: Parser, u: Unicode) -> Set fails { Refused } {
+    pat_class_depth(mut p, u, 0)?
+}
+
+priv fn pat_drain_class_quote(mut p: Parser) {
+    if !p.pcre_mode { return };
+    while p.at + 1 < p.text.len && p.text.byte(p.at) == 92 {
+        let qb: u8 = p.text.byte(p.at + 1);
+        if !p.in_quote && qb == 81 {
+            p.in_quote = true;
+            p.at = p.at + 2;
+        } else if qb == 69 {
+            p.in_quote = false;
+            p.at = p.at + 2;
+        } else {
+            break ()
+        };
+    };
+}
+
+priv fn pat_class_depth(mut p: Parser, u: Unicode, depth: u64) -> Set fails { Refused } {
+    if depth >= PAT_DEPTH {
+        fail Refused { from: p.at, to: p.at + 1, why: "character classes nest too deep" }
+    };
+    let open: u64 = p.at;
+    p.at = p.at + 1;
+    let negated: bool = pat_peek(mut p) == 94;
+    if negated { p.at = p.at + 1 };
+    let prev_neg: bool = p.in_neg_class;
+    let prev_nl: std.Option<u64> = p.literal_newline_at;
+    p.in_neg_class = prev_neg || negated;
+    let acc: Set = pat_none();
+    let op: SetOp = SetOp.None;
+    let cur: Set = pat_none();
+    let first_item: bool = true;
+    while !p.in_quote && pat_peek(mut p) == 45 {
+        p.at = p.at + 1;
+        cur = pat_union(cur, pat_one(45));
+        first_item = false;
+    };
+    loop {
+        pat_drain_class_quote(mut p);
+        let b: u8 = pat_peek(mut p);
+        if !p.in_quote && b == 93 && !first_item { break () };
+        if b == PAT_END {
+            p.in_quote = false;
+            p.in_neg_class = prev_neg;
+            fail Refused { from: open, to: p.at, why: "an unclosed character class" }
+        };
+        if !p.in_quote && (b == 38 || b == 45 || b == 126) && p.at + 1 < p.text.len && p.text.byte(p.at + 1) == b {
+            acc = pat_apply_set_op(op, acc, cur);
+            cur = pat_none();
+            op = if b == 38 { SetOp.And } else if b == 45 { SetOp.Diff } else { SetOp.SymDiff };
+            p.at = p.at + 2;
+            first_item = false;
+            continue
+        };
+        let first: ClassItem = pat_class_item(mut p, u, depth)?;
+        first_item = false;
+        pat_drain_class_quote(mut p);
+        let dash: u64 = p.at;
+        if !p.in_quote && first.is_scalar && pat_peek(mut p) == 45 && p.at + 1 < p.text.len {
+            let after_dash: u8 = p.text.byte(p.at + 1);
+            if after_dash != 93 && after_dash != 45 {
+                p.at = p.at + 1;
+                pat_drain_class_quote(mut p);
+                if !p.in_quote && pat_peek(mut p) == 93 {
+                    cur = pat_union(cur, pat_folded(mut p, first.set, u));
+                    cur = pat_union(cur, pat_one(45));
+                    continue
+                };
+                let second: ClassItem = pat_class_item(mut p, u, depth)?;
+                if pat_runtime_bytes(p) {
+                    let b1_opt: std.Option<u8> = if first.is_scalar { pat_raw_code_to_byte(first.set.ranges.get(0).lo) } else { std.Option.None {} };
+                    let b2_opt: std.Option<u8> = if second.is_scalar { pat_raw_code_to_byte(second.set.ranges.get(0).lo) } else { std.Option.None {} };
+                    match (b1_opt, b2_opt) {
+                        (std.Option.Some { value: b1 }, std.Option.Some { value: b2 }) => {
+                            if b2 < b1 {
+                                p.in_quote = false;
+                                p.in_neg_class = prev_neg;
+                                fail Refused { from: dash, to: p.at, why: "a class range needs one scalar on each side, in order" }
+                            };
+                            let range_set: Set = pat_byte_range(b1, b2);
+                            cur = pat_union(cur, pat_folded(mut p, range_set, u));
+                            continue
+                        },
+                        _ => {
+                            p.in_quote = false;
+                            p.in_neg_class = prev_neg;
+                            fail Refused { from: dash, to: p.at, why: "a class range needs one scalar on each side, in order" }
+                        },
+                    };
+                };
+                if !second.is_scalar || second.set.ranges.get(0).lo < first.set.ranges.get(0).lo {
+                    p.in_quote = false;
+                    p.in_neg_class = prev_neg;
+                    fail Refused { from: dash, to: p.at, why: "a class range needs one scalar on each side, in order" }
+                };
+                let range_set: Set = pat_single(first.set.ranges.get(0).lo, second.set.ranges.get(0).lo + 1);
+                cur = pat_union(cur, pat_folded(mut p, range_set, u));
+                continue
+            };
+        };
+        if first.is_scalar {
+            cur = pat_union(cur, pat_folded(mut p, first.set, u));
+        } else {
+            cur = pat_union(cur, first.set);
+        };
+        continue
+    };
+    p.in_neg_class = prev_neg;
+    p.at = p.at + 1;
+    let res: Set = pat_apply_set_op(op, acc, cur);
+    let final_set: Set = if negated {
+        if pat_runtime_bytes(p) { pat_byte_complement(res) } else { pat_complement(res) }
+    } else {
+        res
+    };
+    if !pat_holds(final_set, 10) { p.literal_newline_at = prev_nl };
+    final_set
+}
+
+/// One item of a class: a POSIX bracket class, a nested `[...]` class, an escape, or one scalar.
+/// Inner POSIX, nested `[...]`, and `\p`/`\P` classes fold before any inner negation so `pat_class`
+/// never folds across an already-complemented item (which made `(?i)[[:^lower:]]` match all).
+priv fn pat_class_item(mut p: Parser, u: Unicode, depth: u64) -> ClassItem fails { Refused } {
+    if !p.in_quote && pat_peek(mut p) == 91 {
+        if pat_try_posix(mut p, u)? is std.Option.Some { value } {
+            return ClassItem { set: value, is_scalar: false }
+        };
+        let nested: Set = pat_class_depth(mut p, u, depth + 1)?;
+        return ClassItem { set: nested, is_scalar: false }
+    };
+    if !p.in_quote && pat_peek(mut p) == 92 {
+        let esc_from: u64 = p.at;
+        let item: ClassItem = pat_escape(mut p, u, false)?;
+        if pat_runtime_bytes(p) && item.is_scalar {
+            let c0: u64 = item.set.ranges.get(0).lo;
+            if c0 >= 128 && c0 < PAT_RAW_BASE {
+                fail Refused { from: esc_from, to: p.at, why: "Unicode scalar is not allowed in byte class under `(?-u)`" }
+            };
+        };
+        item
+    } else {
+        let at: u64 = p.at;
+        let c: u64 = p.text.scalar_at(p.at).to_u64();
+        p.at = p.at + std.text.scalar_len(p.text.byte(p.at));
+        if pat_runtime_bytes(p) && c >= 128 {
+            fail Refused { from: at, to: p.at, why: "Unicode scalar is not allowed in byte class under `(?-u)`" }
+        };
+        pat_note_scalar(mut p, c);
+        if !p.in_neg_class { pat_note_nl(mut p, at, c) };
+        ClassItem { set: pat_one(c), is_scalar: true }
+    }
+}
+
+/// An escape at the cursor, as the scalars it matches. Every general category comes from the
+/// pinned `DerivedGeneralCategory.txt`, so an unknown one is refused instead of guessed.
+/// `\p{...}`/`\P{...}` fold before negation under `(?i)` (matching standalone and `[...]`).
+/// Single-scalar escapes such as `\x6A` fold when `fold_scalar` is true (or per-item/range
+/// inside `pat_class`), while `\d`, `\w`, and `\s` stay exact.
+priv fn pat_escape(mut p: Parser, u: Unicode, fold_scalar: bool) -> ClassItem fails { Refused } {
+    let from: u64 = p.at;
+    p.at = p.at + 1;
+    let b: u8 = pat_peek(mut p);
+    if b == PAT_END {
+        fail Refused { from, to: p.text.len, why: "an unknown escape" }
+    };
+    p.at = p.at + 1;
+    if b == 112 || b == 80 {
+        if pat_peek(mut p) != 123 {
+            fail Refused { from, to: p.at, why: "a property needs `{name}`" }
+        };
+        p.at = p.at + 1;
+        let start: u64 = p.at;
+        while pat_peek(mut p) != 125 && pat_peek(mut p) != PAT_END { p.at = p.at + 1 };
+        if pat_peek(mut p) != 125 {
+            fail Refused { from, to: p.at, why: "a property needs `}`" }
+        };
+        let raw_name: str = p.text[start..p.at];
+        p.at = p.at + 1;
+        if !p.flags.unicode {
+            fail Refused { from, to: p.at, why: "Unicode property escape is not allowed under `(?-u)`" }
+        };
+        let inner_neg: bool = raw_name.len > 0 && raw_name.byte(0) == 94u8;
+        let trimmed: str = if inner_neg { raw_name[1..raw_name.len] } else { raw_name };
+        let neq_at: u64 = trimmed.len;
+        if trimmed.len >= 2 {
+            for i: u64 in 0..trimmed.len - 1 {
+                if trimmed.byte(i) == 33u8 && trimmed.byte(i + 1) == 61u8 { neq_at = i; break };
+            };
+        };
+        let name: str = if neq_at < trimmed.len {
+            let fixed: str = trimmed[0..neq_at].clone();
+            fixed.push_byte(61u8);
+            fixed.push(trimmed[neq_at + 2..trimmed.len]);
+            fixed
+        } else {
+            trimmed
+        };
+        let s: Set = pat_general(mut p, name, u);
+        let from_script: bool = false;
+        if s.ranges.len() == 0 {
+            if p.builtin {
+                // PCRE2's bare `\p{Greek}` uses `Script_Extensions` (bare script or `scx=`);
+                // an explicit `\p{Script=Greek}` keeps the plain `Script` set.
+                if p.pcre_mode {
+                    if regex.ucd.lookup_script_ext_chars(name) is std.Option.Some { value: ranges } {
+                        s = Set { ranges };
+                        from_script = true;
+                    };
+                };
+                if s.ranges.len() == 0 {
+                    if regex.ucd.lookup_script_chars(name) is std.Option.Some { value: ranges } {
+                        s = Set { ranges };
+                        from_script = true;
+                    };
+                };
+            } else {
+                s = pat_property(mut p, name, u);
+            };
+        };
+        if s.ranges.len() == 0 {
+            fail Refused { from, to: p.at, why: "no Unicode property or script is called that" }
+        };
+        p.ascii_fast = false;
+        if !p.flags.icase {
+            if name == "Lu" || name == "Lt" {
+                p.has_upper = true;
+            } else if from_script {
+                let norm: str = regex.ucd.normalize_prop_name(name);
+                if norm == "uppercase" || norm == "upper" { p.has_upper = true };
+            };
+        };
+        let folded: Set = pat_folded(mut p, s, u);
+        let neg: bool = ((b == 80) != inner_neg) != (neq_at < trimmed.len);
+        ClassItem { set: if neg { pat_complement(folded) } else { folded }, is_scalar: false }
+    } else if p.pcre_mode && (b == 104 || b == 72 || b == 118 || b == 86) {
+        if p.flags.unicode { p.ascii_fast = false };
+        let s: Set = if b == 104 || b == 72 {
+            pat_pcre_hspace(p.flags.unicode)
+        } else {
+            pat_pcre_vspace(p.flags.unicode)
+        };
+        ClassItem { set: if b == 72 || b == 86 { pat_complement(s) } else { s }, is_scalar: false }
+    } else if b == 115 || b == 83 || b == 100 || b == 68 {
+        let s: Set = if b == 115 || b == 83 { pat_space(mut p, u) } else { pat_digit(mut p, u) };
+        if s.ranges.len() == 0 {
+            fail Refused { from, to: p.at, why: "the pinned Unicode rows name no scalar for this class" }
+        };
+        let out_s: Set = if b == 83 || b == 68 {
+            if pat_runtime_bytes(p) { pat_byte_complement(s) } else { pat_complement(s) }
+        } else {
+            s
+        };
+        ClassItem { set: out_s, is_scalar: false }
+    } else if b == 119 || b == 87 {
+        let s: Set = pat_word(mut p, u);
+        if s.ranges.len() == 0 {
+            fail Refused { from, to: p.at, why: "the pinned Unicode rows name no scalar for this class" }
+        };
+        let out_w: Set = if b == 87 {
+            if pat_runtime_bytes(p) { pat_byte_complement(s) } else { pat_complement(s) }
+        } else {
+            s
+        };
+        ClassItem { set: out_w, is_scalar: false }
+    } else if b == 98 || b == 66 || b == 65 || b == 122 || b == 90 || b == 121 || b == 89 || (!p.pcre_mode && (b == 60 || b == 62)) {
+        fail Refused { from, to: p.at, why: "this escape is refused; only classes, `$` and `(?!X)` are read" }
+    } else {
+        let c: u64 = pat_escape_scalar(mut p, b)?;
+        pat_note_scalar(mut p, c);
+        if !p.in_neg_class { pat_note_nl(mut p, from, c) };
+        ClassItem { set: if fold_scalar { pat_folded(mut p, pat_one(c), u) } else { pat_one(c) }, is_scalar: true }
+    }
+}
+
+/// Validate a decoded hexadecimal code point is a Unicode scalar value (not surrogate or > U+10FFFF).
+priv fn pat_check_scalar(from: u64, to: u64, value: u64) -> u64 fails { Refused } {
+    if value > 1114111 {
+        fail Refused { from, to, why: "hex escape names a scalar past U+10FFFF" }
+    };
+    if value >= 55296 && value <= 57343 {
+        fail Refused { from, to, why: "hex escape names a UTF-16 surrogate" }
+    };
+    value
+}
+
+/// Parse `{H..H}` at the cursor (shared by `\x{...}` and `\u{...}`).
+priv fn pat_hex_brace(mut p: Parser) -> u64 fails { Refused } {
+    p.at = p.at + 1;
+    let start: u64 = p.at;
+    while pat_hex_digit(pat_peek(mut p)) { p.at = p.at + 1 };
+    if pat_peek(mut p) != 125 || p.at == start {
+        fail Refused { from: start, to: p.at + 1, why: "braced hex escape needs one or more hexadecimal digits" }
+    };
+    let value: u64 = 0;
+    for i: u64 in start..p.at {
+        if value > 1114111 / 16 {
+            fail Refused { from: start, to: p.at + 1, why: "hex escape names a scalar past U+10FFFF" }
+        };
+        value = value * 16 + pat_hex_value(p.text.byte(i));
+    };
+    p.at = p.at + 1;
+    pat_check_scalar(start, p.at, value)?
+}
+
+/// Parse exactly `n` hexadecimal digits (`\xHH`, `\uHHHH`, `\UHHHHHHHH`).
+priv fn pat_hex_fixed(mut p: Parser, n: u64) -> u64 fails { Refused } {
+    let start: u64 = p.at;
+    if start + n > p.text.len {
+        fail Refused { from: start, to: start + n, why: "hex escape needs more hexadecimal digits" }
+    };
+    let value: u64 = 0;
+    for i: u64 in 0..n {
+        let ch: u8 = p.text.byte(start + i);
+        if !pat_hex_digit(ch) {
+            fail Refused { from: start, to: start + n, why: "hex escape contains a non-hex character" }
+        };
+        value = value * 16 + pat_hex_value(ch);
+    };
+    p.at = start + n;
+    pat_check_scalar(start, p.at, value)?
+}
+
+/// The scalar an escape names: `\a \n \r \t \f \v \0`, `\xHH`, `\x{H..H}`, `\uHHHH`,
+/// `\u{H..H}`, `\UHHHHHHHH`, or ASCII punctuation/whitespace itself.
+priv fn pat_escape_scalar(mut p: Parser, b: u8) -> u64 fails { Refused } {
+    if b == 97 {
+        7
+    } else if b == 110 {
+        10
+    } else if b == 114 {
+        13
+    } else if b == 116 {
+        9
+    } else if b == 102 {
+        12
+    } else if b == 118 {
+        11
+    } else if b == 48 {
+        0
+    } else if b == 120 {
+        if pat_peek(mut p) == 123 {
+            pat_hex_brace(mut p)?
+        } else {
+            let v: u64 = pat_hex_fixed(mut p, 2)?;
+            if pat_runtime_bytes(p) && v >= 128 { PAT_RAW_BASE + (v - 128) } else { v }
+        }
+    } else if b == 117 {
+        if pat_peek(mut p) == 123 { pat_hex_brace(mut p)? } else { pat_hex_fixed(mut p, 4)? }
+    } else if b == 85 {
+        pat_hex_fixed(mut p, 8)?
+    } else if b < 128 && !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) {
+        b.to_u64()
+    } else {
+        fail Refused { from: p.at - 2, to: p.at, why: "an unknown escape" }
+    }
+}
+
+/// A pattern in the compiler's form: the tree `pat_tree` read, and the sets its atoms named.
+struct Parsed {
+    priv root: u64, priv parts: buf<Part>, priv sets: buf<Set>,
+    /// Every alternative begins with `^`/`\A`, so a match may only start at byte 0.
+    anchored: bool,
+    /// Some paths begin with `^`/`\A` or a `^`/`\A` sits after a symbol / inside a repeat (`^foo|bar`, `a^`, `^?foo`).
+    mixed_anchor: bool,
+    /// Any `Part.Repeat` has `lazy == true`.
+    has_lazy: bool,
+    /// Any `Part.Choice` has `>= 2` arms (leftmost-first tie-break metadata).
+    priv has_choice: bool,
+    /// Any `Part.LineStart` or `Part.LineEnd` (`(?m)^` / `(?m)$`).
+    has_multiline: bool,
+    /// Explicit capture group count (`0..=PAT_CAPTURES`).
+    captures: u64,
+    /// Capture group names in 1-based open-paren order (slot `idx - 1` is `""` if unnamed).
+    capture_names: buf<str>,
+    priv text_len: u64, priv has_upper: bool, priv ascii_fast: bool, priv word_unicode: bool,
+    priv raw_bytes: bool = false,
+    literal_newline_at: std.Option<u64>,
+}
+
+/// AST properties of a parsed pattern, computed once from `Parsed` without re-lexing raw text.
+struct PatternInfo {
+    has_upper_literal: bool, allows_ascii_fast: bool, can_match_newline: bool,
+    lead_literals: std.Vec<str>, anchored_start: bool,
+    literal_newline_at: std.Option<u64>,
+}
+
+/// Read `text` against the pinned `u`, or refuse it with the bytes that made it impossible.
+/// **What compiles.** Literals, `.` (any scalar but a line feed unless `(?s)`), `\n \r \t \f \v \0`,
+/// `\x7F`, `\x{10FFFF}`, `\` before any ASCII punctuation, `\p{Lu}` / `\P{...}` / `\p{^...}` general
+/// categories, Unicode scripts and binary properties (builtin UCD 16.0.0 in `parse_unicode`),
+/// POSIX bracket classes (`[[:digit:]]`, etc.), `\s` (`White_Space`), `\d` (`Nd`), `\w` (letters,
+/// numbers and `_`), their complements `\S \D \W`, classes `[a-z]` and `[^...]` (a negated class
+/// folds its members and then complements them, so `(?i:[^a])` refuses both `a` and `A`), `^` / `$`
+/// (whole-input anchors, or line anchors under `(?m)`), `\A` / `\z` (whole-input start/end anchors),
+/// mixed-anchor alternatives such as `^a|b` (routed to PikeVM in `Matcher`; refused by `pattern`),
+/// captures `(...)` and named captures `(?P<name>...)` (up to 64 groups), non-capturing `(?:...)`,
+/// inline flags `i`, `m`, `s`, `u`, `x`, `U` (scoped `(?flags:...)` or group-wide `(?flags)` with
+/// `-` negation; simple folding so `s` also matches `ſ`), `|`, `?`, `*`, `+`, `{m}`, `{m,}`, `{m,n}`,
+/// lazy quantifiers (`*?`, `+?`, `??`, `{m,n}?`, or via `(?U)`; routed to PikeVM in `Matcher`),
+/// possessive single-symbol quantifiers (`\p{N}{1,3}+`), `\b`/`\B` word boundaries (in `Matcher` /
+/// `Pike`, respecting `(?u)`/`(?-u)`), and `(?!X)` where `X` is one class or scalar.
+///
+/// **What is refused,** naming the bytes that spelled it: lookbehind, backreferences, `(?=...)`,
+/// `(?!...)` longer than one symbol, possessive groups, `\Z \y \Y`, unknown flags/properties/escapes,
+/// patterns over 4096 bytes, over 64 captures, over 512 distinct atoms, or over 16384 nodes.
+fn parse(text: str, u: Unicode) -> Parsed fails { Refused } {
+    parse_with(text, u, false)?
+}
+
+/// Read `text` against the builtin pinned UCD 16.0.0 tables (`\w` Perl word, `\d` `Nd`,
+/// `\s` `White_Space`, all general categories `\p{...}`, and simple `C`/`S` case folding).
+/// `(?-u)` / `(?-u:...)` switches any region to ASCII semantics; `(?u)` restores Unicode.
+fn parse_unicode(text: str) -> Parsed fails { Refused } {
+    parse_with(text, empty_unicode(), true)?
+}
+
+/// Clamp a refusal span to `0..=text.len` and widen to enclosing UTF-8 scalar boundaries so
+/// callers can always slice `text[from..to]` safely.
+priv fn pat_clamp_refused(text: str, from: u64, to: u64, move why: str) -> Refused {
+    let c_from: u64 = if from <= text.len { from } else { text.len };
+    while c_from > 0 && c_from < text.len && (text.byte(c_from) & 192u8) == 128u8 {
+        c_from = c_from - 1;
+    };
+    let c_to: u64 = if to <= text.len { to } else { text.len };
+    if c_to < c_from { c_to = c_from };
+    while c_to < text.len && (text.byte(c_to) & 192u8) == 128u8 {
+        c_to = c_to + 1;
+    };
+    Refused { from: c_from, to: c_to, why }
+}
+
+priv fn parse_with(text: str, u: Unicode, builtin: bool) -> Parsed fails { Refused } {
+    parse_with_budget(text, u, builtin, BudgetMode.ConstBounded)?
+}
+
+priv fn parse_with_budget(text: str, u: Unicode, builtin: bool, budget: BudgetMode) -> Parsed fails { Refused } {
+    let max_bytes: u64 = if budget is BudgetMode.Runtime { 1_048_576 } else { 4096 };
+    if text.len > max_bytes {
+        fail pat_clamp_refused(text, max_bytes, text.len, "a pattern may be at most 4096 bytes")
+    };
+    let p: Parser = pat_parser(text, builtin);
+    p.budget = budget;
+    let root: u64 = try { pat_tree(mut p, u)? } catch {
+        Refused { from, to, why } => fail pat_clamp_refused(text, from, to, why),
+    };
+    let max_atoms: u64 = if budget is BudgetMode.Runtime { 16384 } else { PAT_ATOMS };
+    if p.sets.len() > max_atoms {
+        fail Refused { from: 0, to: text.len, why: "a pattern may name at most 512 distinct atoms" }
+    };
+    let max_nodes: u64 = if budget is BudgetMode.Runtime { PIKE_RUNTIME_MAX_OPS } else { MAX_NODES };
+    if pat_node_cost(p.parts, root) > max_nodes {
+        fail Refused { from: 0, to: text.len, why: "the pattern exceeds the 16384 node budget" }
+    };
+    let raw_bytes: bool = false;
+    for i: u64 in 0..p.sets.len() {
+        let rs: buf<Chars> = p.sets.get(i).ranges;
+        if rs.len() > 0 && rs.get(rs.len() - 1).hi > PAT_SCALARS {
+            raw_bytes = true;
+            break
+        };
+    };
+    let all_front: bool = pat_front(p.parts, root, true);
+    let start: Front = pat_starting(p.parts, root);
+    let anchored: bool = (start is Front.All) && all_front;
+    let mixed_anchor: bool = (start is Front.Some) || !all_front;
+    Parsed {
+        root, parts: p.parts, sets: p.sets,
+        anchored, mixed_anchor,
+        has_lazy: p.has_lazy, has_choice: p.has_choice, has_multiline: p.has_multiline,
+        captures: p.captures, capture_names: p.capture_names,
+        text_len: text.len, has_upper: p.has_upper, ascii_fast: p.ascii_fast,
+        word_unicode: p.flags.unicode, raw_bytes, literal_newline_at: p.literal_newline_at,
+    }
+}
+
+/// Parse `text` with runtime search budgets (no 4096-byte / 512-atom / 64-capture ceiling),
+/// enforcing the exact default-dialect syntax (rejecting backreferences and multi-char lookarounds).
+fn parse_runtime(text: str) -> Parsed fails { Refused } {
+    parse_with_budget(text, empty_unicode(), true, BudgetMode.Runtime)?
+}
+
+/// Parse `pattern` with runtime search budgets and return its structural `PatternInfo`.
+fn analyze_runtime(pattern: str) -> PatternInfo fails { Refused } { Parsed.info(parse_runtime(pattern)?) }
+
+/// Parse `pattern` against builtin UCD 16.0.0 and return its structural `PatternInfo`.
+fn analyze(pattern: str) -> PatternInfo fails { Refused } { Parsed.info(parse_unicode(pattern)?) }
+
+/// Structural properties derived directly from an already-parsed `Parsed` tree.
+fn Parsed.info(parsed: Parsed) -> PatternInfo {
+    PatternInfo {
+        has_upper_literal: parsed.has_upper,
+        allows_ascii_fast: parsed.ascii_fast,
+        can_match_newline: part_can_match_nl(parsed.parts, parsed.sets, parsed.root),
+        lead_literals: extract_lead_literals(parsed),
+        anchored_start: parsed.anchored,
+        literal_newline_at: parsed.literal_newline_at,
+    }
+}
+
+/// Saturating upper bound on lowered NFA/PikeVM nodes for `id`, rejecting nested repeat blowup
+/// in O(AST) before lowering.
+priv fn pat_node_cost(parts: buf<Part>, id: u64) -> u64 {
+    match parts.get(id) {
+        Part.Nothing => 0,
+        Part.Sym { .. } | Part.AtEnd | Part.AtStart | Part.LineStart | Part.LineEnd | Part.Not { .. } | Part.WordBound { .. } => 1,
+        Part.Capture { body, .. } => pat_saturating_add(2, pat_node_cost(parts, body)),
+        Part.Series { kids } => {
+            let total: u64 = 0;
+            for k: u64 in 0..kids.len() { total = pat_saturating_add(total, pat_node_cost(parts, kids.get(k))) };
+            total
+        },
+        Part.Choice { kids } => {
+            let total: u64 = if kids.len() > 1 { kids.len() - 1 } else { 0 };
+            for k: u64 in 0..kids.len() { total = pat_saturating_add(total, pat_node_cost(parts, kids.get(k))) };
+            total
+        },
+        Part.Repeat { body, min, max, possessive, lazy: _ } => {
+            if max == 0 { return 0 };
+            let bc: u64 = pat_node_cost(parts, body);
+            let step: u64 = if bc == 0 { 1 } else { bc };
+            if max == std.u64.MAX {
+                let extra: u64 = if possessive { 2 } else { 1 };
+                pat_saturating_add(pat_saturating_mul(pat_saturating_add(min, 1), step), extra)
+            } else {
+                let req: u64 = pat_saturating_mul(min, step);
+                let opt: u64 = pat_saturating_mul(max - min, pat_saturating_add(step, 1));
+                let extra: u64 = if possessive { 1 } else { 0 };
+                pat_saturating_add(pat_saturating_add(req, opt), extra)
+            }
+        },
+    }
+}
+
+priv fn pat_note_nl(mut p: Parser, at: u64, c: u64) {
+    if c == 10 && p.literal_newline_at is std.Option.None {
+        p.literal_newline_at = std.Option.Some { value: at };
+    };
+}
+
+priv fn pat_note_scalar(mut p: Parser, c: u64) {
+    if c >= 128 { p.ascii_fast = false };
+    if p.flags.icase || c >= PAT_SCALARS || (c >= 55296 && c <= 57343) { return };
+    if (c >= 65 && c <= 90) || (c >= 128 && std.text.lower_char(std.text.Char(c.to_u32())) != std.text.Char(c.to_u32())) { p.has_upper = true };
+}
+
+priv fn part_can_match_nl(parts: buf<Part>, sets: buf<Set>, id: u64) -> bool {
+    match parts.get(id) {
+        Part.Sym { set } => pat_holds(sets.get(set), 10),
+        Part.Series { kids } | Part.Choice { kids } => {
+            for k: u64 in 0..kids.len() { if part_can_match_nl(parts, sets, kids.get(k)) { return true } }; false
+        },
+        Part.Capture { body, .. } => part_can_match_nl(parts, sets, body),
+        Part.Repeat { body, min: _, max, possessive: _, lazy: _ } => max > 0 && part_can_match_nl(parts, sets, body),
+        _ => false,
+    }
+}
+
+priv struct LeadEntry { text: str, open: bool }
+priv fn lead_close(mut cur: std.Vec<LeadEntry>) { for i: u64 in 0..cur.len() { cur[i].open = false } }
+priv fn lead_open(cur: std.Vec<LeadEntry>) -> u64 { let n: u64 = 0; for i: u64 in 0..cur.len() { if cur[i].open { n = n + 1 } }; n }
+
+priv fn lead_lits_walk(parts: buf<Part>, sets: buf<Set>, id: u64, mut cur: std.Vec<LeadEntry>, depth: u64) {
+    let open_cnt: u64 = lead_open(cur);
+    if depth > PAT_DEPTH || open_cnt == 0 { lead_close(mut cur); return };
+    match parts.get(id) {
+        Part.Nothing | Part.AtStart | Part.LineStart | Part.WordBound { .. } | Part.Not { .. } => (),
+        Part.AtEnd | Part.LineEnd => lead_close(mut cur),
+        Part.Capture { body, .. } => lead_lits_walk(parts, sets, body, mut cur, depth + 1),
+        Part.Sym { set } => {
+            let s: Set = sets.get(set);
+            if s.ranges.len() == 1 {
+                let r: Chars = s.ranges.get(0);
+                if r.hi == r.lo + 1 && r.lo < PAT_SCALARS && (r.lo < 55296 || r.lo > 57343) {
+                    let ch: str = std.text.from_scalar(r.lo.to_u32());
+                    for i: u64 in 0..cur.len() {
+                        if cur[i].open && cur[i].text.len + ch.len <= 64 { std.text.push(mut cur[i].text, ch) } else { cur[i].open = false };
+                    }; return
+                };
+            };
+            lead_close(mut cur);
+        },
+        Part.Series { kids } => for k: u64 in 0..kids.len() { lead_lits_walk(parts, sets, kids.get(k), mut cur, depth + 1); if lead_open(cur) == 0 { return } },
+        Part.Choice { kids } => {
+            let n: u64 = kids.len();
+            if n <= 1 { if n == 1 { lead_lits_walk(parts, sets, kids.get(0), mut cur, depth + 1) }; return };
+            if n > 64 || open_cnt > 64 / n || (cur.len() - open_cnt) + open_cnt * n > 64 { lead_close(mut cur); return };
+            let next: std.Vec<LeadEntry> = std.Vec.new();
+            for i: u64 in 0..cur.len() {
+                if !cur[i].open { next.push(LeadEntry { text: cur[i].text.clone(), open: false }); continue };
+                for k: u64 in 0..n {
+                    let sub: std.Vec<LeadEntry> = [LeadEntry { text: cur[i].text.clone(), open: true }];
+                    lead_lits_walk(parts, sets, kids.get(k), mut sub, depth + 1);
+                    if next.len() + sub.len() > 64 { lead_close(mut cur); return };
+                    next.append(sub);
+                };
+            };
+            cur = move next;
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            if max == 0 { return };
+            let reps: u64 = if min <= 64 { min } else { 64 };
+            for _r: u64 in 0..reps { lead_lits_walk(parts, sets, body, mut cur, depth + 1); if lead_open(cur) == 0 { return } };
+            if max > min || min > reps { lead_close(mut cur) };
+        },
+    }
+}
+
+priv fn extract_lead_literals(parsed: Parsed) -> std.Vec<str> {
+    let cur: std.Vec<LeadEntry> = [LeadEntry { text: "", open: true }];
+    lead_lits_walk(parsed.parts, parsed.sets, parsed.root, mut cur, 0);
+    let out: std.Vec<str> = std.Vec.with_capacity(cur.len());
+    for e: LeadEntry in cur { if e.text.len == 0 { return std.Vec.new() }; out.push(e.text.clone()) };
+    out
+}
+
+/// Whether every path through part `i` consumes zero scalars (anchors, empty, lookaheads, `{0}`).
+priv fn pat_always_zero(parts: buf<Part>, i: u64) -> bool {
+    match parts.get(i) {
+        Part.Sym { .. } => false,
+        Part.Capture { body, .. } => pat_always_zero(parts, body),
+        Part.Series { kids } | Part.Choice { kids } => {
+            for k: u64 in 0..kids.len() {
+                if !pat_always_zero(parts, kids.get(k)) { return false };
+            };
+            true
+        },
+        Part.Repeat { body, min: _, max, possessive: _, lazy: _ } => max == 0 || pat_always_zero(parts, body),
+        _ => true,
+    }
+}
+
+/// Whether every reachable `Part.AtStart` in part `i` can only execute at byte 0 when the match
+/// begins here (`front == true`). When false, the DFA cannot drop `Part.AtStart` and `Matcher`
+/// routes through PikeVM to evaluate `AssertKind.StartText` at runtime.
+priv fn pat_front(parts: buf<Part>, i: u64, front: bool) -> bool {
+    match parts.get(i) {
+        Part.AtStart => front,
+        Part.Series { kids } => {
+            let at_front: bool = front;
+            for k: u64 in 0..kids.len() {
+                let kid: u64 = kids.get(k);
+                if !pat_front(parts, kid, at_front) { return false };
+                if at_front && !pat_always_zero(parts, kid) { at_front = false };
+            };
+            true
+        },
+        Part.Choice { kids } => {
+            for k: u64 in 0..kids.len() {
+                if !pat_front(parts, kids.get(k), front) { return false };
+            };
+            true
+        },
+        Part.Capture { body, .. } => pat_front(parts, body, front),
+        Part.Repeat { body, min: _, max, possessive: _, lazy: _ } => {
+            if max == 0 {
+                true
+            } else if front && pat_always_zero(parts, body) {
+                pat_front(parts, body, true)
+            } else {
+                pat_front(parts, body, false)
+            }
+        },
+        _ => true,
+    }
+}
+
+/// Where `^` sits in a part: nowhere, at the front of every way through it, or in only some.
+priv copy enum Front {
+    None,
+    All,
+    Some,
+}
+
+/// Where part `i`'s `^` sits. A series scans past zero-width prefixes (`^^alpha`, `()^foo`,
+/// `^?^foo`), a choice merges every branch, and a repeat propagates `Front.All` when `min > 0`
+/// (`^+foo`) or `Front.Some` when `min == 0` (`^?foo`). `Front.Some` (or `!pat_front`) sets
+/// `Parsed.mixed_anchor` so `Matcher` routes through PikeVM instead of pinning every branch to 0.
+priv fn pat_starting(parts: buf<Part>, i: u64) -> Front {
+    match parts.get(i) {
+        Part.AtStart => Front.All,
+        Part.Capture { body, .. } => pat_starting(parts, body),
+        Part.Series { kids } => {
+            let saw_some: bool = false;
+            for k: u64 in 0..kids.len() {
+                let kid: u64 = kids.get(k);
+                match pat_starting(parts, kid) {
+                    Front.All => return Front.All,
+                    Front.Some => saw_some = true,
+                    Front.None => (),
+                };
+                if !pat_always_zero(parts, kid) { break };
+            };
+            if saw_some { Front.Some } else { Front.None }
+        },
+        Part.Choice { kids } => {
+            let all: bool = true;
+            let any: bool = false;
+            for k: u64 in 0..kids.len() {
+                match pat_starting(parts, kids.get(k)) {
+                    Front.All => any = true,
+                    Front.Some => { all = false; any = true; },
+                    Front.None => all = false,
+                };
+            };
+            if !all && any {
+                Front.Some
+            } else if kids.len() > 0 && all {
+                Front.All
+            } else {
+                Front.None
+            }
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            if max == 0 {
+                Front.None
+            } else {
+                match pat_starting(parts, body) {
+                    Front.All => if min > 0 { Front.All } else { Front.Some },
+                    Front.Some => Front.Some,
+                    Front.None => Front.None,
+                }
+            }
+        },
+        _ => Front.None,
+    }
+}

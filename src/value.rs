@@ -6,25 +6,26 @@ use std::rc::Rc;
 
 pub type Sym = u32;
 
-thread_local! {
-    static INTERNER: RefCell<(HashMap<String, Sym>, Vec<Rc<str>>)> = RefCell::new((HashMap::new(), Vec::new()));
-}
+static INTERNER: std::sync::Mutex<Option<HashMap<&'static str, Sym>>> = std::sync::Mutex::new(None);
+static SYMS: std::sync::RwLock<Vec<&'static str>> = std::sync::RwLock::new(Vec::new());
 
+/// Symbols are shared by every thread; their text lives for the whole run.
 pub fn intern(s: &str) -> Sym {
-    INTERNER.with(|i| {
-        let mut i = i.borrow_mut();
-        if let Some(&id) = i.0.get(s) {
-            return id;
-        }
-        let id = i.1.len() as Sym;
-        i.1.push(Rc::from(s));
-        i.0.insert(s.to_string(), id);
-        id
-    })
+    let mut m = INTERNER.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(HashMap::new);
+    if let Some(&id) = m.get(s) {
+        return id;
+    }
+    let text: &'static str = Box::leak(s.to_string().into_boxed_str());
+    let mut syms = SYMS.write().unwrap_or_else(|e| e.into_inner());
+    let id = syms.len() as Sym;
+    syms.push(text);
+    m.insert(text, id);
+    id
 }
 
-pub fn sym_str(s: Sym) -> Rc<str> {
-    INTERNER.with(|i| i.borrow().1[s as usize].clone())
+pub fn sym_str(s: Sym) -> &'static str {
+    SYMS.read().unwrap_or_else(|e| e.into_inner())[s as usize]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -221,6 +222,7 @@ pub enum Value {
     CStr(Rc<Vec<u8>>),
     // half-open integer range [lo, hi) with element type
     Range(Rc<(i128, i128, IntTy)>),
+    Simd(Rc<crate::simd::Simd>),
 }
 
 impl Default for Value {
@@ -352,6 +354,7 @@ impl Value {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Value::Unit => "unit",
+            Value::Simd(_) => "simd",
             Value::Bool(_) => "bool",
             Value::Int(..) => "int",
             Value::F64(_) => "f64",

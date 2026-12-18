@@ -159,6 +159,8 @@ pub enum Node {
     Assign(Place, Box<Node>),
     OpAssign(Place, BinOp, Box<Node>, bool),
     Let(Pat, Option<Box<Node>>, RType, Option<Box<Node>>),
+    // a statement after which live slice views are written back into their sources
+    ViewSync(Box<Node>, Rc<Vec<ViewSync>>),
     Is(Box<Node>, Pat),
     Call(Callee, Vec<Arg>, u32),
     Method(Box<Place>, Sym, Vec<Arg>, u32, Cell<(u32, u32)>),
@@ -198,4 +200,12 @@ pub enum Node {
     Coerce(Box<Node>, RType),
     Unit,
     Error(Rc<str>),
+}
+
+#[derive(Clone)]
+pub struct ViewSync {
+    pub view: u32,
+    pub snap: u32,
+    pub off: u32,
+    pub place: Rc<Place>,
 }

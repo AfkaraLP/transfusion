@@ -1,0 +1,1671 @@
+/// Linear-time `O(m * n)` Thompson / PikeVM regular expression engine over `Parsed` ASTs.
+///
+/// Zero backtracking (ReDoS-proof), zero recursion during execution, zero `unsafe`, zero C FFI,
+/// and zero heap allocations on warm `PikeWork` reuse. Supports leftmost-first Perl/Rust capture
+/// semantics (`(...)`, `(?P<name>...)`, `(?<name>...)`), lazy quantifiers (`*?`, `+?`, `??`,
+/// `{m,n}?`, `(?U)`), multiline `(?m)` `^`/`$`, mixed anchors (`^foo|bar`), `\A`/`\z`,
+/// ASCII/Unicode `\b`/`\B`, whole-word wrapping, `(?!X)` lookahead, and invalid-UTF-8 skipping.
+namespace regex;
+
+/// Zero-width line or text anchor evaluated by `Pike` without consuming input.
+priv copy enum AssertKind {
+    StartText,
+    EndText,
+    StartLine,
+    EndLine,
+}
+
+/// 256-bit byte membership mask for byte-stepping `Pike` (`(?-u)` raw-byte mode).
+priv copy struct ByteMask256 {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+}
+
+@inline
+priv fn byte_mask256_empty() -> ByteMask256 {
+    ByteMask256 { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+@inline
+priv fn byte_mask256_holds(m: ByteMask256, b: u8) -> bool {
+    let v: u64 = b.to_u64();
+    if v < 64 {
+        ((m.w0 >> v) & 1u64) != 0
+    } else if v < 128 {
+        ((m.w1 >> (v - 64)) & 1u64) != 0
+    } else if v < 192 {
+        ((m.w2 >> (v - 128)) & 1u64) != 0
+    } else {
+        ((m.w3 >> (v - 192)) & 1u64) != 0
+    }
+}
+
+priv fn byte_mask256_set_range(mut m: ByteMask256, lo: u8, hi_incl: u8) {
+    let c: u64 = lo.to_u64();
+    let stop: u64 = hi_incl.to_u64() + 1;
+    while c < stop {
+        if c < 64 {
+            m.w0 = m.w0 | (1u64 << c);
+        } else if c < 128 {
+            m.w1 = m.w1 | (1u64 << (c - 64));
+        } else if c < 192 {
+            m.w2 = m.w2 | (1u64 << (c - 128));
+        } else {
+            m.w3 = m.w3 | (1u64 << (c - 192));
+        };
+        c = c + 1;
+    };
+}
+
+/// One bytecode instruction in a compiled Thompson / PikeVM program (`const`/BIR-VM safe).
+priv copy enum PikeOp {
+    /// Consume one valid UTF-8 scalar whose class bit is set in `mask`, jumping to `to`.
+    Sym { mask: u64, to: u32 },
+    /// Consume one raw byte whose bit is set in `byte_sets[set_id]`, jumping to `to`.
+    ByteSym { set_id: u32, to: u32 },
+    /// Positive one-symbol lookahead against class bits plus EOF (`eof_cls`); `inv` permits ill-formed UTF-8.
+    Ahead { mask: u64, inv: bool, to: u32 },
+    /// Negative one-symbol lookahead in raw-byte mode (`!pike_raw_set_matches_at(raw_not_sets[set_id])`).
+    RawNot { set_id: u32, to: u32 },
+    /// Word boundary (`\b`, `\B`, `\<`, `\>`) against word class bitmask `mask`.
+    WordBound { mask: u64, kind: WordBoundKind, to: u32 },
+    /// Word boundary in raw-byte mode (`unicode` selects UCD 16.0.0 Perl word vs ASCII word).
+    RawWordBound { unicode: bool, kind: WordBoundKind, to: u32 },
+    /// Preceding valid scalar is not in `mask` (`^|\P{word}` for whole-word matchers).
+    PrevNotWord { mask: u64, to: u32 },
+    /// Next valid scalar is not in `mask` (`$|\P{word}` for whole-word matchers).
+    NextNotWord { mask: u64, to: u32 },
+    /// Preceding boundary for `-w` in raw-byte mode (`at == 0` or valid non-word scalar/byte).
+    RawPrevNotWord { unicode: bool, to: u32 },
+    /// Following boundary for `-w` in raw-byte mode (`at == d.len` or valid non-word scalar/byte).
+    RawNextNotWord { unicode: bool, to: u32 },
+    /// Ordered epsilon split: `first` has strictly higher priority than `second`.
+    Fork { first: u32, second: u32 },
+    /// Record current byte offset in capture `slot`, jumping to `to`.
+    Save { slot: u16, to: u32 },
+    /// Zero-width anchor assertion (`^`, `$`, `\A`, `\z`, `(?m)^`, `(?m)$`).
+    Assert { kind: AssertKind, to: u32 },
+    /// Accepting state (highest-priority thread to reach `Match` wins).
+    Match,
+}
+
+/// Sentinel stored in unassigned capture slots.
+priv const PIKE_UNSET: u64 = std.u64.MAX;
+/// Sentinel class for "no valid UTF-8 scalar" (before byte 0 or at an ill-formed byte).
+priv const PIKE_CLS_NONE: u64 = 64;
+/// Extra headroom above `MAX_NODES` for outer `Save(0)`/`Save(1)`/`Match` and word-wrap guards.
+priv const PIKE_MAX_OPS: u64 = MAX_NODES + 8;
+/// Runtime PikeVM bytecode ceiling (`2M` ops, supporting `x{1000}{1000}` and `(x{1000}){1000}`).
+priv const PIKE_RUNTIME_MAX_OPS: u64 = 2097152;
+/// Stack marker distinguishing a deferred `Save` undo record from a bytecode PC.
+priv const PIKE_UNDO_TAG: u32 = 0xffff_ffffu32;
+
+/// Compiled PikeVM bytecode without its scalar `Alphabet`, shared by both `Pike` and `Matcher`.
+priv struct PikeProg {
+    ops: buf<PikeOp>,
+    byte_sets: buf<ByteMask256>,
+    raw_not_sets: buf<Set>,
+    raw_bytes: bool,
+    min_bytes: u64,
+    start: u32,
+    eof_cls: u64,
+    all_mask: u64,
+    anchored: bool,
+    captures: u64,
+    names: buf<str>,
+    has_names: bool,
+    lead: LeadSkip,
+    lead_lit: str,
+    skip: SkipKind,
+    inner: InnerSkip,
+    teddy: Option<Teddy>,
+    teddy_full: bool,
+}
+
+/// Standalone linear-time `O(m * n)` PikeVM engine bundled with its scalar `Alphabet`.
+struct Pike {
+    priv prog: PikeProg,
+    priv alphabet: Alphabet,
+}
+
+/// Reusable scratch buffers for zero-allocation warm PikeVM execution.
+struct PikeWork {
+    priv raw_cur_pc: buf<u32>,
+    priv raw_cur_slots: buf<u64>,
+    priv raw_nxt_pc: buf<u32>,
+    priv raw_nxt_slots: buf<u64>,
+    priv cur_pc: buf<u32>,
+    priv cur_slots: buf<u64>,
+    priv seen: buf<u32>,
+    priv nxt_seen: buf<u32>,
+    priv gen: u32,
+    priv nxt_gen: u32,
+    priv stack_pc: buf<u32>,
+    priv undo_slot: buf<u16>,
+    priv undo_val: buf<u64>,
+    priv scratch: buf<u64>,
+    priv best_slots: buf<u64>,
+}
+
+/// Inline slot capacity inside `Captures` (group 0 + up to 5 explicit groups without heap alloc).
+priv const CAP_INLINE_SLOTS: u64 = 12;
+
+/// Captured byte spans of one match (`0` = full match, `1..=captures` = explicit groups).
+/// Patterns with up to 5 explicit groups store slots inline with zero heap allocation per match.
+struct Captures {
+    priv nslots: u64,
+    priv inline_slots: [u64; 12],
+    priv extra: buf<u64>,
+    priv names: buf<str>,
+}
+
+/// Empty placeholder `PikeProg` used while building intermediate `Matcher` tables.
+priv fn empty_pike_prog() -> PikeProg {
+    PikeProg {
+        ops: std.buf.new<PikeOp>(),
+        byte_sets: std.buf.new<ByteMask256>(),
+        raw_not_sets: std.buf.new<Set>(),
+        raw_bytes: false,
+        min_bytes: 0,
+        start: 0u32,
+        eof_cls: 0,
+        all_mask: 0,
+        anchored: false,
+        captures: 0,
+        names: std.buf.new<str>(),
+        has_names: false,
+        lead: LeadSkip.None,
+        lead_lit: "",
+        skip: SkipKind.None,
+        inner: InnerSkip.None,
+        teddy: Option.None {},
+        teddy_full: false,
+    }
+}
+
+/// Mutable builder accumulator for backwards Thompson lowering into `PikeOp`.
+priv struct PikeBuild {
+    ops: buf<PikeOp>,
+    byte_sets: buf<ByteMask256>,
+    raw_not_sets: buf<Set>,
+    max_ops: u64,
+    over: bool,
+}
+
+priv fn pike_add(mut b: PikeBuild, move op: PikeOp) -> u32 {
+    let id: u64 = b.ops.len();
+    if id >= b.max_ops {
+        b.over = true;
+        0u32
+    } else {
+        b.ops.push(op);
+        id.to_u32()
+    }
+}
+
+priv fn pike_intern_byte_set(mut b: PikeBuild, m: ByteMask256) -> u32 {
+    for i: u64 in 0..b.byte_sets.len() {
+        let e: ByteMask256 = b.byte_sets.get(i);
+        if e.w0 == m.w0 && e.w1 == m.w1 && e.w2 == m.w2 && e.w3 == m.w3 {
+            return i.to_u32()
+        };
+    };
+    let id: u64 = b.byte_sets.len();
+    b.byte_sets.push(m);
+    id.to_u32()
+}
+
+priv fn pike_emit_byte_range(mut b: PikeBuild, lo: u8, hi_incl: u8, to: u32) -> u32 {
+    let m: ByteMask256 = byte_mask256_empty();
+    byte_mask256_set_range(mut m, lo, hi_incl);
+    let sid: u32 = pike_intern_byte_set(mut b, m);
+    pike_add(mut b, PikeOp.ByteSym { set_id: sid, to })
+}
+
+priv fn pike_chain_alts(mut b: PikeBuild, arms: buf<u32>, to: u32) -> u32 {
+    let n: u64 = arms.len();
+    if n == 0 {
+        let sid: u32 = pike_intern_byte_set(mut b, byte_mask256_empty());
+        return pike_add(mut b, PikeOp.ByteSym { set_id: sid, to });
+    };
+    let p: u32 = arms.get(n - 1);
+    for k: u64 in 0..n - 1 {
+        p = pike_add(mut b, PikeOp.Fork { first: arms.get(n - 2 - k), second: p });
+    };
+    p
+}
+
+/// Lower fixed-width UTF-8 scalar range `lo..=hi` (`total_w` in `2..=4`, `rem` bytes remaining)
+/// back-to-front into a compact shared-suffix DAG of `PikeOp.ByteSym` instructions.
+priv fn pike_lower_utf8_fixed(
+    mut b: PikeBuild, rem: u64, total_w: u64, lo: u64, hi: u64, to: u32,
+) -> u32 {
+    if b.over { return to };
+    if rem == 1 {
+        let tag: u8 = if total_w == 2 { 0xC0u8 } else if total_w == 3 { 0xE0u8 } else { 0xF0u8 };
+        return pike_emit_byte_range(mut b, tag | lo.to_u8(), tag | hi.to_u8(), to);
+    };
+    let arms: buf<u32> = std.buf.new<u32>();
+    let cur_lo: u64 = lo;
+    let cur_hi: u64 = hi;
+    let tail_arm: Option<u32> = Option.None {};
+    if (cur_lo & 63) != 0 {
+        let hi1: u64 = if (cur_lo | 63) < cur_hi { cur_lo | 63 } else { cur_hi };
+        let sub_to: u32 = pike_emit_byte_range(mut b, 0x80u8 | (cur_lo & 63).to_u8(), 0x80u8 | (hi1 & 63).to_u8(), to);
+        arms.push(pike_lower_utf8_fixed(mut b, rem - 1, total_w, cur_lo >> 6, cur_lo >> 6, sub_to));
+        cur_lo = hi1 + 1;
+    };
+    if cur_lo <= cur_hi && (cur_hi & 63) != 63 {
+        let base_hi: u64 = cur_hi & (~63u64);
+        let lo2: u64 = if base_hi > cur_lo { base_hi } else { cur_lo };
+        let sub_to: u32 = pike_emit_byte_range(mut b, 0x80u8 | (lo2 & 63).to_u8(), 0x80u8 | (cur_hi & 63).to_u8(), to);
+        tail_arm = Option.Some { value: pike_lower_utf8_fixed(mut b, rem - 1, total_w, cur_hi >> 6, cur_hi >> 6, sub_to) };
+        if lo2 == 0 {
+            cur_lo = 1;
+            cur_hi = 0;
+        } else {
+            cur_hi = lo2 - 1;
+        };
+    };
+    if cur_lo <= cur_hi {
+        let mid_to: u32 = pike_emit_byte_range(mut b, 0x80u8, 0xBFu8, to);
+        arms.push(pike_lower_utf8_fixed(mut b, rem - 1, total_w, cur_lo >> 6, cur_hi >> 6, mid_to));
+    };
+    if tail_arm is Option.Some { value: ta } {
+        arms.push(ta);
+    };
+    pike_chain_alts(mut b, arms, to)
+}
+
+priv fn pike_push_utf8_span(mut b: PikeBuild, mut arms: buf<u32>, lo: u64, hi_excl: u64, to: u32) {
+    if lo >= hi_excl { return };
+    if lo < 2048 {
+        let end2: u64 = if hi_excl < 2048 { hi_excl } else { 2048 };
+        arms.push(pike_lower_utf8_fixed(mut b, 2, 2, lo, end2 - 1, to));
+    };
+    let lo3: u64 = if lo > 2048 { lo } else { 2048 };
+    let hi3: u64 = if hi_excl < 65536 { hi_excl } else { 65536 };
+    if lo3 < hi3 {
+        if lo3 < 55296 {
+            let pre_hi: u64 = if hi3 < 55296 { hi3 } else { 55296 };
+            if lo3 < pre_hi {
+                arms.push(pike_lower_utf8_fixed(mut b, 3, 3, lo3, pre_hi - 1, to));
+            };
+        };
+        if hi3 > 57344 {
+            let post_lo: u64 = if lo3 > 57344 { lo3 } else { 57344 };
+            if post_lo < hi3 {
+                arms.push(pike_lower_utf8_fixed(mut b, 3, 3, post_lo, hi3 - 1, to));
+            };
+        };
+    };
+    if hi_excl > 65536 {
+        let lo4: u64 = if lo > 65536 { lo } else { 65536 };
+        let hi4: u64 = if hi_excl < PAT_SCALARS { hi_excl } else { PAT_SCALARS };
+        if lo4 < hi4 {
+            arms.push(pike_lower_utf8_fixed(mut b, 4, 4, lo4, hi4 - 1, to));
+        };
+    };
+}
+
+/// Lower one `Set` (combining ASCII, multi-byte UTF-8 scalars, and raw high bytes) to `PikeOp.ByteSym`.
+priv fn pike_lower_raw_sym(mut b: PikeBuild, s: Set, to: u32) -> u32 {
+    let one_b: ByteMask256 = byte_mask256_empty();
+    let has_one_b: bool = false;
+    let arms: buf<u32> = std.buf.new<u32>();
+    for i: u64 in 0..s.ranges.len() {
+        let r: Chars = s.ranges.get(i);
+        if r.lo < 128 {
+            let ahi: u64 = if r.hi < 128 { r.hi } else { 128 };
+            if r.lo < ahi {
+                byte_mask256_set_range(mut one_b, r.lo.to_u8(), (ahi - 1).to_u8());
+                has_one_b = true;
+            };
+        };
+        if r.hi > PAT_RAW_BASE {
+            let rlo: u64 = if r.lo > PAT_RAW_BASE { r.lo } else { PAT_RAW_BASE };
+            let rhi: u64 = if r.hi < PAT_RAW_END { r.hi } else { PAT_RAW_END };
+            if rlo < rhi {
+                byte_mask256_set_range(
+                    mut one_b,
+                    (rlo - PAT_RAW_BASE + 128).to_u8(),
+                    (rhi - PAT_RAW_BASE + 127).to_u8(),
+                );
+                has_one_b = true;
+            };
+        };
+    };
+    if has_one_b {
+        let sid: u32 = pike_intern_byte_set(mut b, one_b);
+        arms.push(pike_add(mut b, PikeOp.ByteSym { set_id: sid, to }));
+    };
+    for i: u64 in 0..s.ranges.len() {
+        let r: Chars = s.ranges.get(i);
+        if r.hi > 128 && r.lo < PAT_SCALARS {
+            let u_lo: u64 = if r.lo > 128 { r.lo } else { 128 };
+            let u_hi: u64 = if r.hi < PAT_SCALARS { r.hi } else { PAT_SCALARS };
+            pike_push_utf8_span(mut b, mut arms, u_lo, u_hi, to);
+        };
+    };
+    pike_chain_alts(mut b, arms, to)
+}
+
+priv fn pike_lower_raw(
+    mut b: PikeBuild, parts: buf<Part>, sets: buf<Set>, id: u64, to: u32,
+) -> u32 {
+    if b.over { return to };
+    match parts.get(id) {
+        Part.Nothing => to,
+        Part.Sym { set } => pike_lower_raw_sym(mut b, sets.get(set), to),
+        Part.AtStart => pike_add(mut b, PikeOp.Assert { kind: AssertKind.StartText, to }),
+        Part.AtEnd => pike_add(mut b, PikeOp.Assert { kind: AssertKind.EndText, to }),
+        Part.LineStart => pike_add(mut b, PikeOp.Assert { kind: AssertKind.StartLine, to }),
+        Part.LineEnd => pike_add(mut b, PikeOp.Assert { kind: AssertKind.EndLine, to }),
+        Part.Not { set } => {
+            let nid: u32 = b.raw_not_sets.len().to_u32();
+            b.raw_not_sets.push(Set { ranges: sets.get(set).ranges.clone() });
+            pike_add(mut b, PikeOp.RawNot { set_id: nid, to })
+        },
+        Part.WordBound { set, kind } => {
+            let s: Set = sets.get(set);
+            let uni: bool = s.ranges.len() > 0 && s.ranges.get(s.ranges.len() - 1).hi > 128;
+            pike_add(mut b, PikeOp.RawWordBound { unicode: uni, kind, to })
+        },
+        Part.Capture { idx, name: _, body } => {
+            let close_slot: u16 = (idx * 2 + 1).to_u16();
+            let open_slot: u16 = (idx * 2).to_u16();
+            let after: u32 = pike_add(mut b, PikeOp.Save { slot: close_slot, to });
+            let inner: u32 = pike_lower_raw(mut b, parts, sets, body, after);
+            pike_add(mut b, PikeOp.Save { slot: open_slot, to: inner })
+        },
+        Part.Series { kids } => {
+            let p: u32 = to;
+            for k: u64 in 0..kids.len() {
+                p = pike_lower_raw(mut b, parts, sets, kids.get(kids.len() - 1 - k), p);
+            };
+            p
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return to };
+            let p: u32 = pike_lower_raw(mut b, parts, sets, kids.get(kids.len() - 1), to);
+            for k: u64 in 0..kids.len() - 1 {
+                let first: u32 = pike_lower_raw(mut b, parts, sets, kids.get(kids.len() - 2 - k), to);
+                p = pike_add(mut b, PikeOp.Fork { first, second: p });
+            };
+            p
+        },
+        Part.Repeat { body, min, max, possessive: is_pos, lazy } => {
+            if max == 0 { return to };
+            let exit: u32 = to;
+            if is_pos {
+                if parts.get(body) is Part.Sym { set } {
+                    let nid: u32 = b.raw_not_sets.len().to_u32();
+                    b.raw_not_sets.push(Set { ranges: sets.get(set).ranges.clone() });
+                    exit = pike_add(mut b, PikeOp.RawNot { set_id: nid, to });
+                };
+            };
+            if max == std.u64.MAX {
+                let head: u32 = pike_add(mut b, PikeOp.Fork { first: exit, second: exit });
+                let inner: u32 = pike_lower_raw(mut b, parts, sets, body, head);
+                if !b.over && head.to_u64() < b.ops.len() {
+                    let op: PikeOp = if lazy {
+                        PikeOp.Fork { first: exit, second: inner }
+                    } else {
+                        PikeOp.Fork { first: inner, second: exit }
+                    };
+                    b.ops.set(head.to_u64(), op);
+                };
+                let q: u32 = head;
+                for _k: u64 in 0..min { q = pike_lower_raw(mut b, parts, sets, body, q) };
+                q
+            } else {
+                let p: u32 = to;
+                for _k: u64 in 0..max - min {
+                    let step: u32 = pike_lower_raw(mut b, parts, sets, body, p);
+                    let op: PikeOp = if lazy {
+                        PikeOp.Fork { first: exit, second: step }
+                    } else {
+                        PikeOp.Fork { first: step, second: exit }
+                    };
+                    p = pike_add(mut b, op);
+                };
+                let q: u32 = p;
+                for _k: u64 in 0..min { q = pike_lower_raw(mut b, parts, sets, body, q) };
+                q
+            }
+        },
+    }
+}
+
+/// Compile `parsed` (`raw_bytes == true`) directly into a byte-stepping `PikeProg`.
+priv fn pike_compile_raw_prog(
+    parsed: Parsed, wrap_word: bool, wrap_unicode: bool, raw_inner: InnerSkip,
+    move teddy_opt: Option<Teddy>, teddy_full: bool, max_ops: u64,
+) -> PikeProg fails { Refused } {
+    let b: PikeBuild = PikeBuild {
+        ops: std.buf.new<PikeOp>(),
+        byte_sets: std.buf.new<ByteMask256>(),
+        raw_not_sets: std.buf.new<Set>(),
+        max_ops,
+        over: false,
+    };
+    let fin: u32 = pike_add(mut b, PikeOp.Match {});
+    let after_end: u32 = if wrap_word {
+        pike_add(mut b, PikeOp.RawNextNotWord { unicode: wrap_unicode, to: fin })
+    } else {
+        fin
+    };
+    let save_end: u32 = pike_add(mut b, PikeOp.Save { slot: 1u16, to: after_end });
+    let body: u32 = pike_lower_raw(mut b, parsed.parts, parsed.sets, parsed.root, save_end);
+    let save_start: u32 = pike_add(mut b, PikeOp.Save { slot: 0u16, to: body });
+    let start: u32 = if wrap_word {
+        pike_add(mut b, PikeOp.RawPrevNotWord { unicode: wrap_unicode, to: save_start })
+    } else {
+        save_start
+    };
+    if b.over {
+        fail Refused { from: 0, to: parsed.text_len, why: "the pattern exceeds the 16384 node budget" }
+    };
+    let has_names: bool = false;
+    for i: u64 in 0..parsed.capture_names.len() {
+        if parsed.capture_names.get(i).len > 0 { has_names = true; break };
+    };
+    let lex: LeadExtract = if !parsed.anchored { extract_lead(parsed, wrap_word) } else { LeadExtract { lead: LeadSkip.None, lit: "" } };
+    let skip: SkipKind = if !parsed.anchored { extract_ast_skip(parsed) } else { SkipKind.None };
+    let inner: InnerSkip = if !parsed.anchored && prefer_inner(lex.lead, raw_inner) { raw_inner } else { InnerSkip.None };
+    let min_b: u64 = pf_bounds(parsed.parts, parsed.sets, parsed.root, 0).min;
+    PikeProg {
+        ops: move b.ops,
+        byte_sets: move b.byte_sets,
+        raw_not_sets: move b.raw_not_sets,
+        raw_bytes: true,
+        min_bytes: min_b,
+        start,
+        eof_cls: 0,
+        all_mask: 0,
+        anchored: parsed.anchored,
+        captures: parsed.captures,
+        names: pike_clone_names(parsed.capture_names),
+        has_names,
+        lead: lex.lead,
+        lead_lit: move lex.lit,
+        skip,
+        inner,
+        teddy: move teddy_opt,
+        teddy_full,
+    }
+}
+
+priv fn pike_clone_names(names: buf<str>) -> buf<str> {
+    let out: buf<str> = std.buf.new<str>();
+    std.buf.reserve<str>(mut out, names.len());
+    for i: u64 in 0..names.len() { out.push(names.get(i).clone()) };
+    out
+}
+
+/// 1-based capture group index matching `name`, or `None` if absent or empty.
+priv fn pike_name_index(names: buf<str>, name: str) -> Option<u64> {
+    if name.len == 0 { return Option.None {} };
+    for i: u64 in 0..names.len() {
+        if names.get(i) == name { return Option.Some { value: i + 1 } };
+    };
+    Option.None {}
+}
+
+/// Lower `Part` node `id` back-to-front with continuation `to`. Bounded by `PAT_DEPTH = 32`.
+priv fn pike_lower(
+    mut b: PikeBuild, parts: buf<Part>, id: u64, masks: buf<u64>, all: u64, to: u32,
+) -> u32 {
+    if b.over { return to };
+    match parts.get(id) {
+        Part.Nothing => to,
+        Part.Sym { set } => pike_add(mut b, PikeOp.Sym { mask: masks.get(set), to }),
+        Part.AtStart => pike_add(mut b, PikeOp.Assert { kind: AssertKind.StartText, to }),
+        Part.AtEnd => pike_add(mut b, PikeOp.Assert { kind: AssertKind.EndText, to }),
+        Part.LineStart => pike_add(mut b, PikeOp.Assert { kind: AssertKind.StartLine, to }),
+        Part.LineEnd => pike_add(mut b, PikeOp.Assert { kind: AssertKind.EndLine, to }),
+        Part.Not { set } => { let m: u64 = masks.get(set) ^ all; pike_add(mut b, PikeOp.Ahead { mask: m, inv: m == all, to }) },
+        Part.WordBound { set, kind } => pike_add(mut b, PikeOp.WordBound { mask: masks.get(set), kind, to }),
+        Part.Capture { idx, name: _, body } => {
+            let close_slot: u16 = (idx * 2 + 1).to_u16();
+            let open_slot: u16 = (idx * 2).to_u16();
+            let after: u32 = pike_add(mut b, PikeOp.Save { slot: close_slot, to });
+            let inner: u32 = pike_lower(mut b, parts, body, masks, all, after);
+            pike_add(mut b, PikeOp.Save { slot: open_slot, to: inner })
+        },
+        Part.Series { kids } => {
+            let p: u32 = to;
+            for k: u64 in 0..kids.len() {
+                p = pike_lower(mut b, parts, kids.get(kids.len() - 1 - k), masks, all, p);
+            };
+            p
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return to };
+            let p: u32 = pike_lower(mut b, parts, kids.get(kids.len() - 1), masks, all, to);
+            for k: u64 in 0..kids.len() - 1 {
+                let first: u32 = pike_lower(mut b, parts, kids.get(kids.len() - 2 - k), masks, all, to);
+                p = pike_add(mut b, PikeOp.Fork { first, second: p });
+            };
+            p
+        },
+        Part.Repeat { body, min, max, possessive: is_pos, lazy } => {
+            if max == 0 { return to };
+            let pm: u64 = 0;
+            if is_pos {
+                if parts.get(body) is Part.Sym { set } { pm = masks.get(set) };
+            };
+            let exit: u32 = if pm != 0 {
+                pike_add(mut b, PikeOp.Ahead { mask: pm ^ all, inv: true, to })
+            } else {
+                to
+            };
+            if max == std.u64.MAX {
+                let head: u32 = pike_add(mut b, PikeOp.Fork { first: exit, second: exit });
+                let inner: u32 = pike_lower(mut b, parts, body, masks, all, head);
+                if !b.over && head.to_u64() < b.ops.len() {
+                    let op: PikeOp = if lazy {
+                        PikeOp.Fork { first: exit, second: inner }
+                    } else {
+                        PikeOp.Fork { first: inner, second: exit }
+                    };
+                    b.ops.set(head.to_u64(), op);
+                };
+                let q: u32 = head;
+                for _k: u64 in 0..min { q = pike_lower(mut b, parts, body, masks, all, q) };
+                q
+            } else {
+                let p: u32 = to;
+                for _k: u64 in 0..max - min {
+                    let step: u32 = pike_lower(mut b, parts, body, masks, all, p);
+                    let op: PikeOp = if lazy {
+                        PikeOp.Fork { first: exit, second: step }
+                    } else {
+                        PikeOp.Fork { first: step, second: exit }
+                    };
+                    p = pike_add(mut b, op);
+                };
+                let q: u32 = p;
+                for _k: u64 in 0..min { q = pike_lower(mut b, parts, body, masks, all, q) };
+                q
+            }
+        },
+    }
+}
+
+/// Compile `parsed` into a `PikeProg` reusing an already-computed alphabet partition.
+priv fn pike_compile_prog_with_cap(
+    parsed: Parsed, masks: buf<u64>, count: u64, word_mask: u64, wrap_word: bool, raw_inner: InnerSkip,
+    move teddy_opt: Option<Teddy>, teddy_full: bool, max_ops: u64,
+) -> PikeProg fails { Refused } {
+    let all: u64 = if count + 1 >= 64 { std.u64.MAX } else { (1u64 << (count + 1)) - 1 };
+    let b: PikeBuild = PikeBuild {
+        ops: std.buf.new<PikeOp>(),
+        byte_sets: std.buf.new<ByteMask256>(),
+        raw_not_sets: std.buf.new<Set>(),
+        max_ops,
+        over: false,
+    };
+    let fin: u32 = pike_add(mut b, PikeOp.Match {});
+    let after_end: u32 = if wrap_word {
+        pike_add(mut b, PikeOp.NextNotWord { mask: word_mask, to: fin })
+    } else {
+        fin
+    };
+    let save_end: u32 = pike_add(mut b, PikeOp.Save { slot: 1u16, to: after_end });
+    let body: u32 = pike_lower(mut b, parsed.parts, parsed.root, masks, all, save_end);
+    let save_start: u32 = pike_add(mut b, PikeOp.Save { slot: 0u16, to: body });
+    let start: u32 = if wrap_word {
+        pike_add(mut b, PikeOp.PrevNotWord { mask: word_mask, to: save_start })
+    } else {
+        save_start
+    };
+    if b.over {
+        fail Refused { from: 0, to: parsed.text_len, why: "the pattern exceeds the 16384 node budget" }
+    };
+    let has_names: bool = false;
+    for i: u64 in 0..parsed.capture_names.len() {
+        if parsed.capture_names.get(i).len > 0 { has_names = true; break };
+    };
+    let lex: LeadExtract = if !parsed.anchored { extract_lead(parsed, wrap_word) } else { LeadExtract { lead: LeadSkip.None, lit: "" } };
+    let skip: SkipKind = if !parsed.anchored { extract_ast_skip(parsed) } else { SkipKind.None };
+    let inner: InnerSkip = if !parsed.anchored && prefer_inner(lex.lead, raw_inner) { raw_inner } else { InnerSkip.None };
+    let min_b: u64 = pf_bounds(parsed.parts, parsed.sets, parsed.root, 0).min;
+    PikeProg {
+        ops: move b.ops,
+        byte_sets: move b.byte_sets,
+        raw_not_sets: move b.raw_not_sets,
+        raw_bytes: false,
+        min_bytes: min_b,
+        start,
+        eof_cls: count,
+        all_mask: all,
+        anchored: parsed.anchored,
+        captures: parsed.captures,
+        names: pike_clone_names(parsed.capture_names),
+        has_names,
+        lead: lex.lead,
+        lead_lit: move lex.lit,
+        skip,
+        inner,
+        teddy: move teddy_opt,
+        teddy_full,
+    }
+}
+
+priv fn pike_compile_prog(
+    parsed: Parsed, masks: buf<u64>, count: u64, word_mask: u64, wrap_word: bool, raw_inner: InnerSkip,
+    move teddy_opt: Option<Teddy>, teddy_full: bool,
+) -> PikeProg fails { Refused } {
+    pike_compile_prog_with_cap(parsed, masks, count, word_mask, wrap_word, raw_inner, move teddy_opt, teddy_full, PIKE_MAX_OPS)?
+}
+
+/// Parse `text` against pinned `u` and compile a standalone linear-time `Pike` engine.
+fn pike(text: str, u: Unicode) -> Pike fails { Refused } {
+    pike_from_parsed(parse(text, u)?)?
+}
+
+/// Parse `text` against builtin UCD 16.0.0 tables and compile a standalone linear-time `Pike` engine.
+fn pike_unicode(text: str) -> Pike fails { Refused } {
+    pike_from_parsed(parse_unicode(text)?)?
+}
+
+/// Compile an already-parsed `Parsed` tree into a standalone linear-time `Pike` engine.
+fn pike_from_parsed(parsed: Parsed) -> Pike fails { Refused } {
+    let plan: PrefilterPlan = extract_prefilter_plan(parsed);
+    let tex: TeddyExtract = extract_teddy(parsed, false);
+    if parsed.raw_bytes {
+        let prog: PikeProg = pike_compile_raw_prog(parsed, false, false, plan.inner, move tex.teddy, tex.full, PIKE_RUNTIME_MAX_OPS)?;
+        let dummy_pieces: buf<Piece> = std.buf.one<Piece>(Piece { lo: 0, hi: PAT_SCALARS, class: 0 });
+        return Pike { prog: move prog, alphabet: pat_alphabet(dummy_pieces) };
+    };
+    let words: u64 = pat_sig_words(parsed.sets.len());
+    let sig: buf<u64> = std.buf.filled<u64>(words, 0);
+    let pieces: buf<Piece> = pat_compact(pat_partition(parsed.sets, mut sig, words), mut sig, words);
+    let count: u64 = sig.len() / words;
+    if count + 1 > PAT_CLASSES {
+        fail Refused { from: 0, to: parsed.text_len, why: "the pattern names more classes than one mask holds" }
+    };
+    let masks: buf<u64> = pat_masks(sig, words, parsed.sets.len());
+    let prog: PikeProg = pike_compile_prog_with_cap(parsed, masks, count, 0, false, plan.inner, move tex.teddy, tex.full, PIKE_RUNTIME_MAX_OPS)?;
+    Pike { prog: move prog, alphabet: pat_alphabet(pieces) }
+}
+
+/// Allocate reusable `PikeWork` sized for `prog`.
+priv fn pike_work_for(prog: PikeProg) -> PikeWork {
+    let nops: u64 = prog.ops.len();
+    let nslots: u64 = (prog.captures + 1) * 2;
+    PikeWork {
+        raw_cur_pc: std.buf.new<u32>(),
+        raw_cur_slots: std.buf.new<u64>(),
+        raw_nxt_pc: std.buf.new<u32>(),
+        raw_nxt_slots: std.buf.new<u64>(),
+        cur_pc: std.buf.new<u32>(),
+        cur_slots: std.buf.new<u64>(),
+        seen: std.buf.filled<u32>(nops, 0u32),
+        nxt_seen: std.buf.filled<u32>(nops, 0u32),
+        gen: 0u32,
+        nxt_gen: 0u32,
+        stack_pc: std.buf.new<u32>(),
+        undo_slot: std.buf.new<u16>(),
+        undo_val: std.buf.new<u64>(),
+        scratch: std.buf.filled<u64>(nslots, PIKE_UNSET),
+        best_slots: std.buf.filled<u64>(nslots, PIKE_UNSET),
+    }
+}
+
+/// Allocate reusable `PikeWork` scratch space for `p` (zero allocations on warm reuse).
+fn Pike.work(p: Pike) -> PikeWork { pike_work_for(p.prog) }
+
+@inline
+priv fn cap_slot(c: Captures, idx: u64) -> u64 {
+    if c.nslots <= CAP_INLINE_SLOTS { c.inline_slots[idx] } else { c.extra.get(idx) }
+}
+
+/// Single-span `Captures` binding group `0` (`$0`, `${0}`, `$00`, `${00}`) to `lo..hi` without heap allocation.
+fn Captures.span(lo: u64, hi: u64) -> Captures {
+    let inline_slots: [u64; 12] = [PIKE_UNSET; 12];
+    inline_slots[0] = lo;
+    inline_slots[1] = hi;
+    Captures { nslots: 2, inline_slots, extra: std.buf.new<u64>(), names: std.buf.new<str>() }
+}
+
+/// Number of capture slots including group 0 (the entire match): `1 + explicit_captures`.
+@inline
+fn Captures.len(c: Captures) -> u64 { c.nslots / 2 }
+
+/// Half-open byte `Span` of capture group `idx` (`0` = full match), or `None` if unmatched.
+@inline
+fn Captures.get(c: Captures, idx: u64) -> Option<Span> {
+    if idx >= c.nslots / 2 { return Option.None {} };
+    let base: u64 = idx * 2;
+    let lo: u64 = cap_slot(c, base);
+    let hi: u64 = cap_slot(c, base + 1);
+    if lo == PIKE_UNSET || hi == PIKE_UNSET || lo > hi {
+        Option.None {}
+    } else {
+        Option.Some { value: Span { lo, hi } }
+    }
+}
+
+/// Half-open `(lo, hi)` byte bounds of capture group `idx`, or `None` if unmatched.
+fn Captures.group(c: Captures, idx: u64) -> Option<(u64, u64)> {
+    match c.get(idx) {
+        Option.Some { value: sp } => Option.Some { value: (sp.lo, sp.hi) },
+        Option.None {} => Option.None {},
+    }
+}
+
+/// Half-open byte `Span` of named capture group `name`, or `None` if unknown or unmatched.
+fn Captures.name(c: Captures, name: str) -> Option<Span> {
+    match pike_name_index(c.names, name) {
+        Option.Some { value: idx } => c.get(idx),
+        Option.None {} => Option.None {},
+    }
+}
+
+/// Half-open `(lo, hi)` byte bounds of named capture group `name`, or `None` if unknown or unmatched.
+fn Captures.named(c: Captures, name: str) -> Option<(u64, u64)> {
+    match c.name(name) {
+        Option.Some { value: sp } => Option.Some { value: (sp.lo, sp.hi) },
+        Option.None {} => Option.None {},
+    }
+}
+
+/// Substring of `hay` matched by capture group `idx`, or `None` if unmatched or out of bounds.
+fn Captures.text(c: Captures, hay: str, idx: u64) -> Option<str> {
+    match c.get(idx) {
+        Option.Some { value: sp } => if sp.hi <= hay.len {
+            Option.Some { value: hay[sp.lo..sp.hi].clone() }
+        } else {
+            Option.None {}
+        },
+        Option.None {} => Option.None {},
+    }
+}
+
+/// Decode and classify the UTF-8 scalar at `d[at..]`; returns `width == 0` on ill-formed bytes.
+@inline
+@overflow(wrap)
+priv fn pike_step(alpha: Alphabet, d: [u8], at: u64) -> WideStep {
+    let b: u8 = d[at];
+    if b < 128u8 {
+        return WideStep { width: 1, cls: alpha.ascii[b.to_u64()].to_u64() };
+    };
+    let width: u64 = match_utf8(d, at);
+    if width < 2 { return WideStep { width: 0, cls: PIKE_CLS_NONE } };
+    if alpha.pages.len() == 0 { return WideStep { width, cls: alpha.cells.get(0).to_u64() } };
+    let c1: u64 = (d[at + 1] & 63u8).to_u64();
+    let sc: u64 = if width == 2 { ((b & 31u8).to_u64() << 6) | c1 }
+        else if width == 3 { ((b & 15u8).to_u64() << 12) | (c1 << 6) | (d[at + 2] & 63u8).to_u64() }
+        else { ((b & 7u8).to_u64() << 18) | (c1 << 12) | ((d[at + 2] & 63u8).to_u64() << 6) | (d[at + 3] & 63u8).to_u64() };
+    WideStep { width, cls: alpha.cells.get((alpha.pages.get(sc >> 8).to_u64() << 8) | (sc & 255)).to_u64() }
+}
+
+/// Class of the valid UTF-8 scalar ending immediately at `pos`, or `PIKE_CLS_NONE`.
+priv fn pike_prev_cls(alpha: Alphabet, d: [u8], pos: u64) -> u64 {
+    if pos == 0 { return PIKE_CLS_NONE };
+    let p: u64 = pos - 1;
+    let back: u64 = 0;
+    while p > 0 && back < 3 && (d[p] & 192u8) == 128u8 { p = p - 1; back = back + 1 };
+    let ws: WideStep = pike_step(alpha, d, p);
+    if ws.width == pos - p { ws.cls } else { PIKE_CLS_NONE }
+}
+
+/// Grow `w`'s reusable arrays only if smaller than required (no-op on warm reuse).
+priv fn pike_ensure_work(prog: PikeProg, mut w: PikeWork, nslots: u64) {
+    let nops: u64 = prog.ops.len();
+    while w.seen.len() < nops { w.seen.push(0u32) };
+    while w.nxt_seen.len() < nops { w.nxt_seen.push(0u32) };
+    while w.scratch.len() < nslots { w.scratch.push(PIKE_UNSET) };
+    while w.best_slots.len() < nslots { w.best_slots.push(PIKE_UNSET) };
+}
+
+@inline
+priv fn pike_bump_gen(mut seen: buf<u32>, mut gen: u32) -> u32 {
+    if gen >= 0xffff_fffeu32 {
+        for i: u64 in 0..seen.len() { seen.set(i, 0u32) };
+        gen = 1u32;
+    } else {
+        gen = gen + 1u32;
+    };
+    gen
+}
+
+/// Iterative DFS epsilon closure from `start_pc` at byte `at`. Uses an undo stack for `Save` so
+/// non-saving `Fork`s copy zero capture slots. Returns `true` if a `Match` was recorded.
+@overflow(wrap)
+priv fn pike_add_thread(
+    prog: PikeProg, mut w: PikeWork, ops: [PikeOp], d: [u8],
+    start_pc: u32, at: u64, prev_cls: u64, next_cls: u64,
+    nslots: u64, full: bool,
+) -> bool {
+    std.buf.truncate<u32>(mut w.stack_pc, 0);
+    std.buf.truncate<u16>(mut w.undo_slot, 0);
+    std.buf.truncate<u64>(mut w.undo_val, 0);
+    w.stack_pc.push(start_pc);
+    let gen: u32 = w.gen;
+    while w.stack_pc.len() > 0 {
+        let pc: u32 = w.stack_pc.pop();
+        if pc == PIKE_UNDO_TAG {
+            let sl: u64 = w.undo_slot.pop().to_u64();
+            let old: u64 = w.undo_val.pop();
+            w.scratch.set(sl, old);
+            continue
+        };
+        let pcu: u64 = pc.to_u64();
+        if w.seen.get(pcu) == gen { continue };
+        w.seen.set(pcu, gen);
+        match ops[pcu] {
+            PikeOp.Match => {
+                if !full || at == d.len {
+                    for s: u64 in 0..nslots { w.best_slots.set(s, w.scratch.get(s)) };
+                    return true;
+                };
+            },
+            PikeOp.Sym { .. } => {
+                w.cur_pc.push(pc);
+                for s: u64 in 0..nslots { w.cur_slots.push(w.scratch.get(s)) };
+            },
+            PikeOp.Fork { first, second } => {
+                w.stack_pc.push(second);
+                w.stack_pc.push(first);
+            },
+            PikeOp.Save { slot, to } => {
+                let sl: u64 = slot.to_u64();
+                if sl < nslots {
+                    w.undo_slot.push(slot);
+                    w.undo_val.push(w.scratch.get(sl));
+                    w.stack_pc.push(PIKE_UNDO_TAG);
+                    w.scratch.set(sl, at);
+                };
+                w.stack_pc.push(to);
+            },
+            PikeOp.Assert { kind, to } => {
+                let ok: bool = match kind {
+                    AssertKind.StartText => at == 0,
+                    AssertKind.EndText => at == d.len,
+                    AssertKind.StartLine => at == 0 || d[at - 1] == 10u8,
+                    AssertKind.EndLine => at == d.len || d[at] == 10u8,
+                };
+                if ok { w.stack_pc.push(to) };
+            },
+            PikeOp.Ahead { mask, inv, to } => {
+                let ok: bool = if next_cls <= prog.eof_cls {
+                    ((mask >> next_cls) & 1u64) != 0
+                } else {
+                    inv
+                };
+                if ok { w.stack_pc.push(to) };
+            },
+            PikeOp.WordBound { mask, kind, to } => {
+                let pw: bool = prev_cls < prog.eof_cls && ((mask >> prev_cls) & 1u64) != 0;
+                let nw: bool = next_cls < prog.eof_cls && ((mask >> next_cls) & 1u64) != 0;
+                let ok: bool = match kind {
+                    WordBoundKind.Boundary => pw != nw,
+                    WordBoundKind.NotBoundary => pw == nw,
+                    WordBoundKind.Start => !pw && nw,
+                    WordBoundKind.End => pw && !nw,
+                };
+                if ok { w.stack_pc.push(to) };
+            },
+            PikeOp.PrevNotWord { mask, to } => {
+                let ok: bool = at == 0 || (prev_cls < prog.eof_cls && ((mask >> prev_cls) & 1u64) == 0);
+                if ok { w.stack_pc.push(to) };
+            },
+            PikeOp.NextNotWord { mask, to } => {
+                let ok: bool = next_cls <= prog.eof_cls && ((mask >> next_cls) & 1u64) == 0;
+                if ok { w.stack_pc.push(to) };
+            },
+            _ => (),
+        };
+    };
+    false
+}
+
+@inline
+priv fn pike_is_ascii_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+@inline
+@overflow(wrap)
+priv fn pike_raw_decode_utf8(d: [u8], at: u64) -> (u32, u64) {
+    if at >= d.len { return (0u32, 0) };
+    let b: u8 = d[at];
+    if b < 128u8 { return (b.to_u32(), 1) };
+    let w: u64 = match_utf8(d, at);
+    if w < 2 { return (0u32, 0) };
+    let c1: u32 = (d[at + 1] & 63u8).to_u32();
+    let sc: u32 = if w == 2 {
+        ((b & 31u8).to_u32() << 6) | c1
+    } else if w == 3 {
+        ((b & 15u8).to_u32() << 12) | (c1 << 6) | (d[at + 2] & 63u8).to_u32()
+    } else {
+        ((b & 7u8).to_u32() << 18)
+            | (c1 << 12)
+            | ((d[at + 2] & 63u8).to_u32() << 6)
+            | (d[at + 3] & 63u8).to_u32()
+    };
+    (sc, w)
+}
+
+/// Evaluate `(valid, is_word)` for the scalar/byte ending at `at` in `d`.
+priv fn pike_raw_prev_word(d: [u8], at: u64, unicode: bool) -> (bool, bool) {
+    if at == 0 { return (true, false) };
+    let lb: u8 = d[at - 1];
+    if !unicode || lb < 128u8 {
+        return (true, pike_is_ascii_word(lb));
+    };
+    let p: u64 = at - 1;
+    let back: u64 = 0;
+    while p > 0 && back < 3 && (d[p] & 192u8) == 128u8 {
+        p = p - 1;
+        back = back + 1;
+    };
+    let (sc, w): (u32, u64) = pike_raw_decode_utf8(d, p);
+    if w > 0 && p + w == at {
+        (true, is_word_scalar(sc))
+    } else {
+        (false, false)
+    }
+}
+
+/// Evaluate `(valid, is_word)` for the scalar/byte starting at `at` in `d`.
+priv fn pike_raw_next_word(d: [u8], at: u64, unicode: bool) -> (bool, bool) {
+    if at >= d.len { return (true, false) };
+    let rb: u8 = d[at];
+    if !unicode || rb < 128u8 {
+        return (true, pike_is_ascii_word(rb));
+    };
+    let (sc, w): (u32, u64) = pike_raw_decode_utf8(d, at);
+    if w > 0 {
+        (true, is_word_scalar(sc))
+    } else {
+        (false, false)
+    }
+}
+
+priv fn pike_raw_set_matches_at(s: Set, d: [u8], at: u64) -> bool {
+    if at >= d.len { return false };
+    let b: u8 = d[at];
+    if b < 128u8 { return pat_holds(s, b.to_u64()) };
+    if pat_holds(s, PAT_RAW_BASE + (b.to_u64() - 128)) { return true };
+    let (sc, w): (u32, u64) = pike_raw_decode_utf8(d, at);
+    w > 0 && pat_holds(s, sc.to_u64())
+}
+
+@overflow(wrap)
+priv fn pike_add_thread_raw(
+    prog: PikeProg, mut w: PikeWork, ops: [PikeOp], d: [u8],
+    start_pc: u32, at: u64, nslots: u64, full: bool,
+) -> bool {
+    std.buf.truncate<u32>(mut w.stack_pc, 0);
+    std.buf.truncate<u16>(mut w.undo_slot, 0);
+    std.buf.truncate<u64>(mut w.undo_val, 0);
+    w.stack_pc.push(start_pc);
+    let gen: u32 = w.gen;
+    while w.stack_pc.len() > 0 {
+        let pc: u32 = w.stack_pc.pop();
+        if pc == PIKE_UNDO_TAG {
+            let sl: u64 = w.undo_slot.pop().to_u64();
+            let old: u64 = w.undo_val.pop();
+            w.scratch.set(sl, old);
+            continue
+        };
+        let pcu: u64 = pc.to_u64();
+        if w.seen.get(pcu) == gen { continue };
+        w.seen.set(pcu, gen);
+        match ops[pcu] {
+            PikeOp.Match => {
+                if !full || at == d.len {
+                    for s: u64 in 0..nslots { w.best_slots.set(s, w.scratch.get(s)) };
+                    return true;
+                };
+            },
+            PikeOp.ByteSym { .. } => {
+                w.cur_pc.push(pc);
+                for s: u64 in 0..nslots { w.cur_slots.push(w.scratch.get(s)) };
+            },
+            PikeOp.Fork { first, second } => {
+                w.stack_pc.push(second);
+                w.stack_pc.push(first);
+            },
+            PikeOp.Save { slot, to } => {
+                let sl: u64 = slot.to_u64();
+                if sl < nslots {
+                    w.undo_slot.push(slot);
+                    w.undo_val.push(w.scratch.get(sl));
+                    w.stack_pc.push(PIKE_UNDO_TAG);
+                    w.scratch.set(sl, at);
+                };
+                w.stack_pc.push(to);
+            },
+            PikeOp.Assert { kind, to } => {
+                let ok: bool = match kind {
+                    AssertKind.StartText => at == 0,
+                    AssertKind.EndText => at == d.len,
+                    AssertKind.StartLine => at == 0 || d[at - 1] == 10u8,
+                    AssertKind.EndLine => at == d.len || d[at] == 10u8,
+                };
+                if ok { w.stack_pc.push(to) };
+            },
+            PikeOp.RawNot { set_id, to } => {
+                if !pike_raw_set_matches_at(prog.raw_not_sets.get(set_id.to_u64()), d, at) {
+                    w.stack_pc.push(to);
+                };
+            },
+            PikeOp.RawWordBound { unicode, kind, to } => {
+                let (_, pw): (bool, bool) = pike_raw_prev_word(d, at, unicode);
+                let (_, nw): (bool, bool) = pike_raw_next_word(d, at, unicode);
+                let ok: bool = match kind {
+                    WordBoundKind.Boundary => pw != nw,
+                    WordBoundKind.NotBoundary => pw == nw,
+                    WordBoundKind.Start => !pw && nw,
+                    WordBoundKind.End => pw && !nw,
+                };
+                if ok { w.stack_pc.push(to) };
+            },
+            PikeOp.RawPrevNotWord { unicode, to } => {
+                let (pv, pw): (bool, bool) = pike_raw_prev_word(d, at, unicode);
+                if pv && !pw { w.stack_pc.push(to) };
+            },
+            PikeOp.RawNextNotWord { unicode, to } => {
+                let (nv, nw): (bool, bool) = pike_raw_next_word(d, at, unicode);
+                if nv && !nw { w.stack_pc.push(to) };
+            },
+            _ => (),
+        };
+    };
+    false
+}
+
+@overflow(wrap)
+priv fn pike_exec_raw(
+    prog: PikeProg, mut w: PikeWork, d: [u8],
+    from: u64, nslots: u64, full: bool, start_only: bool,
+) -> bool {
+    if from > d.len || prog.ops.len() == 0 { return false };
+    if (prog.anchored || full) && from > 0 { return false };
+    if d.len - from < prog.min_bytes { return false };
+    pike_ensure_work(prog, mut w, nslots);
+    std.buf.truncate<u32>(mut w.raw_cur_pc, 0);
+    std.buf.truncate<u64>(mut w.raw_cur_slots, 0);
+    for s: u64 in 0..nslots { w.best_slots.set(s, PIKE_UNSET) };
+    let ops: [PikeOp] = prog.ops.slice(0, prog.ops.len());
+    let bsets: [ByteMask256] = prog.byte_sets.slice(0, prog.byte_sets.len());
+    let anchored: bool = prog.anchored || full || start_only;
+    let use_inner: bool = !anchored && inner_ready(prog.inner, d.len - from);
+    let use_lead: bool = !anchored && !use_inner && !(prog.lead is LeadSkip.None);
+    let use_skip: bool = !anchored && !use_inner && !use_lead && !(prog.skip is SkipKind.None);
+    let min_b: u64 = inner_min_before(prog.inner);
+    let lead_lit: [u8] = prog.lead_lit;
+    let has_hit: bool = false;
+    let next_hit: u64 = 0;
+    let matched: bool = false;
+    let at: u64 = from;
+    loop {
+        if !anchored && !matched && w.raw_cur_pc.len() == 0 && at < d.len {
+            let jump: u64 = at;
+            if prog.teddy is Option.Some { value: td } {
+                jump = td.find_candidate_at(d, at);
+                if jump >= d.len { break };
+            } else if use_inner && (!has_hit || at + min_b > next_hit) {
+                let hit: u64 = inner_find_hit(prog.inner, d, at);
+                if hit >= d.len { break };
+                has_hit = true;
+                next_hit = hit;
+                jump = inner_start_floor(prog.inner, d, at, hit);
+            } else if use_lead {
+                jump = lead_next(prog.lead, lead_lit, d, at);
+                if jump >= d.len { break };
+            } else if use_skip && !skip_hits_byte(prog.skip, d[at]) {
+                jump = skip_next(prog.skip, d, at + 1);
+                if jump >= d.len { break };
+            };
+            if jump > at { at = jump };
+            if d.len - at < prog.min_bytes { break };
+        };
+        w.gen = pike_bump_gen(mut w.seen, mut w.gen);
+        std.buf.truncate<u32>(mut w.cur_pc, 0);
+        std.buf.truncate<u64>(mut w.cur_slots, 0);
+        let hit_here: bool = false;
+        let nraw: u64 = w.raw_cur_pc.len();
+        for ti: u64 in 0..nraw {
+            let base: u64 = ti * nslots;
+            for s: u64 in 0..nslots { w.scratch.set(s, w.raw_cur_slots.get(base + s)) };
+            if pike_add_thread_raw(prog, mut w, ops, d, w.raw_cur_pc.get(ti), at, nslots, full) {
+                matched = true;
+                hit_here = true;
+                break
+            };
+        };
+        if !hit_here && !matched && (!anchored || at == from) {
+            for s: u64 in 0..nslots { w.scratch.set(s, PIKE_UNSET) };
+            if pike_add_thread_raw(prog, mut w, ops, d, prog.start, at, nslots, full) {
+                matched = true;
+            };
+        };
+        if at >= d.len { break };
+        if w.cur_pc.len() == 0 && (matched || anchored) { break };
+        std.buf.truncate<u32>(mut w.raw_nxt_pc, 0);
+        std.buf.truncate<u64>(mut w.raw_nxt_slots, 0);
+        w.nxt_gen = pike_bump_gen(mut w.nxt_seen, mut w.nxt_gen);
+        let ngen: u32 = w.nxt_gen;
+        let cur_b: u8 = d[at];
+        let ncur: u64 = w.cur_pc.len();
+        for ti: u64 in 0..ncur {
+            if ops[w.cur_pc.get(ti).to_u64()] is PikeOp.ByteSym { set_id, to } {
+                if byte_mask256_holds(bsets[set_id.to_u64()], cur_b) && w.nxt_seen.get(to.to_u64()) != ngen {
+                    w.nxt_seen.set(to.to_u64(), ngen);
+                    w.raw_nxt_pc.push(to);
+                    let base: u64 = ti * nslots;
+                    for s: u64 in 0..nslots { w.raw_nxt_slots.push(w.cur_slots.get(base + s)) };
+                };
+            };
+        };
+        let tmp_pc: buf<u32> = move w.raw_cur_pc;
+        w.raw_cur_pc = move w.raw_nxt_pc;
+        w.raw_nxt_pc = move tmp_pc;
+        let tmp_sl: buf<u64> = move w.raw_cur_slots;
+        w.raw_cur_slots = move w.raw_nxt_slots;
+        w.raw_nxt_slots = move tmp_sl;
+        if w.raw_cur_pc.len() == 0 && (matched || anchored) { break };
+        at = at + 1;
+    };
+    matched
+}
+
+/// Core linear-time `O(m * n)` PikeVM simulation over `d` starting at byte `from`.
+/// When `full` is true, matches only the entire slice `0..d.len`.
+/// When `start_only` is true, seeds `prog.start` only at `at == from` (DFA-prefiltered capture).
+@overflow(wrap)
+priv fn pike_exec(
+    prog: PikeProg, alpha: Alphabet, mut w: PikeWork, d: [u8],
+    from: u64, nslots: u64, full: bool, start_only: bool,
+) -> bool {
+    if prog.raw_bytes {
+        return pike_exec_raw(prog, mut w, d, from, nslots, full, start_only);
+    };
+    if from > d.len || prog.ops.len() == 0 { return false };
+    if (prog.anchored || full) && from > 0 { return false };
+    let start: u64 = align_utf8_ceil(d, from);
+    if start_only && start != from { return false };
+    if d.len - start < prog.min_bytes { return false };
+    pike_ensure_work(prog, mut w, nslots);
+    std.buf.truncate<u32>(mut w.raw_cur_pc, 0);
+    std.buf.truncate<u64>(mut w.raw_cur_slots, 0);
+    for s: u64 in 0..nslots { w.best_slots.set(s, PIKE_UNSET) };
+    let ops: [PikeOp] = prog.ops.slice(0, prog.ops.len());
+    let anchored: bool = prog.anchored || full || start_only;
+    let use_inner: bool = !anchored && inner_ready(prog.inner, d.len - start);
+    let use_lead: bool = !anchored && !use_inner && !(prog.lead is LeadSkip.None);
+    let use_skip: bool = !anchored && !use_inner && !use_lead && !(prog.skip is SkipKind.None);
+    let min_b: u64 = inner_min_before(prog.inner);
+    let lead_lit: [u8] = prog.lead_lit;
+    let has_hit: bool = false;
+    let next_hit: u64 = 0;
+    let matched: bool = false;
+    let prev_cls: u64 = pike_prev_cls(alpha, d, start);
+    let at: u64 = start;
+    loop {
+        if !anchored && !matched && w.raw_cur_pc.len() == 0 && at < d.len {
+            let jump: u64 = at;
+            if prog.teddy is Option.Some { value: td } {
+                jump = td.find_candidate_at(d, at);
+                if jump >= d.len { break };
+            } else if use_inner && (!has_hit || at + min_b > next_hit) {
+                let hit: u64 = inner_find_hit(prog.inner, d, at);
+                if hit >= d.len { break };
+                has_hit = true;
+                next_hit = hit;
+                jump = inner_start_floor(prog.inner, d, at, hit);
+            } else if use_lead {
+                jump = lead_next(prog.lead, lead_lit, d, at);
+                if jump >= d.len { break };
+            } else if use_skip && !skip_hits_byte(prog.skip, d[at]) {
+                jump = skip_next(prog.skip, d, at + 1);
+                if jump >= d.len { break };
+            };
+            if jump > at {
+                at = jump;
+                prev_cls = pike_prev_cls(alpha, d, at);
+            };
+        };
+        let step: WideStep = if at < d.len {
+            pike_step(alpha, d, at)
+        } else {
+            WideStep { width: 0, cls: prog.eof_cls }
+        };
+        w.gen = pike_bump_gen(mut w.seen, mut w.gen);
+        std.buf.truncate<u32>(mut w.cur_pc, 0);
+        std.buf.truncate<u64>(mut w.cur_slots, 0);
+        let hit_here: bool = false;
+        let nraw: u64 = w.raw_cur_pc.len();
+        for ti: u64 in 0..nraw {
+            let base: u64 = ti * nslots;
+            for s: u64 in 0..nslots { w.scratch.set(s, w.raw_cur_slots.get(base + s)) };
+            if pike_add_thread(prog, mut w, ops, d, w.raw_cur_pc.get(ti), at, prev_cls, step.cls, nslots, full) {
+                matched = true;
+                hit_here = true;
+                break
+            };
+        };
+        if !hit_here && !matched && (!anchored || at == start) {
+            for s: u64 in 0..nslots { w.scratch.set(s, PIKE_UNSET) };
+            if pike_add_thread(prog, mut w, ops, d, prog.start, at, prev_cls, step.cls, nslots, full) {
+                matched = true;
+            };
+        };
+        if at >= d.len { break };
+        if w.cur_pc.len() == 0 && (matched || anchored) { break };
+        std.buf.truncate<u32>(mut w.raw_nxt_pc, 0);
+        std.buf.truncate<u64>(mut w.raw_nxt_slots, 0);
+        if step.width == 0 {
+            if matched || anchored { break };
+            std.buf.truncate<u32>(mut w.raw_cur_pc, 0);
+            std.buf.truncate<u64>(mut w.raw_cur_slots, 0);
+            prev_cls = PIKE_CLS_NONE;
+            at = at + 1;
+            continue
+        };
+        w.nxt_gen = pike_bump_gen(mut w.nxt_seen, mut w.nxt_gen);
+        let ngen: u32 = w.nxt_gen;
+        let cls_bit: u64 = 1u64 << step.cls;
+        let ncur: u64 = w.cur_pc.len();
+        for ti: u64 in 0..ncur {
+            if ops[w.cur_pc.get(ti).to_u64()] is PikeOp.Sym { mask, to } {
+                if (mask & cls_bit) != 0 && w.nxt_seen.get(to.to_u64()) != ngen {
+                    w.nxt_seen.set(to.to_u64(), ngen);
+                    w.raw_nxt_pc.push(to);
+                    let base: u64 = ti * nslots;
+                    for s: u64 in 0..nslots { w.raw_nxt_slots.push(w.cur_slots.get(base + s)) };
+                };
+            };
+        };
+        let tmp_pc: buf<u32> = move w.raw_cur_pc;
+        w.raw_cur_pc = move w.raw_nxt_pc;
+        w.raw_nxt_pc = move tmp_pc;
+        let tmp_sl: buf<u64> = move w.raw_cur_slots;
+        w.raw_cur_slots = move w.raw_nxt_slots;
+        w.raw_nxt_slots = move tmp_sl;
+        if w.raw_cur_pc.len() == 0 && (matched || anchored) { break };
+        prev_cls = step.cls;
+        at = at + step.width;
+    };
+    matched
+}
+
+/// Whole-input match via PikeVM (handles lazy/multiline/mixed-anchor `Matcher.matches`).
+priv fn pike_matches_bytes(prog: PikeProg, alpha: Alphabet, mut w: PikeWork, d: [u8]) -> bool {
+    if prog.teddy_full {
+        if prog.teddy is Option.Some { value: td } { return td.matches_whole(d) };
+    };
+    pike_exec(prog, alpha, mut w, d, 0, 2, true, false)
+}
+
+/// First leftmost-first `Span` in `d` starting at or after `from`.
+priv fn pike_find_first_bytes(prog: PikeProg, alpha: Alphabet, mut w: PikeWork, d: [u8], from: u64) -> Option<Span> {
+    if from > d.len || d.len - from < prog.min_bytes { return Option.None {} };
+    if prog.teddy_full && !prog.anchored {
+        if prog.teddy is Option.Some { value: td } {
+            let start: u64 = if prog.raw_bytes { from } else { align_utf8_ceil(d, from) };
+            return match td.find_at(d, start) {
+                Option.Some { value: mm } => Option.Some { value: Span { lo: mm.lo, hi: mm.hi } },
+                Option.None {} => Option.None {},
+            };
+        };
+    };
+    if pike_exec(prog, alpha, mut w, d, from, 2, false, false) {
+        Option.Some { value: Span { lo: w.best_slots.get(0), hi: w.best_slots.get(1) } }
+    } else {
+        Option.None {}
+    }
+}
+
+/// Every non-overlapping leftmost-first `Span` in `d`, suppressing empty matches immediately
+/// adjacent to the end of the previous non-empty match (matching `ripgrep` / Rust `regex`).
+priv fn pike_find_all_first_bytes(prog: PikeProg, alpha: Alphabet, mut w: PikeWork, d: [u8]) -> buf<Span> {
+    if d.len < prog.min_bytes { return std.buf.new<Span>() };
+    if prog.teddy_full && !prog.anchored {
+        if prog.teddy is Option.Some { value: td } {
+            let out: buf<Span> = std.buf.new<Span>();
+            let at: u64 = 0;
+            while at < d.len {
+                match td.find_at(d, at) {
+                    Option.Some { value: mm } => {
+                        out.push(Span { lo: mm.lo, hi: mm.hi });
+                        at = mm.hi;
+                    },
+                    Option.None {} => break,
+                };
+            };
+            return out;
+        };
+    };
+    let out: buf<Span> = std.buf.new<Span>();
+    let at: u64 = 0;
+    let last_end: u64 = NO_SPAN;
+    while at <= d.len {
+        match pike_find_first_bytes(prog, alpha, mut w, d, at) {
+            Option.Some { value: sp } => {
+                if sp.lo == sp.hi && sp.hi == last_end {
+                    at = pike_step_empty_mode(d, sp.lo, prog.raw_bytes);
+                } else {
+                    out.push(sp);
+                    last_end = sp.hi;
+                    at = pike_advance_mode(d, sp, prog.raw_bytes);
+                };
+            },
+            Option.None {} => break,
+        };
+    };
+    out
+}
+
+priv fn pike_pack_captures(prog: PikeProg, w: PikeWork, nslots: u64) -> Captures {
+    let inline_slots: [u64; 12] = [PIKE_UNSET; 12];
+    let extra: buf<u64> = std.buf.new<u64>();
+    if nslots <= CAP_INLINE_SLOTS {
+        for s: u64 in 0..nslots { inline_slots[s] = w.best_slots.get(s) };
+    } else {
+        extra = std.buf.filled<u64>(nslots, PIKE_UNSET);
+        for s: u64 in 0..nslots { extra.set(s, w.best_slots.get(s)) };
+    };
+    let names: buf<str> = if prog.has_names { pike_clone_names(prog.names) } else { std.buf.new<str>() };
+    Captures { nslots, inline_slots, extra: move extra, names: move names }
+}
+
+/// First leftmost-first `Captures` in `d` starting at or after `from`.
+priv fn pike_captures_bytes(prog: PikeProg, alpha: Alphabet, mut w: PikeWork, d: [u8], from: u64) -> Option<Captures> {
+    let nslots: u64 = (prog.captures + 1) * 2;
+    if !pike_exec(prog, alpha, mut w, d, from, nslots, false, false) { return Option.None {} };
+    Option.Some { value: pike_pack_captures(prog, w, nslots) }
+}
+
+/// Leftmost-first `Captures` anchored strictly at byte `lo` (caller proved `lo` is match start).
+priv fn pike_captures_exact_at(prog: PikeProg, alpha: Alphabet, mut w: PikeWork, d: [u8], lo: u64) -> Option<Captures> {
+    let nslots: u64 = (prog.captures + 1) * 2;
+    if !pike_exec(prog, alpha, mut w, d, lo, nslots, false, true) { return Option.None {} };
+    Option.Some { value: pike_pack_captures(prog, w, nslots) }
+}
+/// Every non-overlapping leftmost-first `Captures` in `d`, suppressing empty matches immediately
+/// adjacent to the end of the previous non-empty match (matching `ripgrep` / Rust `regex`).
+priv fn pike_prog_captures_all_bytes(prog: PikeProg, alpha: Alphabet, mut w: PikeWork, d: [u8]) -> buf<Captures> {
+    let out: buf<Captures> = std.buf.new<Captures>();
+    if d.len < prog.min_bytes { return out };
+    let at: u64 = 0;
+    let last_end: u64 = NO_SPAN;
+    while at <= d.len {
+        match pike_captures_bytes(prog, alpha, mut w, d, at) {
+            Option.Some { value: cap } => {
+                let sp: Span = Span { lo: cap_slot(cap, 0), hi: cap_slot(cap, 1) };
+                if sp.lo == sp.hi && sp.hi == last_end {
+                    at = pike_step_empty_mode(d, sp.lo, prog.raw_bytes);
+                } else {
+                    out.push(move cap);
+                    last_end = sp.hi;
+                    at = pike_advance_mode(d, sp, prog.raw_bytes);
+                };
+            },
+            Option.None {} => break,
+        };
+    };
+    out
+}
+
+/// Step one valid UTF-8 scalar (or 1 ill-formed byte) past `pos`, or `d.len + 1` at EOF.
+@inline
+priv fn pike_step_empty(d: [u8], pos: u64) -> u64 {
+    if pos < d.len {
+        let cw: u64 = match_utf8(d, pos);
+        pos + (if cw == 0 { 1 } else { cw })
+    } else {
+        d.len + 1
+    }
+}
+
+@inline
+priv fn pike_step_empty_mode(d: [u8], pos: u64, raw_bytes: bool) -> u64 {
+    if raw_bytes {
+        if pos < d.len { pos + 1 } else { d.len + 1 }
+    } else {
+        pike_step_empty(d, pos)
+    }
+}
+
+/// Advance past `sp`, stepping one full valid UTF-8 scalar (or 1 bad byte) on an empty match.
+@inline
+priv fn pike_advance(d: [u8], sp: Span) -> u64 {
+    if sp.hi > sp.lo { sp.hi } else { pike_step_empty(d, sp.lo) }
+}
+
+@inline
+priv fn pike_advance_mode(d: [u8], sp: Span, raw_bytes: bool) -> u64 {
+    if sp.hi > sp.lo { sp.hi } else { pike_step_empty_mode(d, sp.lo, raw_bytes) }
+}
+
+/// First leftmost-first match of `p` in `s`, returning all capture group spans.
+fn captures(p: Pike, mut w: PikeWork, s: str) -> Option<Captures> {
+    pike_captures_bytes(p.prog, p.alphabet, mut w, s, 0)
+}
+
+/// First leftmost-first match of `p` in raw bytes `d` at or after `from`, returning captures.
+fn captures_bytes(p: Pike, mut w: PikeWork, d: [u8], from: u64) -> Option<Captures> {
+    pike_captures_bytes(p.prog, p.alphabet, mut w, d, from)
+}
+
+/// Every non-overlapping leftmost-first match of `p` in raw bytes `d`, returning captures.
+fn captures_all_bytes(p: Pike, mut w: PikeWork, d: [u8]) -> buf<Captures> {
+    pike_prog_captures_all_bytes(p.prog, p.alphabet, mut w, d)
+}
+
+/// Every non-overlapping leftmost-first `Captures` of `m` in raw bytes `d`, suppressing empty
+/// matches adjacent to the end of the previous non-empty match and skipping ill-formed UTF-8.
+fn pike_captures_all_bytes(m: Matcher, d: [u8]) -> buf<Captures> {
+    if d.len < m.prog.min_bytes { return std.buf.new<Captures>() };
+    let w: PikeWork = pike_work_for(m.prog);
+    pike_prog_captures_all_bytes(m.prog, m.alphabet, mut w, d)
+}
+
+/// Every non-overlapping leftmost-first match `Span` of `m` in raw bytes `d`, suppressing empty
+/// matches adjacent to the end of the previous non-empty match and skipping ill-formed UTF-8.
+fn pike_find_all_bytes(m: Matcher, d: [u8]) -> buf<Span> {
+    if d.len < m.prog.min_bytes { return std.buf.new<Span>() };
+    let w: PikeWork = pike_work_for(m.prog);
+    pike_find_all_first_bytes(m.prog, m.alphabet, mut w, d)
+}
+
+/// First leftmost-first match `Span` of `p` in raw bytes `d` at or after `from`.
+fn find_first_bytes(p: Pike, mut w: PikeWork, d: [u8], from: u64) -> Option<Span> {
+    pike_find_first_bytes(p.prog, p.alphabet, mut w, d, from)
+}
+
+/// Every non-overlapping leftmost-first match `Span` of `p` in raw bytes `d`.
+fn find_all_first_bytes(p: Pike, mut w: PikeWork, d: [u8]) -> buf<Span> {
+    pike_find_all_first_bytes(p.prog, p.alphabet, mut w, d)
+}
+
+@inline
+priv fn tpl_is_ident(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// Parse an all-ASCII-digit non-empty token into a `u64`, or `None` if non-numeric / overflowing.
+priv fn tpl_parse_index(s: str) -> Option<u64> {
+    if s.len == 0 { return Option.None {} };
+    let val: u64 = 0;
+    for i: u64 in 0..s.len {
+        let b: u8 = s.byte(i);
+        if b < 48u8 || b > 57u8 { return Option.None {} };
+        let d: u64 = (b - 48u8).to_u64();
+        if val > (std.u64.MAX - d) / 10 { return Option.None {} };
+        val = val * 10 + d;
+    };
+    Option.Some { value: val }
+}
+
+priv fn tpl_push_ref(mut out: std.bytes.Bytes, key: str, hay: [u8], caps: Captures) {
+    let hit: Option<Span> = match tpl_parse_index(key) {
+        Option.Some { value: idx } => caps.get(idx),
+        Option.None {} => caps.name(key),
+    };
+    if hit is Option.Some { value: sp } {
+        if sp.hi <= hay.len { out.push_bytes(hay[sp.lo..sp.hi]) };
+    };
+}
+
+/// Expand replacement template `tpl` into a fresh `Bytes` (`$$`, `$0`, `$1`, `$name`, `${...}`).
+/// Leaves unclosed `${` literal and expands unmatched or unknown groups to empty string.
+fn expand_template(tpl: str, hay: [u8], caps: Captures) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tpl.len);
+    expand_template_into(tpl, hay, caps, mut out);
+    out
+}
+
+/// Append expanded replacement template `tpl` to `out` (`$$`, `$0`, `$1`, `$name`, `${...}`).
+@overflow(wrap)
+fn expand_template_into(tpl: str, hay: [u8], caps: Captures, mut out: std.bytes.Bytes) {
+    let tb: [u8] = tpl;
+    let at: u64 = 0;
+    while at < tb.len {
+        let dollar: u64 = if tb.len - at >= 64u64 {
+            std.bytes.find_byte(tb, at, tb.len, 36u8)
+        } else {
+            let p: u64 = at;
+            while p < tb.len && tb[p] != 36u8 { p = p + 1 };
+            p
+        };
+        if dollar > at {
+            out.push_bytes(tb[at..dollar]);
+            at = dollar;
+            if at >= tb.len { break };
+        };
+        if at + 1 >= tb.len {
+            out.push_byte(36u8);
+            break
+        };
+        let nb: u8 = tb[at + 1];
+        if nb >= 48u8 && nb <= 57u8 && (at + 2 >= tb.len || !tpl_is_ident(tb[at + 2])) {
+            if caps.get((nb - 48u8).to_u64()) is Option.Some { value: sp } {
+                if sp.hi <= hay.len { out.push_bytes(hay[sp.lo..sp.hi]) };
+            };
+            at = at + 2;
+        } else if nb == 36u8 {
+            out.push_byte(36u8);
+            at = at + 2;
+        } else if nb == '{' {
+            let end: u64 = at + 2;
+            while end < tb.len && tpl_is_ident(tb[end]) { end += 1 };
+            if end > at + 2 && end < tb.len && tb[end] == '}' {
+                tpl_push_ref(mut out, tpl[at + 2..end], hay, caps);
+                at = end + 1;
+            } else {
+                out.push_byte('$');
+                at += 1;
+            };
+        } else if tpl_is_ident(nb) {
+            let end: u64 = at + 2;
+            while end < tb.len && tpl_is_ident(tb[end]) { end = end + 1 };
+            tpl_push_ref(mut out, tpl[at + 1..end], hay, caps);
+            at = end;
+        } else {
+            out.push_byte(36u8);
+            at = at + 1;
+        };
+    };
+}
+
+/// Whether `tpl` references any numbered or named capture group beyond group `0` (`$0`, `$00`, `${0}`, `${00}`).
+fn template_needs_captures(tpl: str) -> bool {
+    let tb: [u8] = tpl;
+    let at: u64 = 0;
+    while at < tb.len {
+        let dollar: u64 = std.bytes.find_byte(tb, at, tb.len, '$');
+        if dollar + 1 >= tb.len { break };
+        at = dollar;
+        let nb: u8 = tb[at + 1];
+        if nb == '$' {
+            at += 2;
+        } else if nb == '{' {
+            let end: u64 = at + 2;
+            while end < tb.len && tpl_is_ident(tb[end]) { end += 1 };
+            if end > at + 2 && end < tb.len && tb[end] == '}' {
+                match tpl_parse_index(tpl[at + 2..end]) {
+                    Option.Some { value: idx } => if idx > 0 { return true },
+                    Option.None {} => return true,
+                };
+                at = end + 1;
+            } else {
+                at += 1;
+            };
+        } else if tpl_is_ident(nb) {
+            let end: u64 = at + 2;
+            while end < tb.len && tpl_is_ident(tb[end]) { end += 1 };
+            match tpl_parse_index(tpl[at + 1..end]) {
+                Option.Some { value: idx } => if idx > 0 { return true },
+                Option.None {} => return true,
+            };
+            at = end;
+        } else {
+            at += 1;
+        };
+    };
+    false
+}
+
+/// Validate replacement template `tpl` against `names` (1-based slice) and explicit `captures`
+/// count, refusing unclosed `${`, empty `${}`, out-of-range group indices, and unknown names.
+fn validate_template(tpl: str, names: [str], captures: u64) fails { Refused } {
+    let at: u64 = 0;
+    while at < tpl.len {
+        if tpl.byte(at) != 36u8 || at + 1 >= tpl.len { at = at + 1; continue };
+        let nb: u8 = tpl.byte(at + 1);
+        if nb == 36u8 { at = at + 2; continue };
+        let key_lo: u64 = at + 1;
+        let key_hi: u64 = at + 1;
+        let next_at: u64 = at + 1;
+        if nb == 123u8 {
+            let end: u64 = at + 2;
+            while end < tpl.len && tpl.byte(end) != 125u8 { end = end + 1 };
+            if end >= tpl.len {
+                fail Refused { from: at, to: tpl.len, why: "unclosed `$${` capture reference in replacement template" }
+            };
+            if end == at + 2 {
+                fail Refused { from: at, to: end + 1, why: "empty `$${}` capture reference in replacement template" }
+            };
+            key_lo = at + 2;
+            key_hi = end;
+            next_at = end + 1;
+        } else if tpl_is_ident(nb) {
+            let end: u64 = at + 2;
+            while end < tpl.len && tpl_is_ident(tpl.byte(end)) { end = end + 1 };
+            key_lo = at + 1;
+            key_hi = end;
+            next_at = end;
+        } else {
+            at = at + 1;
+            continue
+        };
+        let key: str = tpl[key_lo..key_hi];
+        match tpl_parse_index(key) {
+            Option.Some { value: idx } => {
+                if idx > captures {
+                    fail Refused { from: at, to: next_at, why: "capture group index out of range in replacement template" }
+                };
+            },
+            Option.None {} => {
+                let found: bool = false;
+                for i: u64 in 0..names.len {
+                    if names[i] == key { found = true; break };
+                };
+                if !found {
+                    fail Refused { from: at, to: next_at, why: "unknown capture group name in replacement template" }
+                };
+            },
+        };
+        at = next_at;
+    };
+}

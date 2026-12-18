@@ -128,7 +128,7 @@ impl Interp {
             Value::Enum(Rc::new(EnumObj { ty: eid, var: vi, fields }))
         }
     }
-    pub fn variant_name(&self, v: &Value) -> Option<Rc<str>> {
+    pub fn variant_name(&self, v: &Value) -> Option<&'static str> {
         match v {
             Value::Tag(t, x) => Some(sym_str(self.prog.enums[*t as usize].variants[*x as usize].name)),
             Value::Enum(e) => Some(sym_str(self.prog.enums[e.ty as usize].variants[e.var as usize].name)),
@@ -640,6 +640,40 @@ pub fn natives() -> Vec<(&'static str, NativeFn)> {
     crate::json::register(&mut v);
     // system
     crate::sys::register(&mut v);
+    crate::simd::register(&mut v);
+    nat!(v, "cli.parse_as", |it, a, t| cli_parse_as(it, a, t));
+    nat!(v, "tls.hmac", |it, a, t| {
+        let alg = match it.variant_name(arg(a, 0)) {
+            Some("Sha384") => 384,
+            Some("Sha512") => 512,
+            _ => 256,
+        };
+        Ok(Value::bytes(crate::codec::hmac(alg, &bs(a, 1)?, &bs(a, 2)?)))
+    });
+    nat!(v, "tls.chacha20_block", |it, a, t| {
+        let blk = crate::codec::chacha20_block(&bs(a, 0)?, u(a, 1)? as u32, &bs(a, 2)?);
+        write_into(&mut a[3], &blk);
+        Ok(Value::Unit)
+    });
+    nat!(v, "tls.poly1305_mac", |it, a, t| {
+        let tag = crate::codec::poly1305(&bs(a, 0)?, &bs(a, 1)?);
+        write_into(&mut a[2], &tag);
+        Ok(Value::Unit)
+    });
+    nat!(v, "tls.chacha20_poly1305_seal", |it, a, t| {
+        let ct = crate::codec::chacha20_poly1305_seal(&bs(a, 0)?, &bs(a, 1)?, &bs(a, 2)?, &bs(a, 3)?);
+        append_into(&mut a[4], &ct);
+        Ok(Value::Unit)
+    });
+    nat!(v, "tls.chacha20_poly1305_open", |it, a, t| {
+        match crate::codec::chacha20_poly1305_open(&bs(a, 0)?, &bs(a, 1)?, &bs(a, 2)?, &bs(a, 3)?) {
+            Some(p) => {
+                append_into(&mut a[4], &p);
+                Ok(Value::Unit)
+            }
+            None => fail(it.mk_struct("tls.BadTag", vec![])),
+        }
+    });
     v
 }
 
@@ -862,4 +896,168 @@ pub fn hex_decode(s: &[u8]) -> Option<Vec<u8>> {
         out.push((h * 16 + l) as u8);
     }
     Some(out)
+}
+
+/// `cli.parse_as<T>(program, args)`: fill the fields of struct `T` from a command line. `bool` fields are
+/// flags, `Option<str>` fields take a value, `Vec<str>` fields collect values (or every positional word when
+/// marked `@cli.Command(positional: true)`).
+fn cli_parse_as(it: &mut Interp, a: &mut Vec<Value>, t: &[RType]) -> R<Value> {
+    let sid = match t.first() {
+        Some(RType::Struct(s)) => *s,
+        _ => return trap("cli.parse_as needs a struct type"),
+    };
+    let prog = it.prog.clone();
+    let sd = &prog.structs[sid as usize];
+    let words = strs(a, 1)?;
+    struct F {
+        name: String,
+        short: String,
+        positional: bool,
+        last_wins: bool,
+        kind: u8, // 0 bool, 1 option, 2 list
+    }
+    let mut fs = vec![];
+    for f in &sd.fields {
+        let mut fd = F { name: sym_str(f.name).replace('_', "-"), short: String::new(), positional: false, last_wins: false, kind: 0 };
+        fd.kind = match &f.ty {
+            RType::Bool => 0,
+            RType::Option(_) => 1,
+            RType::List(_) => 2,
+            _ => 1,
+        };
+        for at in &f.attrs {
+            if at.path.last().map(|s| s == "Command").unwrap_or(false) {
+                for (k, e) in &at.args {
+                    let k = k.clone().unwrap_or_default();
+                    match (&*k, &e.kind) {
+                        ("positional", crate::ast::ExprKind::Bool(b)) => fd.positional = *b,
+                        ("last_wins", crate::ast::ExprKind::Bool(b)) => fd.last_wins = *b,
+                        ("short", crate::ast::ExprKind::Str(segs)) => {
+                            for sg in segs {
+                                if let crate::ast::StrSeg::Lit(l) = sg {
+                                    fd.short.push_str(&String::from_utf8_lossy(l));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        fs.push(fd);
+    }
+    let mut vals: Vec<Value> = fs
+        .iter()
+        .map(|f| match f.kind {
+            0 => Value::Bool(false),
+            1 => Value::none(),
+            _ => Value::list(vec![]),
+        })
+        .collect();
+    let mut seen = vec![false; fs.len()];
+    let usage = |it: &mut Interp, var: &str, flag: &str, msg: String| -> Ctrl {
+        let p = it.mk_variant("cli.Problem", var, vec![Value::string(flag.to_string())]);
+        let kind = it.mk_variant("cli.UsageKind", "Error", vec![p]);
+        Ctrl::Fail(it.mk_struct("cli.Usage", vec![("kind", kind), ("message", Value::string(msg))]))
+    };
+    let mut i = 0;
+    let mut only_positional = false;
+    while i < words.len() {
+        let w = words[i].clone();
+        i += 1;
+        let flag = if only_positional {
+            None
+        } else if w == "--" {
+            only_positional = true;
+            continue;
+        } else if let Some(n) = w.strip_prefix("--") {
+            Some(n.to_string())
+        } else if w.len() > 1 && w.starts_with('-') {
+            let s = &w[1..];
+            match fs.iter().find(|f| f.short == s) {
+                Some(f) => Some(f.name.clone()),
+                None => return Err(usage(it, "UnknownFlag", &w, format!("unknown flag {}", w))),
+            }
+        } else {
+            None
+        };
+        match flag {
+            None => match fs.iter().position(|f| f.positional) {
+                Some(k) => {
+                    if let Value::List(l) = &mut vals[k] {
+                        Rc::make_mut(l).push(Value::string(w));
+                    }
+                }
+                None => {
+                    let p = it.mk_variant("cli.Problem", "Unexpected", vec![Value::string(w.clone())]);
+                    let kind = it.mk_variant("cli.UsageKind", "Error", vec![p]);
+                    return Err(Ctrl::Fail(it.mk_struct("cli.Usage", vec![("kind", kind), ("message", Value::string(format!("unexpected argument {}", w)))])));
+                }
+            },
+            Some(name) => {
+                let (name, inline) = match name.split_once('=') {
+                    Some((n, v)) => (n.to_string(), Some(v.to_string())),
+                    None => (name, None),
+                };
+                let k = match fs.iter().position(|f| f.name == name && !f.positional) {
+                    Some(k) => k,
+                    None => return Err(usage(it, "UnknownFlag", &w, format!("unknown flag {}", w))),
+                };
+                let shown = format!("--{}", name);
+                match fs[k].kind {
+                    0 => vals[k] = Value::Bool(true),
+                    kind => {
+                        let v = match inline {
+                            Some(v) => v,
+                            None => {
+                                if i >= words.len() {
+                                    return Err(usage(it, "MissingValue", &shown, format!("{} needs a value", shown)));
+                                }
+                                i += 1;
+                                words[i - 1].clone()
+                            }
+                        };
+                        if kind == 1 {
+                            if seen[k] && !fs[k].last_wins {
+                                return Err(usage(it, "Repeated", &shown, format!("{} given twice", shown)));
+                            }
+                            vals[k] = Value::some(Value::string(v));
+                        } else if let Value::List(l) = &mut vals[k] {
+                            Rc::make_mut(l).push(Value::string(v));
+                        }
+                    }
+                }
+                seen[k] = true;
+            }
+        }
+    }
+    Ok(Value::Struct(Rc::new(Obj { ty: sid, fields: vals })))
+}
+
+/// Overwrite the start of a byte buffer.
+pub fn write_into(dst: &mut Value, src: &[u8]) {
+    match dst {
+        Value::Bytes(b) | Value::Str(b) => {
+            let b = Rc::make_mut(b);
+            let n = src.len().min(b.len());
+            b[..n].copy_from_slice(&src[..n]);
+        }
+        Value::List(l) => {
+            let l = Rc::make_mut(l);
+            for i in 0..src.len().min(l.len()) {
+                l[i] = Value::u8(src[i]);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Append to a growable byte buffer.
+pub fn append_into(dst: &mut Value, src: &[u8]) {
+    match dst {
+        Value::Bytes(b) | Value::Str(b) => Rc::make_mut(b).extend_from_slice(src),
+        Value::List(l) => Rc::make_mut(l).extend(src.iter().map(|x| Value::u8(*x))),
+        Value::Unit => *dst = Value::bytes(src.to_vec()),
+        _ => {}
+    }
 }

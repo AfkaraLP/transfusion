@@ -1,0 +1,28 @@
+namespace cli;
+
+/// What went wrong with a command line.
+enum cli.Problem {
+    MissingValue { flag: str },
+    UnknownFlag { flag: str },
+    Repeated { flag: str },
+    Unexpected { word: str },
+}
+
+enum cli.UsageKind {
+    Help,
+    Version,
+    Error(cli.Problem),
+}
+
+/// A usage error, or a request for help or the version.
+struct cli.Usage {
+    kind: cli.UsageKind,
+    message: str,
+}
+
+/// Field options for `@derive(cli.Command)` structs, given as `@cli.Command(...)`.
+struct cli.Command {
+    positional: bool = false,
+    last_wins: bool = false,
+    short: str = "",
+}

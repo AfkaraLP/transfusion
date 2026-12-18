@@ -1,0 +1,607 @@
+/// regex.matcher.find: where a match is. `Matcher.matches` asks whether one string is the
+/// whole match; the functions here ask where a match sits: `find`, `find_at`, `is_match`,
+/// `find_all`, their raw-byte twins, and the capture queries built on the PikeVM. They dispatch to
+/// the flat tables `regex_match_scan` steps.
+namespace regex;
+
+/// First leftmost-first match of `m` in `hay` with all capture group spans.
+fn Matcher.captures(m: Matcher, hay: str) -> Option<Captures> {
+    m.captures_at(hay, 0)
+}
+
+/// First leftmost-first match of `m` in `hay` at or after byte `from`, with capture group spans.
+fn Matcher.captures_at(m: Matcher, hay: str, from: u64) -> Option<Captures> {
+    if from > hay.len { return Option.None {} };
+    if m.anchored && from > 0 { return Option.None {} };
+    let start: u64 = if m.prog.raw_bytes { from } else { align_utf8_ceil(hay, from) };
+    if hay.len - start < m.prog.min_bytes { return Option.None {} };
+    if !m.use_pike && (m.has_flat_dfa() || (m.teddy is Option.Some)) {
+        match search(m, hay, start) {
+            Option.Some { value: sp } => {
+                let w: PikeWork = pike_work_for(m.prog);
+                return pike_captures_exact_at(m.prog, m.alphabet, mut w, hay, sp.lo);
+            },
+            Option.None {} => return Option.None {},
+        };
+    };
+    let w: PikeWork = pike_work_for(m.prog);
+    pike_captures_bytes(m.prog, m.alphabet, mut w, hay, start)
+}
+
+/// Every non-overlapping leftmost-first match of `m` in `hay` with capture group spans,
+/// suppressing empty matches immediately adjacent to the end of the previous non-empty match.
+fn Matcher.captures_iter(m: Matcher, hay: str) -> std.Vec<Captures> {
+    let out: std.Vec<Captures> = std.Vec.new();
+    if hay.len < m.prog.min_bytes { return out };
+    if !m.use_pike && (m.has_flat_dfa() || (m.teddy is Option.Some)) {
+        let at: u64 = 0;
+        let last_end: u64 = NO_SPAN;
+        let first: Option<Span> = search(m, hay, 0);
+        if first is Option.None {} { return out };
+        let w: PikeWork = pike_work_for(m.prog);
+        let cur: Option<Span> = first;
+        while cur is Option.Some { value: fsp } {
+            match pike_captures_exact_at(m.prog, m.alphabet, mut w, hay, fsp.lo) {
+                Option.Some { value: cap } => {
+                    let sp: Span = Span { lo: cap_slot(cap, 0), hi: cap_slot(cap, 1) };
+                    if sp.lo == sp.hi && sp.hi == last_end {
+                        at = pike_step_empty(hay, sp.lo);
+                    } else {
+                        out.push(move cap);
+                        last_end = sp.hi;
+                        at = pike_advance(hay, sp);
+                    };
+                },
+                Option.None {} => break,
+            };
+            if at > hay.len || (m.anchored && at > 0) { break };
+            cur = search(m, hay, at);
+        };
+        return out;
+    };
+    let w: PikeWork = pike_work_for(m.prog);
+    let at: u64 = 0;
+    let last_end: u64 = NO_SPAN;
+    while at <= hay.len {
+        match pike_captures_bytes(m.prog, m.alphabet, mut w, hay, at) {
+            Option.Some { value: cap } => {
+                let sp: Span = Span { lo: cap_slot(cap, 0), hi: cap_slot(cap, 1) };
+                if sp.lo == sp.hi && sp.hi == last_end {
+                    at = pike_step_empty(hay, sp.lo);
+                } else {
+                    out.push(move cap);
+                    last_end = sp.hi;
+                    at = pike_advance(hay, sp);
+                };
+            },
+            Option.None {} => break,
+        };
+    };
+    out
+}
+
+/// Capture group names in 1-based open-paren order (`""` if unnamed; slot `i` is group `i + 1`).
+fn Matcher.capture_names(m: Matcher) -> [str] {
+    m.prog.names.slice(0, m.prog.names.len())
+}
+
+/// 1-based capture group index for `name`, or `None` if no group has that name.
+fn Matcher.capture_index(m: Matcher, name: str) -> Option<u64> {
+    pike_name_index(m.prog.names, name)
+}
+
+/// Whether all of `s` spells `m`'s pattern. One step per scalar and none after a dead state.
+@overflow(wrap)
+fn Matcher.matches(m: Matcher, s: str) -> bool {
+    if m.use_pike {
+        if s.len < m.prog.min_bytes { return false };
+        let w: PikeWork = pike_work_for(m.prog);
+        return pike_matches_bytes(m.prog, m.alphabet, mut w, s);
+    };
+    if m.teddy_full {
+        if m.teddy is Option.Some { value: td } { return td.matches_whole(s) };
+    };
+    match m.lead {
+        LeadSkip.Exact { full: true } => return s == m.lead_lit,
+        LeadSkip.Fold { full: true, fmask, .. } => {
+            return s.len == m.lead_lit.len && eq_fold_lit(s, 0, m.lead_lit, fmask);
+        },
+        _ => (),
+    };
+    let trans: [u32] = m.fwd.trans.slice(0, m.fwd.trans.len());
+    let accepts: [u64] = m.fwd.accepts.slice(0, m.fwd.accepts.len());
+    let tmask: u64 = trans.len - 1;
+    let amask: u64 = accepts.len - 1;
+    if trans.len > 0 && accepts.len >= 2 && (trans.len & tmask) == 0 && (accepts.len & amask) == 0 {
+        let shift: u32 = m.fwd.shift.to_u32() & 31u32;
+        let st: u32 = (1u32 << shift) & STATE_MASK;
+        let d: [u8] = s;
+        for i: u64 in 0..d.len {
+            let b: u8 = d[i];
+            if b < 128u8 {
+                let e: u32 = trans[(st.to_u64() + m.alphabet.ascii[b.to_u64()].to_u64()) & tmask];
+                if e == 0u32 { return false };
+                st = e & STATE_MASK;
+            } else if (b & 192u8) != 128u8 {
+                let cls: u64 = match_class(m, s, i, b);
+                let e: u32 = trans[(st.to_u64() + cls) & tmask];
+                if e == 0u32 { return false };
+                st = e & STATE_MASK;
+            };
+        };
+        return (accepts[(st >> shift).to_u64() & amask] & (1u64 << (m.stride & 63))) != 0;
+    };
+    let state: u64 = 1;
+    for i: u64 in 0..s.len {
+        let b: u8 = s.byte(i);
+        if (b & 192) != 128 {
+            state = m.next.get(state * m.stride + match_class(m, s, i, b)).to_u64();
+            if state == 0 { break };
+        };
+    };
+    (m.accepts.get(state) & (1 << m.stride)) != 0
+}
+
+/// A half-open byte span: the text from `lo` up to `hi`.
+copy struct Span { lo: u64, hi: u64 }
+
+/// Whether `m`'s pattern matches anywhere in `s`.
+fn is_match(m: Matcher, s: str) -> bool { is_match_bytes(m, s) }
+
+/// The leftmost-longest match of `m` inside `s`, or `None` when no substring matches. A pattern
+/// that starts with `^` pins the start to byte 0. One scan carries every live start at once, so
+/// there is no backtracking and no rescan from each start.
+fn find(m: Matcher, s: str) -> Option<Span> { search(m, s, 0) }
+
+/// The leftmost match of `m` inside `s` starting at or after byte `from`.
+fn find_at(m: Matcher, s: str, from: u64) -> Option<Span> { search(m, s, from) }
+
+/// Every non-overlapping leftmost-longest match of `m` in `s`, in order (leftmost-first when
+/// routed through PikeVM for lazy quantifiers, `(?m)`, or mixed anchors). An empty match
+/// immediately adjacent to the end of the previous non-empty match is suppressed (matching
+/// `ripgrep` / Rust `regex`), and an empty match advances one scalar so the scan always ends.
+fn find_all(m: Matcher, s: str) -> buf<Span> { find_all_bytes(m, s) }
+
+/// Whether `m`'s pattern matches any valid UTF-8 span inside the raw bytes `d`. Ill-formed UTF-8
+/// bytes never match any scalar class (`.`, `\w`, `\s`, `\S`, `[^a]`) and break in-flight matches
+/// (resetting an unanchored scan to start state / non-word context, or stopping an anchored scan),
+/// while valid UTF-8 spans elsewhere in `d` still match (like `ripgrep`).
+fn is_match_bytes(m: Matcher, d: [u8]) -> bool {
+    if m.teddy is Option.Some { value: td } {
+        if m.teddy_full { return td.is_match(d) };
+        if !m.anchored && !m.use_pike {
+            if m.un.trans.len() > 0 { return match_un_teddy(m, td, d, 0, true) != NO_SPAN };
+            if m.fwd.trans.len() > 0 { return search_teddy_fwd(m, td, d, 0) is Option.Some };
+        };
+    };
+    match m.lead {
+        LeadSkip.Exact { full: true } => return std.bytes.find(d, 0, d.len, m.lead_lit) < d.len,
+        LeadSkip.Fold { full: true, o1, c1, m1, o2, c2, m2, fmask } => {
+            return lead_fold_next(d, 0, m.lead_lit, o1, c1, m1, o2, c2, m2, fmask) < d.len;
+        },
+        _ => (),
+    };
+    if m.anchored && m.fwd.trans.len() > 0 { return match_run_anchored(m, d) };
+    if !m.anchored && m.un.trans.len() > 0 { return match_run_unanchored(m, d) };
+    find_bytes(m, d) is Option.Some
+}
+
+/// Leftmost-longest valid UTF-8 match of `m` inside raw bytes `d`, skipping ill-formed UTF-8
+/// bytes without rejecting unrelated valid spans elsewhere in `d`. `^` stays pinned to byte 0 and
+/// `$` stays pinned to `d.len`.
+fn find_bytes(m: Matcher, d: [u8]) -> Option<Span> { search(m, d, 0) }
+
+/// Every non-overlapping leftmost-longest valid UTF-8 match of `m` inside raw bytes `d`, in
+/// order (leftmost-first when routed through PikeVM), suppressing empty matches immediately
+/// adjacent to the end of the previous non-empty match and stepping past ill-formed UTF-8 bytes.
+fn find_all_bytes(m: Matcher, d: [u8]) -> buf<Span> {
+    if m.use_pike {
+        if d.len < m.prog.min_bytes { return std.buf.new<Span>() };
+        let w: PikeWork = pike_work_for(m.prog);
+        return pike_find_all_first_bytes(m.prog, m.alphabet, mut w, d);
+    };
+    let out: buf<Span> = std.buf.new<Span>();
+    if m.teddy_full {
+        if m.teddy is Option.Some { value: td } {
+            let at: u64 = 0;
+            while at < d.len {
+                match td.find_longest_at(d, at) {
+                    Option.Some { value: mm } => {
+                        out.push(Span { lo: mm.lo, hi: mm.hi });
+                        at = mm.hi;
+                    },
+                    Option.None {} => break,
+                };
+            };
+            return out;
+        };
+    };
+    match m.lead {
+        LeadSkip.Exact { full: true } => {
+            let lit: [u8] = m.lead_lit;
+            let n: u64 = lit.len;
+            let at: u64 = 0;
+            while at <= d.len {
+                let hit: u64 = std.bytes.find(d, at, d.len, lit);
+                if hit >= d.len { break };
+                out.push(Span { lo: hit, hi: hit + n });
+                at = hit + n;
+            };
+            return out;
+        },
+        LeadSkip.Fold { full: true, o1, c1, m1, o2, c2, m2, fmask } => {
+            let lit: [u8] = m.lead_lit;
+            let n: u64 = lit.len;
+            let at: u64 = 0;
+            while at <= d.len {
+                let hit: u64 = lead_fold_next(d, at, lit, o1, c1, m1, o2, c2, m2, fmask);
+                if hit >= d.len { break };
+                out.push(Span { lo: hit, hi: hit + n });
+                at = hit + n;
+            };
+            return out;
+        },
+        _ => (),
+    };
+    loop (at: u64 = 0, last_end: u64 = NO_SPAN) {
+        if at > d.len { break out };
+        match search(m, d, at) {
+            Option.Some { value: sp } => {
+                if sp.lo == sp.hi && sp.hi == last_end {
+                    recur(pike_step_empty(d, sp.lo), last_end)
+                } else {
+                    out.push(sp);
+                    recur(pike_advance(d, sp), sp.hi)
+                }
+            },
+            Option.None {} => break out,
+        };
+    }
+}
+priv const NO_SPAN: u64 = std.u64.MAX;
+priv const FWD_OVER: u64 = std.u64.MAX - 1;
+priv copy struct WideStep { width: u64, cls: u64 }
+
+/// Whether DFA state `st` (with accept mask `acc`) ends a match at byte `at`.
+/// `is_un` selects `m.un.inv` vs `m.inv` only on the cold ill-formed UTF-8 branch.
+@inline
+@overflow(wrap)
+priv fn match_accept(m: Matcher, acc: u64, st: u64, is_un: bool, d: [u8], at: u64) -> bool {
+    if at >= d.len { return (acc & (1u64 << (m.stride & 63))) != 0 };
+    let b: u8 = d[at];
+    if b < 128u8 { return (acc & (1u64 << (m.alphabet.ascii[b.to_u64()].to_u64() & 63))) != 0 };
+    let ws: WideStep = match_wide_step(m, d, at);
+    if ws.width != 0 { (acc & (1u64 << (ws.cls & 63))) != 0 } else if is_un { inv_allows(m.un.inv, st) } else { inv_allows(m.inv, st) }
+}
+
+/// Whether the scalar immediately before byte `pos` in valid UTF-8 `s` is in `m.word_mask`.
+priv fn match_prev_word_str(m: Matcher, s: str, pos: u64) -> bool {
+    if pos == 0 || m.word_mask == 0 { return false };
+    let p: u64 = pos - 1;
+    while p > 0 && (s.byte(p) & 192u8) == 128u8 { p = p - 1 };
+    ((m.word_mask >> match_class(m, s, p, s.byte(p))) & 1) != 0
+}
+
+/// Whether the scalar immediately before byte `pos` in raw bytes `d` puts `m` into its word-preceded
+/// lane (`m.wrap_word` treats preceding ill-formed UTF-8 as disqualifying a `-w` start boundary).
+priv fn match_prev_word_bytes(m: Matcher, d: [u8], pos: u64) -> bool {
+    if pos == 0 || m.word_mask == 0 { return false };
+    let p: u64 = pos - 1;
+    let back: u64 = 0;
+    while p > 0 && back < 3 && (d[p] & 192u8) == 128u8 { p = p - 1; back = back + 1 };
+    let b: u8 = d[p];
+    if b < 128u8 {
+        if p + 1 != pos { return m.wrap_word };
+        ((m.word_mask >> m.alphabet.ascii[b.to_u64()].to_u64()) & 1) != 0
+    } else {
+        let ws: WideStep = match_wide_step(m, d, p);
+        if ws.width != pos - p { return m.wrap_word };
+        ((m.word_mask >> ws.cls) & 1) != 0
+    }
+}
+
+/// Advance `from` past an enclosing valid UTF-8 scalar when `from` lands on one of its
+/// continuation bytes. Leaves scalar boundaries and stray ill-formed bytes untouched.
+@inline
+priv fn align_utf8_ceil(d: [u8], from: u64) -> u64
+    requires from <= d.len
+{
+    if from == 0 || from >= d.len || (d[from] & 192u8) != 128u8 { return from };
+    let p: u64 = from - 1;
+    let back: u64 = 0;
+    while p > 0 && back < 2 && (d[p] & 192u8) == 128u8 {
+        p = p - 1;
+        back = back + 1;
+    };
+    let w: u64 = match_utf8(d, p);
+    if w > from - p { p + w } else { from }
+}
+
+/// Byte width of the UTF-8 scalar at `d[at..]`, or 0 when ill-formed.
+@inline
+@overflow(wrap)
+priv fn match_utf8(d: [u8], at: u64) -> u64 {
+    let b: u8 = d[at];
+    if b < 128u8 { return 1 };
+    if b < 194u8 || b > 244u8 { return 0 };
+    let width: u64 = if b < 224u8 { 2 } else if b < 240u8 { 3 } else { 4 };
+    if width > d.len - at { return 0 };
+    let c: u8 = d[at + 1];
+    let lo: u8 = if b == 224u8 { 160u8 } else if b == 240u8 { 144u8 } else { 128u8 };
+    let hi: u8 = if b == 237u8 { 159u8 } else if b == 244u8 { 143u8 } else { 191u8 };
+    if c < lo || c > hi { return 0 };
+    if width >= 3 && (d[at + 2] & 192u8) != 128u8 { return 0 };
+    if width == 4 && (d[at + 3] & 192u8) != 128u8 { return 0 };
+    width
+}
+
+/// Decode and classify the non-ASCII UTF-8 scalar at `d[at..]`; `width == 0` when ill-formed.
+@overflow(wrap)
+priv fn match_wide_step(m: Matcher, d: [u8], at: u64) -> WideStep {
+    let width: u64 = match_utf8(d, at);
+    if width < 2 { return WideStep { width: 0, cls: 0 } };
+    if m.alphabet.pages.len() == 0 { return WideStep { width, cls: m.alphabet.cells.get(0).to_u64() } };
+    let b: u8 = d[at]; let c1: u64 = (d[at + 1] & 63u8).to_u64();
+    let sc: u64 = if width == 2 { ((b & 31u8).to_u64() << 6) | c1 }
+        else if width == 3 { ((b & 15u8).to_u64() << 12) | (c1 << 6) | (d[at + 2] & 63u8).to_u64() }
+        else { ((b & 7u8).to_u64() << 18) | (c1 << 12) | ((d[at + 2] & 63u8).to_u64() << 6) | (d[at + 3] & 63u8).to_u64() };
+    WideStep { width, cls: m.alphabet.cells.get((m.alphabet.pages.get(sc >> 8).to_u64() << 8) | (sc & 255)).to_u64() }
+}
+
+/// Longest valid UTF-8 match end of `m.fwd` starting at `lo`, `NO_SPAN` if none, or `FWD_OVER`.
+@overflow(wrap)
+priv fn str_fwd_longest(m: Matcher, d: [u8], lo: u64, budget: u64) -> u64 {
+    let trans: [u32] = m.fwd.trans.slice(0, m.fwd.trans.len());
+    let accepts: [u64] = m.fwd.accepts.slice(0, m.fwd.accepts.len());
+    let tmask: u64 = trans.len - 1;
+    let amask: u64 = accepts.len - 1;
+    if trans.len == 0 || accepts.len < 2 || (trans.len & tmask) != 0 || (accepts.len & amask) != 0 { return FWD_OVER };
+    let shift: u32 = m.fwd.shift.to_u32() & 31u32;
+    let init: u64 = if m.word_start != 1 && match_prev_word_bytes(m, d, lo) { m.word_start } else { 1 };
+    let best: u64 = if accepts[init & amask] != 0 && match_accept(m, accepts[init & amask], init, false, d, lo) { lo } else { NO_SPAN };
+    let st: u32 = (init.to_u32() << shift) & STATE_MASK;
+    let p: u64 = lo;
+    if budget == std.u64.MAX {
+        while p < d.len {
+            let b: u8 = d[p];
+            if b < 128u8 {
+                let e: u32 = trans[(st.to_u64() + m.alphabet.ascii[b.to_u64()].to_u64()) & tmask];
+                if e == 0u32 { break };
+                p = p + 1;
+                if e < PURE_MATCH_BIT { st = e; continue };
+                st = e & STATE_MASK;
+                if (e & PURE_MATCH_BIT) != 0 || match_accept(m, accepts[(st >> shift).to_u64() & amask], (st >> shift).to_u64(), false, d, p) { best = p };
+            } else {
+                let ws: WideStep = match_wide_step(m, d, p);
+                if ws.width == 0 { break };
+                let e: u32 = trans[(st.to_u64() + ws.cls) & tmask];
+                if e == 0u32 { break };
+                st = e & STATE_MASK; p = p + ws.width;
+                if e >= PURE_MATCH_BIT && ((e & PURE_MATCH_BIT) != 0 || match_accept(m, accepts[(st >> shift).to_u64() & amask], (st >> shift).to_u64(), false, d, p)) { best = p };
+            };
+        };
+        return best;
+    };
+    let steps: u64 = 0;
+    while p < d.len {
+        if best == NO_SPAN && steps >= budget { return FWD_OVER };
+        steps = steps + 1;
+        let b: u8 = d[p];
+        if b < 128u8 {
+            let e: u32 = trans[(st.to_u64() + m.alphabet.ascii[b.to_u64()].to_u64()) & tmask];
+            if e == 0u32 { break };
+            p = p + 1;
+            if e < PURE_MATCH_BIT { st = e; continue };
+            st = e & STATE_MASK;
+            if (e & PURE_MATCH_BIT) != 0 || match_accept(m, accepts[(st >> shift).to_u64() & amask], (st >> shift).to_u64(), false, d, p) { best = p };
+        } else {
+            let ws: WideStep = match_wide_step(m, d, p);
+            if ws.width == 0 { break };
+            let e: u32 = trans[(st.to_u64() + ws.cls) & tmask];
+            if e == 0u32 { break };
+            st = e & STATE_MASK; p = p + ws.width;
+            if e >= PURE_MATCH_BIT && ((e & PURE_MATCH_BIT) != 0 || match_accept(m, accepts[(st >> shift).to_u64() & amask], (st >> shift).to_u64(), false, d, p)) { best = p };
+        };
+    };
+    best
+}
+
+/// Leftmost-longest valid UTF-8 match starting at or after byte `from`.
+@inline
+priv fn search(m: Matcher, d: [u8], from: u64) -> Option<Span> {
+    if from > d.len { return Option.None {} };
+    if m.anchored {
+        if from > 0 { return Option.None {} };
+        if m.fwd.trans.len() > 0 {
+            let hi: u64 = str_fwd_longest(m, d, 0, std.u64.MAX);
+            return if hi == NO_SPAN { Option.None {} } else if hi == FWD_OVER { bytes_search_slow(m, d, 0) } else { Option.Some { value: Span { lo: 0, hi } } };
+        };
+    };
+    let start: u64 = if m.prog.raw_bytes { from } else { align_utf8_ceil(d, from) };
+    if d.len - start < m.prog.min_bytes { return Option.None {} };
+    if !m.anchored && !m.use_pike {
+        if m.teddy is Option.Some { value: td } {
+            if m.teddy_full {
+                return match td.find_longest_at(d, start) {
+                    Option.Some { value: mm } => Option.Some { value: Span { lo: mm.lo, hi: mm.hi } },
+                    Option.None {} => Option.None {},
+                };
+            };
+            if m.fwd.trans.len() > 0 && m.un.trans.len() > 0 {
+                return search_fast(m, d, start);
+            };
+            if m.fwd.trans.len() > 0 {
+                return search_teddy_fwd(m, td, d, start);
+            };
+        };
+    };
+    if !m.anchored && m.fwd.trans.len() > 0 && m.un.trans.len() > 0 {
+        return search_fast(m, d, start);
+    };
+    if m.use_pike {
+        let w: PikeWork = pike_work_for(m.prog);
+        return pike_find_first_bytes(m.prog, m.alphabet, mut w, d, start);
+    };
+    if m.fwd.trans.len() > 0 && m.accepts.len() <= 64 { return bytes_search_fwd64(m, d, start) };
+    bytes_search_slow(m, d, start)
+}
+priv fn search_slow(m: Matcher, s: str, from: u64) -> Option<Span> {
+    if from > s.len { return Option.None {} };
+    let states: u64 = m.accepts.len();
+    let live: buf<u64> = std.buf.filled<u64>(states, std.u64.MAX);
+    let next: buf<u64> = std.buf.filled<u64>(states, std.u64.MAX);
+    let hit: Option<Span> = Option.None {};
+    let best: u64 = std.u64.MAX;
+    let prev_w: bool = m.word_start != 1 && match_prev_word_str(m, s, from);
+    let at: u64 = from;
+    while at < s.len {
+        let b: u8 = s.byte(at);
+        let width: u64 = std.text.scalar_len(b);
+        if (b & 192) != 128 {
+            let class: u64 = match_class(m, s, at, b);
+            let init: u64 = if prev_w { m.word_start } else { 1 };
+            let fresh: bool = at == from || !m.anchored;
+            if fresh && (m.accepts.get(init) & (1 << class)) != 0 {
+                hit = better(hit, Span { lo: at, hi: at });
+                if at < best { best = at };
+            };
+            for i: u64 in 0..states { next.set(i, std.u64.MAX) };
+            for st: u64 in 1..states {
+                let lo: u64 = live.get(st);
+                if lo != std.u64.MAX { seed(mut next, m.next.get(st * m.stride + class).to_u64(), lo) };
+            };
+            if fresh { seed(mut next, m.next.get(init * m.stride + class).to_u64(), at) };
+            let stop: u64 = at + width;
+            let ahead: u64 = next_bit(m, s, stop);
+            let low: u64 = std.u64.MAX;
+            for st: u64 in 1..states {
+                let lo: u64 = next.get(st);
+                if lo != std.u64.MAX {
+                    if lo < low { low = lo };
+                    if (m.accepts.get(st) & ahead) != 0 {
+                        hit = better(hit, Span { lo, hi: stop });
+                        if lo < best { best = lo };
+                    };
+                };
+            };
+            for i: u64 in 0..states { live.set(i, next.get(i)) };
+            prev_w = m.word_start != 1 && ((m.word_mask >> class) & 1) != 0;
+            if low > best { break };
+        };
+        at = at + width;
+    };
+    if !m.anchored || (from == 0 && s.len == 0) {
+        let init_eof: u64 = if prev_w { m.word_start } else { 1 };
+        let bit: u64 = next_bit(m, s, s.len);
+        if (m.accepts.get(init_eof) & bit) != 0 { hit = better(hit, Span { lo: s.len, hi: s.len }) };
+    };
+    hit
+}
+
+/// Leftmost-longest valid UTF-8 match on raw bytes `d` starting at or after `from`. Called only
+/// when `d` contains an ill-formed UTF-8 byte: breaks live runs and resets `prev_w` across broken
+/// bytes while keeping `^` pinned to byte 0 and `$` pinned to `d.len`.
+priv fn bytes_search_slow(m: Matcher, d: [u8], from: u64) -> Option<Span> {
+    if from > d.len || (m.anchored && from > 0) { return Option.None {} };
+    let states: u64 = m.accepts.len();
+    let live: buf<u64> = std.buf.filled<u64>(states, std.u64.MAX);
+    let next: buf<u64> = std.buf.filled<u64>(states, std.u64.MAX);
+    let hit: Option<Span> = Option.None {};
+    let best: u64 = std.u64.MAX;
+    let prev_w: bool = m.word_start != 1 && match_prev_word_bytes(m, d, from);
+    let at: u64 = from;
+    while at < d.len {
+        let b: u8 = d[at];
+        let width: u64 = 1;
+        let class: u64 = 0;
+        if b < 128u8 {
+            class = m.alphabet.ascii[b.to_u64()].to_u64();
+        } else {
+            let ws: WideStep = match_wide_step(m, d, at);
+            width = ws.width;
+            class = ws.cls;
+        };
+        let init: u64 = if prev_w { m.word_start } else { 1 };
+        let fresh: bool = at == from || !m.anchored;
+        if width == 0 {
+            if fresh && inv_allows(m.inv, init) {
+                hit = better(hit, Span { lo: at, hi: at });
+                if at < best { best = at };
+            };
+            if m.anchored || best != std.u64.MAX { return hit };
+            for i: u64 in 0..states { live.set(i, std.u64.MAX) };
+            prev_w = m.wrap_word;
+            at = at + 1;
+            continue
+        };
+        if fresh && (m.accepts.get(init) & (1u64 << (class & 63))) != 0 {
+            hit = better(hit, Span { lo: at, hi: at });
+            if at < best { best = at };
+        };
+        for i: u64 in 0..states { next.set(i, std.u64.MAX) };
+        for st: u64 in 1..states {
+            let lo: u64 = live.get(st);
+            if lo != std.u64.MAX { seed(mut next, m.next.get(st * m.stride + class).to_u64(), lo) };
+        };
+        if fresh { seed(mut next, m.next.get(init * m.stride + class).to_u64(), at) };
+        let stop: u64 = at + width;
+        let low: u64 = std.u64.MAX;
+        for st: u64 in 1..states {
+            let lo: u64 = next.get(st);
+            if lo != std.u64.MAX {
+                if lo < low { low = lo };
+                let acc: u64 = m.accepts.get(st);
+                if acc != 0 && match_accept(m, acc, st, false, d, stop) {
+                    hit = better(hit, Span { lo, hi: stop });
+                    if lo < best { best = lo };
+                };
+            };
+        };
+        for i: u64 in 0..states { live.set(i, next.get(i)) };
+        prev_w = m.word_start != 1 && ((m.word_mask >> class) & 1) != 0;
+        if low > best { return hit };
+        at = stop;
+    };
+    if !m.anchored || (from == 0 && d.len == 0) {
+        let init_eof: u64 = if prev_w { m.word_start } else { 1 };
+        if (m.accepts.get(init_eof) & (1u64 << (m.stride & 63))) != 0 {
+            hit = better(hit, Span { lo: d.len, hi: d.len });
+        };
+    };
+    hit
+}
+
+/// The bit naming the symbol at byte `at`: its class, or end of input when nothing is left. This is
+/// the difference `$` and `(?!X)` turn on, so a scan never confuses the two.
+priv fn next_bit(m: Matcher, s: str, at: u64) -> u64 {
+    if at >= s.len { 1 << m.stride } else { 1 << match_class(m, s, at, s.byte(at)) }
+}
+
+/// Record `lo` as a start that reaches state `to`, keeping the earliest start already there.
+priv fn seed(mut next: buf<u64>, to: u64, lo: u64) {
+    if to != 0 && to < next.len() && (next.get(to) == std.u64.MAX || lo < next.get(to)) { next.set(to, lo) };
+}
+
+/// `best`, or `cand` when it starts earlier, or as early and ends later.
+priv fn better(best: Option<Span>, cand: Span) -> Option<Span> {
+    if best is Option.Some { value: old } {
+        if cand.lo < old.lo || (cand.lo == old.lo && cand.hi > old.hi) { Option.Some { value: cand } } else { best }
+    } else {
+        Option.Some { value: cand }
+    }
+}
+
+/// The class of the scalar at byte `at`, whose first byte is `b`.
+@inline
+priv fn match_class(m: Matcher, s: str, at: u64, b: u8) -> u64 {
+    if b < 128 {
+        m.alphabet.ascii[b.to_u64()].to_u64()
+    } else {
+        let c: u64 = s.scalar_at(at).to_u64();
+        if m.alphabet.pages.len() == 0 {
+            m.alphabet.cells.get(0).to_u64()
+        } else {
+            m.alphabet.cells.get(m.alphabet.pages.get(c >> 8).to_u64() << 8 | (c & 255)).to_u64()
+        }
+    }
+}

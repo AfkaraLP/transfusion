@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::rc::Rc;
 
+#[derive(Clone)]
 pub struct Ffi {
     pub libs: Vec<*mut libc::c_void>,
     syms: HashMap<String, usize>,
@@ -276,7 +277,6 @@ fn is_u8_slice(t: &TypeExpr) -> bool {
     }
 }
 
-type F14 = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
 
 pub fn call_extern(it: &mut Interp, ns: &[String], decl: &FnDecl, sym: &str, args: &mut Vec<Value>) -> R<Value> {
     let fp = match it.ffi.lookup(sym) {
@@ -386,13 +386,17 @@ pub fn call_extern(it: &mut Interp, ns: &[String], decl: &FnDecl, sym: &str, arg
             }
         }
     }
-    if raw.len() > 14 {
+    if raw.len() > 24 {
         return trap(format!("ffi: too many arguments for {}", sym));
     }
-    raw.resize(14, 0);
+    raw.resize(24, 0);
     unsafe { *libc::__errno_location() = 0 };
-    let f: F14 = unsafe { std::mem::transmute(fp) };
-    let r = unsafe { f(raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13]) };
+    // extra integer arguments past the callee's arity are harmless in the SysV ABI
+    type F24 = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    let f: F24 = unsafe { std::mem::transmute(fp) };
+    let r = unsafe {
+        f(raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23])
+    };
     let err = unsafe { *libc::__errno_location() };
     // write back mut params
     for b in backs {

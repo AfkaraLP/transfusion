@@ -1,0 +1,654 @@
+/// regex: compile an ordered alternative of a small regex subset into a Mealy scanner inside a
+/// const, then read the pieces of valid UTF-8 with it. `regex.pattern` reads the pattern's text
+/// into this program; there is deliberately no lookbehind, backreference, lazy quantifier or long
+/// lookahead (those are separate items, not a wider grammar).
+///
+/// `regex.compile(nfa, root, representatives)` returns `regex.Build.Ready { table }` or
+/// `regex.Build.Refused { reason }`. Build the NFA backwards: a constructor takes the index of
+/// the node that follows it and returns the index at which the new fragment starts. For example,
+/// `a+|.` over the two input classes `a` and `b`:
+///
+///     fn make() -> Build {
+///         let n: Nfa = nfa();
+///         let m: u64 = accept(mut n);
+///         let letters: u64 = take(mut n, 1, star(mut n, 1, m));
+///         let any: u64 = take(mut n, 3, m);
+///         let start: u64 = alt(mut n, letters, any);
+///         compile(n, start, "ab")
+///     }
+///     const SPLITTER: regex.Build = make();
+///
+/// The caller partitions scalars before building the NFA. Supply one shortest UTF-8 representative
+/// per class, in bit order; EOF is the next bit. There can be at most 63 input classes. `take` never
+/// consumes EOF. `ahead` observes the next class without consuming it: a whitespace-or-EOF mask
+/// implements `(?!\S)`, an EOF-only mask implements `$`. `alt` prefers its first branch.
+/// `open_repeat`/`close_repeat` tie a greedy loop around a subexpression; `possessive` handles one
+/// atom with `{min,max}+` bounds, using `std.u64.MAX` for unbounded. Its exit guard is removed at
+/// the maximum, not before.
+///
+/// `regex.reader(table, alphabet)` prepares a `regex.Scanner` in a const. The alphabet
+/// supplies 128 ASCII classes and a two-stage wide-scalar map:
+/// `cells[pages[c >> 8] * 256 + (c & 255)]`. Bind the scanner once outside the piece loop.
+/// `regex.end(scanner, bytes, start)` returns the exclusive byte end of the piece; input must
+/// be valid UTF-8 and `start` a scalar boundary, and a byte on which that promise breaks ends the
+/// piece there rather than reading past the buffer or matching through an overlong spelling.
+/// `regex.end_open` works on an unfinished
+/// prefix, including a partial last scalar. Commit each `regex.Cut.At { end }`. On
+/// `regex.Cut.Pending`, append input and retry from the uncommitted piece's start. Only use
+/// `end` to finalize at real EOF.
+///
+/// The reader starts at state 1 with no saved end. For class `k`, `regex.edge(table,state,k)`
+/// encodes the next state and whether to save the offset **before** this scalar. The reader folds
+/// the ASCII map into the transition rows and inlines the first ASCII transition. A state with an
+/// ASCII interval that loops with the same save bit can skip whole words inside that interval; a
+/// mixed word returns to byte-at-a-time range checks. No runtime streak counter is needed.
+///
+/// The compiler cuts lower-priority threads at the first match, limits the build to 256 ordered
+/// subsets, minimizes by successor partition **and output bit**, then merges equal columns.
+/// Totality is exhaustive over the reachable graph: it refuses any nonempty input that can stop
+/// without saving a positive end and returns its class path and representative text. It does not
+/// require a match after the first scalar.
+///
+/// The work check is a measured refusal, not a proof of asymptotic complexity. For every live
+/// non-saving edge on a cycle it constructs a shortest route back, pumps the cycle 64 times after a
+/// reachable prefix, and tries every one-symbol tail and EOF. It counts the reader's transitions
+/// over the entire split, including replay after falling back, and refuses above four transitions
+/// per UTF-8 byte. For example, `a+b|.` needs 2,345 transitions on a 67-byte probe; scanning a piece
+/// only once in isolation would miss that cost.
+namespace regex;
+
+/// Ordered Thompson programs over a caller-supplied partition of the scalar alphabet.
+/// Node addresses are continuations: build from the end back to the start. Bit `k` in a
+/// mask names input class `k`; the last class is the distinct end-of-input symbol.
+priv copy enum Node {
+    Take { mask: u64, to: u64 },
+    Fork { first: u64, second: u64 },
+    Ahead { mask: u64, to: u64, inv: bool },
+    Match,
+}
+
+/// The most NFA nodes one pattern may build. Bounded repeats multiply, so the twenty-five bytes
+/// `((((a{64}){64}){64}){64})` ask for 16.7M nodes and eleven levels overflow a `u64`; the budget
+/// turns both into a refusal.
+priv const MAX_NODES: u64 = 16384;
+
+/// The most NFA node visits one compile may spend. An ordered subset construction whose state
+/// sets explode (for example `(a|b)*a(a|b){20}`) refuses here instead of interning thousands of
+/// sets first.
+priv const COMPILE_WORK_BUDGET: u64 = 32768;
+
+priv struct Nfa { nodes: buf<Node>, over: bool }
+
+priv fn nfa() -> Nfa { Nfa { nodes: std.buf.new<Node>(), over: false } }
+
+/// Append `v`, or record that the budget is spent: `over` keeps every builder to `MAX_NODES`
+/// nodes, and `node_over` is the one message a refusal carries.
+priv fn add(mut n: Nfa, move v: Node) -> u64 {
+    let id: u64 = n.nodes.len();
+    if id >= MAX_NODES { n.over = true; } else { n.nodes.push(v) };
+    id
+}
+
+priv fn accept(mut n: Nfa) -> u64 { add(mut n, Node.Match {}) }
+priv fn take(mut n: Nfa, mask: u64, to: u64) -> u64 { add(mut n, Node.Take { mask, to }) }
+priv fn alt(mut n: Nfa, first: u64, second: u64) -> u64 { add(mut n, Node.Fork { first, second }) }
+
+/// Inspect but do not consume the next symbol. `$` uses only the EOF bit;
+/// `(?!\S)` uses whitespace plus EOF. The continuation can be any node.
+priv fn ahead(mut n: Nfa, mask: u64, to: u64) -> u64 { add(mut n, Node.Ahead { mask, to, inv: false }) }
+
+/// Like `ahead`, but also succeeds immediately before an ill-formed UTF-8 byte (for `\b`/`\B`,
+/// whole-word exits, possessive exits, and empty `(?!X)`).
+priv fn ahead_inv(mut n: Nfa, mask: u64, to: u64) -> u64 { add(mut n, Node.Ahead { mask, to, inv: true }) }
+
+/// Build a greedy repeat of a whole subexpression back to front: emit its body
+/// with `head` as its continuation, then tie the back edge with `close_repeat`.
+priv copy struct Repeat { head: u64, exit: u64 }
+
+priv fn open_repeat(mut n: Nfa, exit: u64) -> Repeat {
+    Repeat { head: alt(mut n, exit, exit), exit }
+}
+
+priv fn close_repeat(mut n: Nfa, r: Repeat, body: u64) -> u64 {
+    if n.over || r.head >= n.nodes.len() { return r.head };
+    n.nodes.set(r.head, Node.Fork { first: body, second: r.exit }); r.head
+}
+
+priv fn star(mut n: Nfa, mask: u64, to: u64) -> u64 {
+    let r: Repeat = open_repeat(mut n, to);
+    let body: u64 = take(mut n, mask, r.head); close_repeat(mut n, r, body)
+}
+
+/// `mask{min,max}+`, with `u64.MAX` for no upper bound (other bounds are the
+/// parser's unrolling budget). At the maximum the continuation is unconditional.
+/// Before the maximum a thread cannot exit while it could consume one more.
+priv fn possessive(mut n: Nfa, mask: u64, min: u64, max: u64, to: u64) -> u64 requires min <= max {
+    let exit: u64 = ahead_inv(mut n, mask ^ std.u64.MAX, to);
+    let p: u64 = to;
+    if max == std.u64.MAX { p = star(mut n, mask, exit); } else {
+        for _i: u64 in min..max { let more: u64 = take(mut n, mask, p); p = alt(mut n, more, exit); }
+    };
+    for _i: u64 in 0..min { p = take(mut n, mask, p); }; p
+}
+
+/// Mealy scanner. State 0 is dead, 1 starts a piece. `columns` maps input classes
+/// (including EOF) to compressed columns. An edge is `next * 2 + save_end_before_symbol`.
+struct Table { states: u64, stride: u64, columns: buf<u8>, edges: buf<u16> }
+
+priv fn edge(t: Table, state: u64, symbol: u64) -> u64 {
+    t.edges.get(state * t.stride + t.columns.get(symbol).to_u64()).to_u64()
+}
+
+priv enum Build { Ready { table: Table }, Refused { reason: str } }
+
+priv fn numbers(n: u64, value: u64) -> buf<u64> {
+    let b: buf<u64> = std.buf.new<u64>(); for _i: u64 in 0..n { b.push(value); }; b
+}
+
+priv fn same_list(a: buf<u64>, b: buf<u64>) -> bool {
+    let same: bool = a.len() == b.len();
+    if same { for i: u64 in 0..a.len() { if a.get(i) != b.get(i) { same = false; break }; } };
+    same
+}
+
+priv fn list_hash(list: buf<u64>) -> u64 {
+    let h: u64 = 14695981039346656037;
+    for i: u64 in 0..list.len() { h = (h ^ list.get(i)).wrapping_mul(1099511628211); };
+    h
+}
+
+/// Put the states a caller built before its first `intern` into the index.
+priv fn index_seed(states: buf<buf<u64>>, mut index: buf<u64>) {
+    let mask: u64 = index.len() - 1;
+    for i: u64 in 0..states.len() {
+        let slot: u64 = list_hash(states.get(i)) & mask;
+        while index.get(slot) != 0 { slot = (slot + 1) & mask; };
+        index.set(slot, i + 1);
+    };
+}
+
+/// Intern `list` through an open-addressed index holding `state + 1` (zero is empty): one hash
+/// and a short probe, never a scan over every state.
+priv fn intern(mut states: buf<buf<u64>>, mut index: buf<u64>, move list: buf<u64>) -> u64 {
+    let mask: u64 = index.len() - 1;
+    let slot: u64 = list_hash(list) & mask;
+    loop {
+        let at: u64 = index.get(slot);
+        if at == 0 {
+            let id: u64 = states.len();
+            states.push(list);
+            index.set(slot, id + 1);
+            break id
+        };
+        if same_list(states.get(at - 1), list) { break at - 1 };
+        slot = (slot + 1) & mask;
+        continue
+    }
+}
+
+/// One generation per edge. The stack explores the first alternative completely before
+/// the second; revisiting a node at the same position cannot improve its priority.
+/// At Match, higher-priority continuations already in `next` survive, lower ones do not.
+/// `visits` counts the nodes the stack popped, the work the compile budget charges.
+priv copy struct Step { save: u64, visits: u64 }
+
+priv fn step(n: Nfa, threads: buf<u64>, k: u64, eof: u64, mut next: buf<u64>, mut seen: buf<u64>, mut queued: buf<u64>, gen: u64) -> Step {
+    let stack: buf<u64> = std.buf.new<u64>();
+    let visits: u64 = 0;
+    for i: u64 in 0..threads.len() { stack.push(threads.get(threads.len() - 1 - i)); };
+    loop {
+        if stack.len() == 0 { break Step { save: 0, visits } };
+        let pc: u64 = stack.pop();
+        if seen.get(pc) != gen {
+            seen.set(pc, gen);
+            visits = visits + 1;
+            match n.nodes.get(pc) {
+                Node.Match => { break Step { save: 1, visits } },
+                Node.Fork { first, second } => { stack.push(second); stack.push(first); },
+                Node.Ahead { mask, to, inv: _ } => { if (mask >> k & 1) != 0 { stack.push(to); }; },
+                Node.Take { mask, to } => {
+                    if k != eof && (mask >> k & 1) != 0 && queued.get(to) != gen {
+                        queued.set(to, gen); next.push(to);
+                    };
+                },
+            };
+        };
+        continue
+    }
+}
+
+/// One representative scalar per class, in bit order. Use a shortest UTF-8
+/// representative so replay probes test the worst byte width. EOF is implicit.
+priv fn compile(n: Nfa, root: u64, representatives: str) -> Build {
+    let alphabet: buf<u32> = std.buf.new<u32>();
+    let at: u64 = 0;
+    for _i: u64 in 0..representatives.len {
+        if at == representatives.len { break };
+        alphabet.push(representatives.scalar_at(at));
+        at = at + std.text.scalar_len(representatives.byte(at));
+    };
+    let classes: u64 = alphabet.len() + 1;
+    let why: str = check_input(n, root, classes);
+    if why.len > 0 { Build.Refused { reason: why } } else { subsets(n, root, classes, alphabet) }
+}
+
+priv fn check_input(n: Nfa, root: u64, classes: u64) -> str {
+    let why: str = node_over(n);
+    let nodes: u64 = n.nodes.len();
+    if why.len > 0 { () } else if classes < 2 || classes > 64 { why = "class count "; regex_decimal(mut why, classes); why.push(" outside 2..64 including EOF"); } else if root >= nodes { why = "root outside NFA"; } else { for pc: u64 in 0..nodes {
+        let ok: bool = match n.nodes.get(pc) {
+            Node.Match => true, Node.Fork { first, second } => first < nodes && second < nodes,
+            Node.Ahead { mask: _, to, inv: _ } => to < nodes, Node.Take { mask: _, to } => to < nodes,
+        };
+        if !ok { why = "invalid continuation at node "; regex_decimal(mut why, pc); break };
+    } }; why
+}
+
+priv fn subsets(n: Nfa, root: u64, classes: u64, alphabet: buf<u32>) -> Build {
+    let nodes: u64 = n.nodes.len();
+    let states: buf<buf<u64>> = std.buf.one<buf<u64>>(std.buf.new<u64>());
+    states.push(std.buf.one<u64>(root));
+    let seen: buf<u64> = numbers(nodes, 0);
+    let queued: buf<u64> = numbers(nodes, 0);
+    let edges: buf<u16> = std.buf.new<u16>();
+    let columns: buf<u8> = std.buf.new<u8>();
+    let index: buf<u64> = std.buf.filled<u64>(512, 0);
+    index_seed(states, mut index);
+    for k: u64 in 0..classes { columns.push(k.to_u8()); edges.push(0); };
+    let spent: u64 = 0;
+    let blow: bool = false;
+    let refused: bool = loop (s: u64 = 1) {
+        if s >= states.len() { break false };
+        for k: u64 in 0..classes {
+            let next: buf<u64> = std.buf.new<u64>();
+            let st: Step = step(n, states.get(s), k, classes - 1, mut next, mut seen, mut queued, s * classes + k);
+            spent = spent + st.visits;
+            if spent > COMPILE_WORK_BUDGET { blow = true; break };
+            let id: u64 = intern(mut states, mut index, next);
+            if id >= 256 { break };
+            edges.push((id * 2 + st.save).to_u16());
+        };
+        if blow || states.len() > 256 { break true }; recur(s + 1)
+    };
+    if blow { Build.Refused { reason: "the pattern asks for more compile work than the budget allows" } } else if refused { Build.Refused { reason: "257 ordered subsets exceed the limit of 256" } } else {
+        finish(Table { states: states.len(), stride: classes, columns, edges },alphabet)
+    }
+}
+
+/// Equivalence for a partition of Mealy states: the immediate output bit and
+/// the successor partition agree for each input. Keep the stopping state separate.
+priv fn equivalent(t: Table, a: u64, b: u64, groups: buf<u64>) -> bool {
+    let ok: bool = true;
+    for k: u64 in 0..t.stride {
+        let x: u64 = edge(t, a, k); let y: u64 = edge(t, b, k);
+        if (x & 1) != (y & 1) || groups.get(x >> 1) != groups.get(y >> 1) { ok = false; break };
+    }; ok
+}
+
+priv fn same_column(t: Table, groups: buf<u64>, reps: buf<u64>, a: u64, b: u64) -> bool {
+    let ok: bool = true;
+    for i: u64 in 0..reps.len() {
+        let s: u64 = reps.get(i);
+        let x: u64 = edge(t,s,a); let y: u64 = edge(t,s,b);
+        if (x & 1) != (y & 1) || groups.get(x >> 1) != groups.get(y >> 1) { ok = false; break };
+    }; ok
+}
+
+priv fn compact(t: Table) -> Table {
+    let groups: buf<u64> = numbers(t.states, 1); groups.set(0, 0);
+    let reps: buf<u64> = std.buf.new<u64>();
+    for _round: u64 in 0..t.states {
+        reps = std.buf.one<u64>(0); let next: buf<u64> = std.buf.one<u64>(0);
+        for s: u64 in 1..t.states {
+            let id: u64 = reps.len();
+            for j: u64 in 1..reps.len() { if equivalent(t, s, reps.get(j), groups) { id = j; break }; };
+            if id == reps.len() { reps.push(s); }; next.push(id);
+        };
+        let done: bool = same_list(groups, next); groups = next;
+        if done { break };
+    };
+    let columns: buf<u8> = std.buf.new<u8>(); let keys: buf<u64> = std.buf.new<u64>();
+    for k: u64 in 0..t.stride {
+        let id: u64 = keys.len();
+        for j: u64 in 0..keys.len() { if same_column(t, groups, reps, k, keys.get(j)) { id = j; break }; };
+        if id == keys.len() { keys.push(k); }; columns.push(id.to_u8());
+    };
+    let edges: buf<u16> = std.buf.new<u16>();
+    for i: u64 in 0..reps.len() { for j: u64 in 0..keys.len() {
+        let e: u64 = edge(t, reps.get(i), keys.get(j)); edges.push((groups.get(e >> 1) * 2 + (e & 1)).to_u16());
+    } };
+    Table { states: reps.len(), stride: keys.len(), columns, edges }
+}
+
+/// Why `n` is past `MAX_NODES`, or `""` when it fits: every builder says the budget once here.
+priv fn node_over(n: Nfa) -> str {
+    let why: str = "";
+    if n.over { why = "the pattern needs more than "; regex_decimal(mut why, MAX_NODES); why.push(" NFA nodes"); };
+    why
+}
+
+/// Const-safe decimal text for a witness (`u64` fits in twenty digits).
+priv fn regex_decimal(mut out: str, value: u64) {
+    let digits: buf<u32> = std.buf.new<u32>(); let v: u64 = value;
+    for _i: u64 in 0..20 { digits.push((48 + v % 10).to_u32()); v = v / 10; if v == 0 { break }; };
+    for i: u64 in 0..digits.len() { out.push(std.text.from_scalar(digits.get(digits.len() - 1 - i))); }
+}
+
+/// Find a nonempty input which stops before any positive-length match has been
+/// saved. The queue holds exactly paths without a save. Once saved, whatever
+/// happens in a higher-priority thread, the reader can make progress. A return
+/// to the start after consuming input is not the initial empty prefix.
+priv fn uncovered(t: Table, alphabet: buf<u32>) -> str {
+    let queue: buf<u64> = std.buf.one<u64>(1);
+    let via = std.buf.one<PathEdge>(PathEdge { parent: 0, symbol: 0 });
+    let seen: buf<u64> = numbers(t.states, 0);
+    let eof: u64 = t.columns.len() - 1;
+    let why: str = "";
+    for i: u64 in 0..t.states + 1 {
+        if i >= queue.len() { break };
+        let s: u64 = queue.get(i);
+        for k: u64 in 0..eof + 1 {
+            let e: u64 = edge(t,s,k); let to: u64 = e >> 1;
+            if (i == 0 || (e & 1) == 0) && (i > 0 || k != eof) {
+                if to == 0 || seen.get(to) == 0 {
+                    via.push(PathEdge { parent: i, symbol: k });
+                    if to == 0 {
+                        let path = reverse_path(via, 0, via.len() - 1);
+                        let word = ""; why = "uncovered class path:";
+                        for j: u64 in 0..path.len() {
+                            let sym = path.get(path.len() - 1 - j); why.push(" ");
+                            if sym == eof { why.push("EOF"); } else {
+                                regex_decimal(mut why, sym); word.push(std.text.from_scalar(alphabet.get(sym)));
+                            };
+                        };
+                        why.push("; input: "); why.push(word); break
+                    };
+                    seen.set(to, 1); queue.push(to);
+                };
+            };
+        };
+        if why.len > 0 { break };
+    }; why
+}
+
+/// Count actual transitions including the lookahead at each piece end and all
+/// replay from the last saved end. The input holds class IDs, not UTF-8 bytes.
+priv fn transitions(t: Table, input: buf<u8>) -> u64 {
+    let steps: u64 = 0;
+    loop (start: u64 = 0) {
+        if start >= input.len() { break () };
+        let end: u64 = loop (s: u64 = 1, p: u64 = start, saved: u64 = start) {
+            let k: u64 = if p == input.len() { t.columns.len() - 1 } else { input.get(p).to_u64() };
+            let e: u64 = edge(t,s,k); steps = steps + 1;
+            let last: u64 = if (e & 1) == 1 { p } else { saved };
+            if e < 2 { break last }; recur(e >> 1, p + 1, last)
+        };
+        if end <= start { steps = std.u64.MAX; break () };
+        recur(end)
+    }; steps
+}
+
+priv fn finish(raw: Table, alphabet: buf<u32>) -> Build {
+    let table: Table = compact(raw); let hole: str = uncovered(table,alphabet);
+    if hole.len > 0 { Build.Refused { reason: hole } } else {
+        let why: str = work_check(table,alphabet);
+        if why.len == 0 { Build.Ready { table } } else { Build.Refused { reason: why } }
+    }
+}
+
+/// Each discovery records one edge, not a copy of the word that reached its parent.
+priv copy struct PathEdge { parent: u64, symbol: u64 }
+
+priv fn reverse_path(via: buf<PathEdge>, start: u64, end: u64) -> buf<u64> {
+    let word = std.buf.new<u64>();
+    loop (s: u64 = end) {
+        if s == start || via.get(s).parent == std.u64.MAX { break };
+        word.push(via.get(s).symbol); recur(via.get(s).parent)
+    }; word
+}
+
+/// Shortest paths reaching each live state, optionally without saving. An
+/// empty word means the start or an unreachable state. Acyclic stretches without a save have at
+/// most `states` steps, so only cycles can create unbounded replay.
+priv fn paths(t: Table, start: u64, without_save: bool) -> buf<PathEdge> {
+    let via = std.buf.filled<PathEdge>(t.states, PathEdge { parent: std.u64.MAX, symbol: 0 });
+    let queue: buf<u64> = std.buf.one<u64>(start);
+    let seen: buf<u64> = numbers(t.states, 0); seen.set(start, 1);
+    for i: u64 in 0..t.states {
+        if i >= queue.len() { break };
+        let s: u64 = queue.get(i);
+        for k: u64 in 0..t.columns.len() - 1 {
+            let e: u64 = edge(t, s, k); let to: u64 = e >> 1;
+            if to != 0 && (!without_save || (e & 1) == 0) {
+                if seen.get(to) == 0 {
+                    via.set(to, PathEdge { parent: s, symbol: k });
+                    queue.push(to); seen.set(to, 1);
+                };
+            };
+        };
+    }; via
+}
+
+/// Pump every edge that can begin a non-saving cycle, following a shortest
+/// path back to its origin. Terminate the run at EOF or a
+/// real symbol. Refuse measured work above four transitions per input byte.
+/// This is a stress gate, not a claim that finite probes decide asymptotics.
+priv fn work_check(t: Table, alphabet: buf<u32>) -> str {
+    let widths: buf<u64> = std.buf.new<u64>();
+    for i: u64 in 0..alphabet.len() { widths.push(std.text.from_scalar(alphabet.get(i)).len); };
+    let prefixes = paths(t, 1, false); let why: str = "";
+    let backs = std.buf.one<buf<PathEdge>>(std.buf.new<PathEdge>());
+    for s: u64 in 1..t.states { backs.push(paths(t,s,true)); };
+    for s: u64 in 1..t.states {
+        for k: u64 in 0..t.columns.len() - 1 {
+            let e: u64 = edge(t,s,k); let to: u64 = e >> 1;
+            if to == 0 || (e & 1) != 0 { continue };
+            let back = reverse_path(backs.get(to), to, s);
+            if to != s && back.len() == 0 { continue };
+            let prefix = reverse_path(prefixes, 1, s);
+            let run = std.buf.new<u8>();
+            for j: u64 in 0..prefix.len() { run.push(prefix.get(prefix.len() - 1 - j).to_u8()); };
+            for _r: u64 in 0..64 { run.push(k.to_u8()); for j: u64 in 0..back.len() { run.push(back.get(back.len() - 1 - j).to_u8()); } };
+            let run_bytes: u64 = 0;
+            for i: u64 in 0..run.len() { run_bytes = run_bytes + widths.get(run.get(i).to_u64()); };
+            for tail: u64 in 0..t.columns.len() {
+                let bytes: u64 = run_bytes;
+                let has_tail: bool = tail + 1 < t.columns.len();
+                if has_tail { run.push(tail.to_u8()); bytes = bytes + widths.get(tail); };
+                let steps: u64 = transitions(t,run);
+                if has_tail { run.pop(); () };
+                if steps > 4 * bytes {
+                    why = "work limit: "; regex_decimal(mut why, steps); why.push(" transitions / "); regex_decimal(mut why, bytes);
+                    why.push(" bytes exceeds 4 per byte; cycle at state "); regex_decimal(mut why, s); break
+                };
+            };
+            if why.len > 0 { break };
+        };
+        if why.len > 0 { break };
+    }; why
+}
+
+/// Read one piece of valid UTF-8. ASCII uses an inline table; wide scalars use
+/// a deduplicated two-stage map (256 scalars per page). Both maps hold class IDs. An empty `pages`
+/// means the pattern split nothing beyond ASCII, so every wide scalar is the one class `cells[0]`.
+struct Alphabet { ascii: [u8; 128], pages: buf<u16>, cells: buf<u8> }
+copy struct Run { lo: u64, hi: u64 }
+/// A scanner edge: the next row (shifted up 8, 0 to stop), whether taking it saves the cut,
+/// and whether it loops its row over the row's ASCII run.
+copy struct Edge { raw: u16 }
+fn Edge.next(e: Edge) -> u64 { e.raw.to_u64() & 0xff00 }
+fn Edge.saves(e: Edge) -> bool { (e.raw & 1u16) != 0u16 }
+fn Edge.runs(e: Edge) -> bool { (e.raw & 2u16) != 0u16 }
+
+struct Scanner { first: [u16; 128], eof: u64, edges: buf<Edge>, pages: buf<u16>, cells: buf<u8>, runs: buf<Run> }
+copy enum Cut { At { end: u64 }, Pending }
+
+/// Construct a `Scanner` from serialized tables after validating every cross-table index, row
+/// alignment, class bound, and SWAR run invariant needed so `end` and `end_open` never trap.
+fn Scanner.from_tables(
+    first: [u16; 128],
+    eof: u64,
+    move edges: buf<Edge>,
+    move pages: buf<u16>,
+    move cells: buf<u8>,
+    move runs: buf<Run>,
+) -> std.Option<Scanner> {
+    let edge_cnt: u64 = edges.len();
+    let page_cnt: u64 = pages.len();
+    let cell_cnt: u64 = cells.len();
+    let run_cnt: u64 = runs.len();
+    if eof >= 256 || edge_cnt < 512 || edge_cnt > 65536 || (edge_cnt & 255) != 0 || run_cnt != (edge_cnt >> 8) {
+        return std.Option.None {}
+    };
+    if !((page_cnt == 0 && cell_cnt >= 1) || page_cnt == 4352) {
+        return std.Option.None {}
+    };
+    for b: u64 in 0..128 {
+        let f: u64 = first[b].to_u64();
+        if (f & 255) != 0 || f >= edge_cnt { return std.Option.None {} };
+    };
+    let ones: u64 = 0x0101010101010101;
+    for i: u64 in 0..run_cnt {
+        let r: Run = runs.get(i);
+        let lo_b: u64 = r.lo & 255;
+        let hi_b: u64 = r.hi & 255;
+        if lo_b > hi_b || hi_b >= 128 || r.lo != lo_b * ones || r.hi != hi_b * ones {
+            return std.Option.None {}
+        };
+    };
+    for i: u64 in 0..edge_cnt {
+        let raw: u64 = edges.get(i).raw.to_u64();
+        let next: u64 = raw & 0xff00;
+        if (raw & 0x00fc) != 0 || next >= edge_cnt { return std.Option.None {} };
+        if (raw & 2) != 0 {
+            let key: u64 = i & 255;
+            let r: Run = runs.get(i >> 8);
+            if key >= 128 || next != (i & 0xff00) || key < (r.lo & 255) || key > (r.hi & 255) {
+                return std.Option.None {}
+            };
+        };
+    };
+    for i: u64 in 0..page_cnt {
+        if (pages.get(i).to_u64() << 8) + 256 > cell_cnt { return std.Option.None {} };
+    };
+    for i: u64 in 0..cell_cnt {
+        if cells.get(i) >= 128u8 { return std.Option.None {} };
+    };
+    std.Option.Some { value: Scanner { first, eof, edges, pages, cells, runs } }
+}
+
+/// Map raw classes to compact columns once. For each state, record its longest
+/// contiguous ASCII interval that loops with the same save bit. Mark only edges
+/// with that action. Other self-loops still use the ordinary table walk.
+fn reader(t: Table, alphabet: Alphabet) -> Scanner {
+    let a: Alphabet = alphabet.clone();
+    for i: u64 in 0..128 { a.ascii[i] = t.columns.get(alphabet.ascii[i].to_u64()); };
+    for i: u64 in 0..a.cells.len() { a.cells.set(i,t.columns.get(alphabet.cells.get(i).to_u64())); };
+    let runs: buf<Run> = std.buf.new<Run>(); let edges: buf<Edge> = std.buf.new<Edge>();
+    for state: u64 in 0..t.states {
+        let low: u64 = 0; let length: u64 = 0;
+        let count: u64 = 0; let prior: u64 = 0;
+        for b: u64 in 0..128 {
+            let e: u64 = edge(t,state,alphabet.ascii[b].to_u64());
+            count = if e >> 1 != state { 0 } else if e != prior { 1 } else { count + 1 };
+            if count > 0 && count >= length { low = b + 1 - count; length = count; }; prior = e;
+        };
+        let ones: u64 = 0x0101010101010101;
+        runs.push(Run { lo: low * ones, hi: (low + (if length == 0 { 0 } else { length - 1 })) * ones });
+        for key: u64 in 0..256 {
+            let col: u64 = if key < 128 { a.ascii[key].to_u64() } else { key - 128 };
+            let e: u64 = if col < t.stride { t.edges.get(state * t.stride + col).to_u64() } else { 0 };
+            let fast: u64 = if key < 128 && key >= low && key < low + length { 2 } else { 0 };
+            edges.push(Edge { raw: ((e >> 1) << 8 | (e & 1) | fast).to_u16() });
+        };
+    };
+    let first: [u16; 128] = [0u16; 128];
+    for b: u64 in 0..128 { first[b] = edges.get(256 + b).next().to_u16(); };
+    let eof: u64 = 128 + t.columns.get(t.columns.len() - 1).to_u64();
+    let Alphabet { ascii: _, pages, cells } = move a;
+    Scanner.from_tables(first, eof, move edges, move pages, move cells, move runs) ?? Scanner {
+        first: [0u16; 128],
+        eof: 0,
+        edges: std.buf.new<Edge>(),
+        pages: std.buf.new<u16>(),
+        cells: std.buf.new<u8>(),
+        runs: std.buf.new<Run>(),
+    }
+}
+
+/// No scalar: the bytes at a position are not one well-formed UTF-8 scalar, so no class matches.
+priv const WIDE_NONE: u64 = std.u64.MAX;
+
+/// The class of the wide scalar at `at`, or `WIDE_NONE` when the bytes there are short of the
+/// length their lead byte announces, a stray continuation byte, an overlong spelling (`C0 AF` is
+/// `/` written twice), a missing continuation byte, a surrogate, or past U+10FFFF. `end` takes
+/// input a caller promised is valid UTF-8; this keeps a broken promise from becoming a bounds trap
+/// or a piece matched through an overlong encoding.
+priv fn wide_class(a: Scanner, d: [u8], at: u64, width: u64) -> u64 {
+    if width < 2 || width > d.len - at { return WIDE_NONE };
+    let b: u64 = d[at].to_u64();
+    let lead: bool = if width == 2 { b >= 194 && b <= 223 } else if width == 3 { b >= 224 && b <= 239 } else { b >= 240 && b <= 244 };
+    if !lead { return WIDE_NONE };
+    let z: u64 = d[at + 1].to_u64() & 63;
+    let c: u64 = if width == 2 { (b & 31) << 6 | z } else if width == 3 {
+        (b & 15) << 12 | z << 6 | (d[at + 2].to_u64() & 63)
+    } else { (b & 7) << 18 | z << 12 | (d[at + 2].to_u64() & 63) << 6 | (d[at + 3].to_u64() & 63) };
+    let least: u64 = if width == 2 { 128 } else if width == 3 { 2048 } else { 65536 };
+    let ok: bool = c >= least && c <= 1114111 && (c < 55296 || c >= 57344);
+    for i: u64 in 1..width { if (d[at + i] & 192) != 128 { ok = false } };
+    if !ok { WIDE_NONE } else if a.pages.len() == 0 {
+        a.cells.get(0).to_u64()
+    } else {
+        a.cells.get(a.pages.get(c >> 8).to_u64() << 8 | (c & 255)).to_u64()
+    }
+}
+
+/// 0 means more input is needed. Every definitive end is strictly past the start
+/// for nonempty input (the compiler's coverage check). No EOF edge is fed while open. An
+/// ill-formed scalar ends the piece at it, and one at the piece's first byte makes the piece the
+/// rest of the buffer, so a caller that breaks the valid-UTF-8 promise gets a stop and never a
+/// read past the buffer.
+priv fn walk(s: Scanner, d: [u8], i: u64, open: bool) -> u64 {
+    let ascii: bool = i < d.len && d[i] < 128u8;
+    let initial: u64 = if ascii { s.first[d[i].to_u64()].to_u64() } else { 256 };
+    loop (p: u64 = if ascii { i + 1 } else { i }, row: u64 = initial, saved: u64 = i) {
+        if p >= d.len {
+            if open { break 0 };
+            break if s.edges.get(row | s.eof).saves() { p } else { saved }
+        };
+        let b: u8 = d[p]; let width: u64 = std.text.scalar_len(b);
+        if open && width > d.len - p { break 0 };
+        let key: u64 = b.to_u64();
+        if b >= 128u8 {
+            let wide: u64 = wide_class(s,d,p,width);
+            if wide == WIDE_NONE { break if p > i { p } else { d.len } };
+            key = wide + 128;
+        };
+        let e: Edge = s.edges.get(row | key); let next: u64 = e.next();
+        let last: u64 = if e.saves() { p } else { saved };
+        if next == 0 { break last };
+        if e.runs() && width == 1 {
+            let r: Run = s.runs.get(row >> 8);
+            let bulk: u64 = loop (q: u64 = p + 1) {
+                if d.len - q < 8 { break q }; let w: u64 = std.bytes.load_u64_le(d,q);
+                let outside: u64 = w | w.wrapping_sub(r.lo) | r.hi.wrapping_sub(w);
+                if (outside & 0x8080808080808080) != 0 { break q }; recur(q + 8)
+            };
+            let lo: u8 = (r.lo & 255).to_u8(); let span: u8 = ((r.hi - r.lo) & 255).to_u8();
+            let stop: u64 = loop (q: u64 = bulk) {
+                if q >= d.len || d[q].wrapping_sub(lo) > span { break q }; recur(q + 1)
+            };
+            recur(stop,row,if e.saves() { stop - 1 } else { last })
+        } else { recur(p + width,next,last) }
+    }
+}
+
+fn end(s: Scanner, d: [u8], i: u64) -> u64 { walk(s,d,i,false) }
+
+/// A definitively known piece end, or `Pending` if the decision requires unseen
+/// input (including the tail of a partially received UTF-8 scalar). A complete but ill-formed
+/// scalar is no such case: it ends the piece, as `end` does, instead of waiting for bytes that
+/// could never arrive.
+fn end_open(s: Scanner, d: [u8], i: u64) -> Cut {
+    let p: u64 = walk(s,d,i,true); if p == 0 { Cut.Pending {} } else { Cut.At { end: p } }
+}

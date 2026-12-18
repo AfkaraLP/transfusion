@@ -173,15 +173,65 @@ impl<'p> Compiler<'p> {
         self.push_scope();
         let mut nodes = Vec::with_capacity(b.stmts.len());
         let mut has_defer = false;
+        let mut views: Vec<ViewSync> = vec![];
         for s in &b.stmts {
-            let n = self.stmt(s);
+            let mut n = self.stmt(s);
             if matches!(n, Node::Defer(_) | Node::Errdefer(_)) {
                 has_defer = true;
             }
+            if !views.is_empty() {
+                n = Node::ViewSync(Box::new(n), Rc::new(views.clone()));
+            }
             nodes.push(n);
+            if let Some((v, extra)) = self.view_binding(s) {
+                nodes.extend(extra);
+                views.push(v);
+            }
         }
         self.pop_scope();
         Node::Block(nodes, has_defer)
+    }
+
+    /// `let v: [u8] = place.slice_mut(at, n)` makes `v` a view of `place`: writes through `v` must show
+    /// in `place`. Returns the view and the statements that set up its bookkeeping slots.
+    fn view_binding(&mut self, s: &Stmt) -> Option<(ViewSync, Vec<Node>)> {
+        let (name, init) = match s {
+            Stmt::Let { pat: ast::Pat::Bind(n) | ast::Pat::BindMode(n, _), init: Some(init), els: None, .. } => (n, init),
+            _ => return None,
+        };
+        let (callee, args) = match &init.kind {
+            ExprKind::Call(c, a) => (c, a),
+            _ => return None,
+        };
+        let (recv, m) = match &callee.kind {
+            ExprKind::Field(r, m) => (r, m.as_str()),
+            _ => return None,
+        };
+        if !matches!(m, "slice_mut" | "slice_u8_mut" | "view_of_mut" | "view_mut") {
+            return None;
+        }
+        let mut recv: &Expr = recv;
+        if let ExprKind::Field(inner, f) = &recv.kind {
+            if f == "items" {
+                recv = inner;
+            }
+        }
+        let place = self.place(recv);
+        if matches!(place, Place::Temp(_)) {
+            return None;
+        }
+        let view = self.local(name)?;
+        let off = self.declare(&format!("\u{0}view_off{}", view));
+        let snap = self.declare(&format!("\u{0}view_snap{}", view));
+        let off_expr = match args.first() {
+            Some(a) => self.expr(&a.expr),
+            None => Node::Lit(Value::u64(0)),
+        };
+        let extra = vec![
+            Node::Let(Pat::Bind(off), Some(Box::new(off_expr)), RType::Any, None),
+            Node::Let(Pat::Bind(snap), Some(Box::new(Node::Local(view))), RType::Any, None),
+        ];
+        Some((ViewSync { view, snap, off, place: Rc::new(place) }, extra))
     }
 
     fn stmt(&mut self, s: &Stmt) -> Node {

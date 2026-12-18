@@ -1,0 +1,1131 @@
+/// Whole-buffer byte prefilter derived from the parsed AST: every match is guaranteed to satisfy
+/// it, so a line searcher can skip non-matching spans with SIMD and verify only candidate lines
+/// with the DFA. Computed strictly from `Parsed` (after escapes, groups, quantifiers, and inline
+/// `(?i)`/`(?-i)` have been resolved into scalar sets), so it stays sound for every pattern.
+namespace regex;
+
+/// How common each byte is in ordinary text, in one part in 10,000: measured over English prose,
+/// source code, and JSON logs, clamped so rare bytes stay distinguishable. Shared with callers
+/// such as `bgrep` so byte frequency lives in one place.
+const BYTE_FREQ: [u16; 256] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 114, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1175, 3, 640, 6, 2, 2, 7, 6, 61, 61, 30, 5, 255, 101, 155, 78,
+    163, 128, 151, 84, 89, 74, 107, 62, 66, 62, 253, 15, 10, 36, 18, 10,
+    2, 13, 16, 15, 10, 16, 21, 5, 4, 22, 1, 4, 10, 8, 23, 28,
+    11, 1, 14, 22, 31, 7, 8, 5, 1, 1, 15, 15, 5, 15, 1, 69,
+    141, 399, 124, 228, 240, 660, 116, 101, 150, 278, 8, 45, 256, 144, 277, 320,
+    172, 16, 325, 481, 490, 177, 89, 68, 26, 75, 4, 50, 24, 50, 1, 1,
+    2, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 4, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+];
+
+/// An ASCII byte-membership mask: bits `0..63` in `lo`, `64..127` in `hi`, and `wide` when any
+/// UTF-8 byte `>= 128` is permitted.
+copy struct ByteMask {
+    priv lo: u64,
+    priv hi: u64,
+    priv wide: bool,
+}
+
+/// Whether `b` is allowed by `m`.
+@inline
+fn ByteMask.allows(m: ByteMask, b: u8) -> bool {
+    if b < 64u8 {
+        ((m.lo >> b.to_u64()) & 1u64) != 0
+    } else if b < 128u8 {
+        ((m.hi >> (b - 64u8).to_u64()) & 1u64) != 0
+    } else {
+        m.wide
+    }
+}
+
+/// One ASCII byte required inside every match. When `fold` is true, `b` is lowercase `'a'..'z'`
+/// and `(x | 32u8) == b` matches exactly `{b, b - 32u8}` across all 256 byte values. `prev` and
+/// `next` over-approximate the adjacent bytes when `min_before > 0` and `min_after > 0`.
+copy struct ReqByte {
+    b: u8,
+    fold: bool,
+    min_before: u64,
+    min_after: u64,
+    prev: ByteMask,
+    next: ByteMask,
+}
+
+/// A sound required-byte prefilter for an unanchored or anchored line search.
+copy enum Prefilter {
+    None,
+    /// One required byte, plus an optional second required byte guaranteed to sit at least
+    /// `after_gap` bytes later in the same match.
+    Byte {
+        anchor: ReqByte,
+        has_after: bool,
+        after_b: u8,
+        after_fold: bool,
+        after_gap: u64,
+    },
+    /// Two required bytes separated by an exact fixed distance `gap` (`1..=64`).
+    Pair {
+        first: ReqByte,
+        b2: u8,
+        fold2: bool,
+        gap: u64,
+        min_after2: u64,
+        prev2: ByteMask,
+        next2: ByteMask,
+    },
+}
+
+priv const MASK_EMPTY: ByteMask = ByteMask { lo: 0, hi: 0, wide: false };
+priv const MASK_ANY: ByteMask = ByteMask { lo: std.u64.MAX, hi: std.u64.MAX, wide: true };
+priv const PREFILTER_MAX_REQS: u64 = 64;
+priv const PREFILTER_MAX_GAP: u64 = 64;
+priv const PREFILTER_MAX_UNROLL: u64 = 8;
+
+/// Byte-length bounds of one AST node; `max == std.u64.MAX` means unbounded, `dead` marks an
+/// impossible empty character set so extraction conservatively returns `Prefilter.None`.
+priv copy struct ByteBounds {
+    min: u64,
+    max: u64,
+    dead: bool,
+}
+
+/// Over-approximation of a node's leading or trailing byte; `ne` is true only when every match
+/// of the node consumes at least one byte.
+priv copy struct EdgeMask {
+    mask: ByteMask,
+    ne: bool,
+}
+
+/// One exact or ASCII-folded required byte recorded during the left-to-right AST walk.
+priv copy struct ReqEntry {
+    b: u8,
+    fold: bool,
+    seg: u64,
+    seg_off: u64,
+    min_before: u64,
+    max_before: u64,
+    min_after: u64,
+    prev: ByteMask,
+    next: ByteMask,
+}
+
+/// Running position state during [[pf_collect]].
+priv struct WalkState {
+    seg: u64,
+    seg_off: u64,
+    min_before: u64,
+    max_before: u64,
+    reqs: buf<ReqEntry>,
+    dead: bool,
+}
+
+/// One exact ASCII literal byte extracted from a `Set`.
+priv copy struct ExactByte {
+    ok: bool,
+    b: u8,
+    fold: bool,
+}
+
+priv fn mask_union(a: ByteMask, b: ByteMask) -> ByteMask {
+    ByteMask { lo: a.lo | b.lo, hi: a.hi | b.hi, wide: a.wide || b.wide }
+}
+
+/// Combine an adjacent node's edge mask `near` with the outer fallback `far`: when `near` is
+/// always non-empty, `far` is shadowed; otherwise either can supply the boundary byte.
+priv fn edge_combine(near: EdgeMask, far: EdgeMask) -> EdgeMask {
+    if near.ne { near } else { EdgeMask { mask: mask_union(near.mask, far.mask), ne: far.ne } }
+}
+
+priv fn utf8_width(c: u64) -> u64 {
+    if c < 128 || c >= PAT_RAW_BASE { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}
+
+/// Exact `[min, max]` byte-width bounds of one `Set` (accounting for 1-byte raw bytes `>= PAT_RAW_BASE`).
+priv fn set_byte_bounds(s: Set) -> ByteBounds {
+    let n: u64 = s.ranges.len();
+    if n == 0 { return ByteBounds { min: 0, max: 0, dead: true } };
+    let mn: u64 = 4;
+    let mx: u64 = 1;
+    for i: u64 in 0..n {
+        let r: Chars = s.ranges.get(i);
+        if r.lo < 128 || r.hi > PAT_RAW_BASE {
+            mn = 1;
+        };
+        if r.lo < PAT_SCALARS {
+            let slo: u64 = r.lo;
+            let shi: u64 = if r.hi <= PAT_SCALARS { r.hi } else { PAT_SCALARS };
+            if slo < shi {
+                let wlo: u64 = utf8_width(slo);
+                let whi: u64 = utf8_width(shi - 1);
+                if wlo < mn { mn = wlo };
+                if whi > mx { mx = whi };
+            };
+        };
+    };
+    ByteBounds { min: mn, max: mx, dead: false }
+}
+
+priv fn set_to_mask(s: Set) -> ByteMask {
+    let lo: u64 = 0;
+    let hi: u64 = 0;
+    let wide: bool = false;
+    for i: u64 in 0..s.ranges.len() {
+        let r: Chars = s.ranges.get(i);
+        if r.hi > 128 { wide = true };
+        let stop: u64 = if r.hi < 128 { r.hi } else { 128 };
+        let c: u64 = r.lo;
+        while c < stop {
+            if c < 64 { lo = lo | (1u64 << c) } else { hi = hi | (1u64 << (c - 64)) };
+            c = c + 1;
+        };
+    };
+    ByteMask { lo, hi, wide }
+}
+
+/// Exact single ASCII byte, or exact ASCII uppercase/lowercase letter pair `{c, c + 32}`.
+/// A Unicode folding that adds a third scalar (e.g. `ſ` or Kelvin `K`) has 3+ ranges and is
+/// rejected here, keeping `(x | 32u8) == b` exact under both ASCII and full Unicode tables.
+priv fn exact_ascii(s: Set) -> ExactByte {
+    let n: u64 = s.ranges.len();
+    if n == 1 {
+        let r: Chars = s.ranges.get(0);
+        if r.lo < 128 && r.hi == r.lo + 1 {
+            return ExactByte { ok: true, b: r.lo.to_u8(), fold: false }
+        };
+    } else if n == 2 {
+        let r0: Chars = s.ranges.get(0);
+        let r1: Chars = s.ranges.get(1);
+        if r0.hi == r0.lo + 1 && r1.hi == r1.lo + 1 && r0.lo >= 65 && r0.lo <= 90 && r1.lo == r0.lo + 32 {
+            return ExactByte { ok: true, b: r1.lo.to_u8(), fold: true }
+        };
+    };
+    ExactByte { ok: false, b: 0u8, fold: false }
+}
+
+priv fn pf_bounds(parts: buf<Part>, sets: buf<Set>, id: u64, depth: u64) -> ByteBounds {
+    if depth > PAT_DEPTH { return ByteBounds { min: 0, max: std.u64.MAX, dead: false } };
+    match parts.get(id) {
+        Part.Nothing => ByteBounds { min: 0, max: 0, dead: false },
+        Part.AtStart => ByteBounds { min: 0, max: 0, dead: false },
+        Part.AtEnd => ByteBounds { min: 0, max: 0, dead: false },
+        Part.LineStart => ByteBounds { min: 0, max: 0, dead: false },
+        Part.LineEnd => ByteBounds { min: 0, max: 0, dead: false },
+        Part.Capture { body, .. } => pf_bounds(parts, sets, body, depth + 1),
+        Part.Not { set: _ } => ByteBounds { min: 0, max: 0, dead: false },
+        Part.WordBound { set: _, kind: _ } => ByteBounds { min: 0, max: 0, dead: false },
+        Part.Sym { set } => set_byte_bounds(sets.get(set)),
+        Part.Series { kids } => {
+            let mn: u64 = 0;
+            let mx: u64 = 0;
+            let dead: bool = false;
+            for k: u64 in 0..kids.len() {
+                let b: ByteBounds = pf_bounds(parts, sets, kids.get(k), depth + 1);
+                if b.dead { dead = true; break };
+                mn = pat_saturating_add(mn, b.min);
+                mx = if mx == std.u64.MAX || b.max == std.u64.MAX { std.u64.MAX } else { pat_saturating_add(mx, b.max) };
+            };
+            ByteBounds { min: mn, max: mx, dead }
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return ByteBounds { min: 0, max: 0, dead: false } };
+            let mn: u64 = std.u64.MAX;
+            let mx: u64 = 0;
+            let any_live: bool = false;
+            for k: u64 in 0..kids.len() {
+                let b: ByteBounds = pf_bounds(parts, sets, kids.get(k), depth + 1);
+                if b.dead { continue };
+                any_live = true;
+                if b.min < mn { mn = b.min };
+                if b.max > mx { mx = b.max };
+            };
+            if !any_live { ByteBounds { min: 0, max: 0, dead: true } } else { ByteBounds { min: mn, max: mx, dead: false } }
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            if max == 0 { return ByteBounds { min: 0, max: 0, dead: false } };
+            let b: ByteBounds = pf_bounds(parts, sets, body, depth + 1);
+            if b.dead {
+                return if min == 0 { ByteBounds { min: 0, max: 0, dead: false } } else { ByteBounds { min: 0, max: 0, dead: true } }
+            };
+            let mn: u64 = pat_saturating_mul(b.min, min);
+            let mx: u64 = if max == std.u64.MAX || b.max == std.u64.MAX {
+                if b.max == 0 { 0 } else { std.u64.MAX }
+            } else {
+                pat_saturating_mul(b.max, max)
+            };
+            ByteBounds { min: mn, max: mx, dead: false }
+        },
+    }
+}
+
+/// Leading (`first == true`) or trailing (`first == false`) byte mask of node `id`.
+priv fn pf_edge(parts: buf<Part>, sets: buf<Set>, id: u64, first: bool, depth: u64) -> EdgeMask {
+    if depth > PAT_DEPTH { return EdgeMask { mask: MASK_ANY, ne: false } };
+    match parts.get(id) {
+        Part.Nothing => EdgeMask { mask: MASK_EMPTY, ne: false },
+        Part.AtStart => EdgeMask { mask: MASK_EMPTY, ne: false },
+        Part.AtEnd => EdgeMask { mask: MASK_EMPTY, ne: false },
+        Part.LineStart => EdgeMask { mask: MASK_EMPTY, ne: false },
+        Part.LineEnd => EdgeMask { mask: MASK_EMPTY, ne: false },
+        Part.Capture { body, .. } => pf_edge(parts, sets, body, first, depth + 1),
+        Part.Not { set: _ } => EdgeMask { mask: MASK_EMPTY, ne: false },
+        Part.WordBound { set: _, kind: _ } => EdgeMask { mask: MASK_EMPTY, ne: false },
+        Part.Sym { set } => {
+            let s: Set = sets.get(set);
+            if s.ranges.len() == 0 {
+                EdgeMask { mask: MASK_EMPTY, ne: false }
+            } else {
+                EdgeMask { mask: set_to_mask(s), ne: true }
+            }
+        },
+        Part.Series { kids } => {
+            let acc: ByteMask = MASK_EMPTY;
+            let ne: bool = false;
+            let n: u64 = kids.len();
+            for step: u64 in 0..n {
+                let idx: u64 = if first { step } else { n - 1 - step };
+                let em: EdgeMask = pf_edge(parts, sets, kids.get(idx), first, depth + 1);
+                acc = mask_union(acc, em.mask);
+                if em.ne { ne = true; break };
+            };
+            EdgeMask { mask: acc, ne }
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return EdgeMask { mask: MASK_EMPTY, ne: false } };
+            let acc: ByteMask = MASK_EMPTY;
+            let all_ne: bool = true;
+            for k: u64 in 0..kids.len() {
+                let em: EdgeMask = pf_edge(parts, sets, kids.get(k), first, depth + 1);
+                acc = mask_union(acc, em.mask);
+                if !em.ne { all_ne = false };
+            };
+            EdgeMask { mask: acc, ne: all_ne }
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            if max == 0 { return EdgeMask { mask: MASK_EMPTY, ne: false } };
+            let em: EdgeMask = pf_edge(parts, sets, body, first, depth + 1);
+            EdgeMask { mask: em.mask, ne: min >= 1 && em.ne }
+        },
+    }
+}
+
+priv fn max_add(a: u64, b: u64) -> u64 {
+    if a == std.u64.MAX || b == std.u64.MAX { std.u64.MAX } else { pat_saturating_add(a, b) }
+}
+
+priv fn advance_state(mut st: WalkState, b: ByteBounds) {
+    if b.dead { st.dead = true; return };
+    st.min_before = pat_saturating_add(st.min_before, b.min);
+    st.max_before = max_add(st.max_before, b.max);
+    if b.min == b.max && b.max != std.u64.MAX {
+        st.seg_off = pat_saturating_add(st.seg_off, b.min);
+    } else {
+        st.seg = st.seg + 1;
+        st.seg_off = 0;
+    };
+}
+
+priv fn pf_collect(
+    parts: buf<Part>,
+    sets: buf<Set>,
+    id: u64,
+    mut st: WalkState,
+    ctx_prev: EdgeMask,
+    ctx_next: EdgeMask,
+    min_after: u64,
+    depth: u64,
+) {
+    if st.dead { return };
+    if depth > PAT_DEPTH {
+        advance_state(mut st, pf_bounds(parts, sets, id, depth));
+        return
+    };
+    match parts.get(id) {
+        Part.Nothing => (),
+        Part.AtStart => (),
+        Part.AtEnd => (),
+        Part.LineStart => (),
+        Part.LineEnd => (),
+        Part.Capture { body, .. } => pf_collect(parts, sets, body, mut st, ctx_prev, ctx_next, min_after, depth + 1),
+        Part.Not { set: _ } => (),
+        Part.WordBound { set: _, kind: _ } => (),
+        Part.Sym { set } => {
+            let s: Set = sets.get(set);
+            if s.ranges.len() == 0 { st.dead = true; return };
+            let ex: ExactByte = exact_ascii(s);
+            if ex.ok && st.reqs.len() < PREFILTER_MAX_REQS {
+                st.reqs.push(ReqEntry {
+                    b: ex.b,
+                    fold: ex.fold,
+                    seg: st.seg,
+                    seg_off: st.seg_off,
+                    min_before: st.min_before,
+                    max_before: st.max_before,
+                    min_after,
+                    prev: if ctx_prev.ne { ctx_prev.mask } else { MASK_ANY },
+                    next: if ctx_next.ne { ctx_next.mask } else { MASK_ANY },
+                });
+            };
+            advance_state(mut st, set_byte_bounds(s));
+        },
+        Part.Series { kids } => {
+            let n: u64 = kids.len();
+            if n == 0 { return };
+            let suf_min: buf<u64> = std.buf.filled<u64>(n, 0);
+            let suf_next: buf<EdgeMask> = std.buf.filled<EdgeMask>(n, ctx_next);
+            let run_min: u64 = min_after;
+            let run_next: EdgeMask = ctx_next;
+            for step: u64 in 0..n {
+                let k: u64 = n - 1 - step;
+                suf_min.set(k, run_min);
+                suf_next.set(k, run_next);
+                let kb: ByteBounds = pf_bounds(parts, sets, kids.get(k), depth + 1);
+                if kb.dead { st.dead = true; return };
+                run_min = pat_saturating_add(run_min, kb.min);
+                run_next = edge_combine(pf_edge(parts, sets, kids.get(k), true, depth + 1), run_next);
+            };
+            let cur_prev: EdgeMask = ctx_prev;
+            for k: u64 in 0..n {
+                let kid: u64 = kids.get(k);
+                pf_collect(parts, sets, kid, mut st, cur_prev, suf_next.get(k), suf_min.get(k), depth + 1);
+                if st.dead { return };
+                cur_prev = edge_combine(pf_edge(parts, sets, kid, false, depth + 1), cur_prev);
+            };
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 1 {
+                pf_collect(parts, sets, kids.get(0), mut st, ctx_prev, ctx_next, min_after, depth + 1);
+            } else {
+                advance_state(mut st, pf_bounds(parts, sets, id, depth));
+            };
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            let total: ByteBounds = pf_bounds(parts, sets, id, depth);
+            if total.dead { st.dead = true; return };
+            if min == 0 || max == 0 {
+                advance_state(mut st, total);
+                return
+            };
+            // Skip unrolling a multi-byte character class repeat like `[0-9]{4}` or `\w+`.
+            match parts.get(body) {
+                Part.Sym { set } => {
+                    if !exact_ascii(sets.get(set)).ok {
+                        advance_state(mut st, total);
+                        return
+                    };
+                },
+                _ => (),
+            };
+            let bb: ByteBounds = pf_bounds(parts, sets, body, depth + 1);
+            if bb.dead { st.dead = true; return };
+            let b_first: EdgeMask = pf_edge(parts, sets, body, true, depth + 1);
+            let b_last: EdgeMask = pf_edge(parts, sets, body, false, depth + 1);
+            let tail_next: EdgeMask = if max > min {
+                EdgeMask { mask: mask_union(b_first.mask, ctx_next.mask), ne: ctx_next.ne }
+            } else {
+                ctx_next
+            };
+            if bb.min == bb.max && bb.max != std.u64.MAX && bb.min > 0 {
+                let take: u64 = if min <= PREFILTER_MAX_UNROLL { min } else { PREFILTER_MAX_UNROLL };
+                let r_prev: EdgeMask = ctx_prev;
+                for r: u64 in 0..take {
+                    let rem_after: u64 = pat_saturating_add(min_after, pat_saturating_mul(min - 1 - r, bb.min));
+                    let r_next: EdgeMask = if r + 1 < min { edge_combine(b_first, tail_next) } else { tail_next };
+                    pf_collect(parts, sets, body, mut st, r_prev, r_next, rem_after, depth + 1);
+                    if st.dead { return };
+                    r_prev = edge_combine(b_last, r_prev);
+                };
+                if min > take {
+                    let rest: u64 = pat_saturating_mul(min - take, bb.min);
+                    st.min_before = pat_saturating_add(st.min_before, rest);
+                    st.max_before = max_add(st.max_before, rest);
+                    st.seg_off = pat_saturating_add(st.seg_off, rest);
+                };
+                if max > min {
+                    let extra: u64 = if max == std.u64.MAX { std.u64.MAX } else { pat_saturating_mul(max - min, bb.max) };
+                    st.max_before = max_add(st.max_before, extra);
+                    st.seg = st.seg + 1;
+                    st.seg_off = 0;
+                };
+            } else {
+                let rem_after: u64 = pat_saturating_add(min_after, pat_saturating_mul(min - 1, bb.min));
+                let r_next: EdgeMask = if min > 1 { edge_combine(b_first, tail_next) } else { tail_next };
+                pf_collect(parts, sets, body, mut st, ctx_prev, r_next, rem_after, depth + 1);
+                if st.dead { return };
+                if min > 1 {
+                    st.min_before = pat_saturating_add(st.min_before, pat_saturating_mul(min - 1, bb.min));
+                };
+                if max > 1 {
+                    let extra: u64 = if max == std.u64.MAX || bb.max == std.u64.MAX { std.u64.MAX } else { pat_saturating_mul(max - 1, bb.max) };
+                    st.max_before = max_add(st.max_before, extra);
+                    st.seg = st.seg + 1;
+                    st.seg_off = 0;
+                };
+            };
+        },
+    };
+}
+
+priv fn entry_freq(b: u8, fold: bool) -> u64 {
+    if fold {
+        BYTE_FREQ[b.to_u64()].to_u64() + BYTE_FREQ[(b - 32u8).to_u64()].to_u64()
+    } else {
+        BYTE_FREQ[b.to_u64()].to_u64()
+    }
+}
+
+priv fn mask_freq(m: ByteMask) -> u64 {
+    let total: u64 = if m.wide { 1000 } else { 0 };
+    for b: u64 in 0..128 {
+        if m.allows(b.to_u8()) { total = total + BYTE_FREQ[b].to_u64() };
+    };
+    if total > 10000 { 10000 } else if total == 0 { 1 } else { total }
+}
+
+priv fn entry_eff(r: ReqEntry) -> u64 {
+    let f: u64 = entry_freq(r.b, r.fold);
+    let pf: u64 = if r.min_before > 0 { mask_freq(r.prev) } else { 10000 };
+    let nf: u64 = if r.min_after > 0 { mask_freq(r.next) } else { 10000 };
+    let e: u64 = f * pf / 10000 * nf / 10000;
+    if e == 0 { 1 } else { e }
+}
+
+priv fn to_req_byte(r: ReqEntry) -> ReqByte {
+    ReqByte { b: r.b, fold: r.fold, min_before: r.min_before, min_after: r.min_after, prev: r.prev, next: r.next }
+}
+
+/// Sound inner required-byte or fixed-gap pair skip backed by `max_before` or newline boundary.
+priv copy enum InnerSkip {
+    None,
+    Byte {
+        b: u8,
+        fold: bool,
+        min_before: u64,
+        max_before: u64,
+        min_after: u64,
+        prev: ByteMask,
+        next: ByteMask,
+        line_bound: bool,
+    },
+    Pair {
+        b1: u8,
+        fold1: bool,
+        b2: u8,
+        fold2: bool,
+        gap: u64,
+        pick2: bool,
+        min_before: u64,
+        max_before: u64,
+        min_after2: u64,
+        prev: ByteMask,
+        next: ByteMask,
+        prev2: ByteMask,
+        next2: ByteMask,
+        line_bound: bool,
+    },
+}
+
+priv copy struct PrefilterPlan {
+    pf: Prefilter,
+    inner: InnerSkip,
+}
+
+/// Extract a sound required-byte or fixed-gap byte-pair prefilter plus `InnerSkip` bounds.
+priv fn extract_prefilter_plan(parsed: Parsed) -> PrefilterPlan {
+    let st: WalkState = WalkState {
+        seg: 0,
+        seg_off: 0,
+        min_before: 0,
+        max_before: 0,
+        reqs: std.buf.new<ReqEntry>(),
+        dead: false,
+    };
+    let open: EdgeMask = EdgeMask { mask: MASK_EMPTY, ne: false };
+    pf_collect(parsed.parts, parsed.sets, parsed.root, mut st, open, open, 0, 0);
+    let n: u64 = st.reqs.len();
+    if st.dead || n == 0 { return PrefilterPlan { pf: Prefilter.None, inner: InnerSkip.None } };
+    let no_nl: bool = !part_can_match_nl(parsed.parts, parsed.sets, parsed.root);
+
+    // Best single byte by raw frequency (breaking ties by adjacent-mask selectivity).
+    let best_i: u64 = 0;
+    let best_raw: u64 = entry_freq(st.reqs.get(0).b, st.reqs.get(0).fold);
+    let best_eff: u64 = entry_eff(st.reqs.get(0));
+    for i: u64 in 1..n {
+        let r: ReqEntry = st.reqs.get(i);
+        let raw: u64 = entry_freq(r.b, r.fold);
+        let eff: u64 = entry_eff(r);
+        if raw < best_raw || (raw == best_raw && eff < best_eff) {
+            best_i = i;
+            best_raw = raw;
+            best_eff = eff;
+        };
+    };
+
+    // Best fixed-gap pair sharing one segment (`1 <= gap <= PREFILTER_MAX_GAP`).
+    let has_pair: bool = false;
+    let pi: u64 = 0;
+    let pj: u64 = 0;
+    let best_pscore: u64 = std.u64.MAX;
+    for i: u64 in 0..n {
+        let a: ReqEntry = st.reqs.get(i);
+        let fa: u64 = entry_freq(a.b, a.fold);
+        for j: u64 in i + 1..n {
+            let b: ReqEntry = st.reqs.get(j);
+            if b.seg != a.seg { break };
+            if b.seg_off <= a.seg_off { continue };
+            let gap: u64 = b.seg_off - a.seg_off;
+            if gap > PREFILTER_MAX_GAP { break };
+            let fb: u64 = entry_freq(b.b, b.fold);
+            let near: u64 = if gap < 4 { gap } else { 4 };
+            let same: bool = a.b == b.b && a.fold == b.fold;
+            let div: u64 = if same { 4000 } else { 10000 };
+            let score: u64 = (fa * fb + div - 1) / div;
+            score = score * 4 / near;
+            if same { score = score + 1 };
+            if !has_pair || score < best_pscore {
+                has_pair = true;
+                pi = i;
+                pj = j;
+                best_pscore = score;
+            };
+        };
+    };
+
+    // Keep an ultra-rare single byte (`@`, `$`, `%`, `Q`, …) on a 1-load scan; otherwise take a
+    // fixed-gap pair whenever it beats the rarest single byte.
+    if has_pair && best_pscore < best_raw {
+        let a: ReqEntry = st.reqs.get(pi);
+        let b: ReqEntry = st.reqs.get(pj);
+        let gap: u64 = b.seg_off - a.seg_off;
+        let bounded: bool = a.max_before <= PREFILTER_MAX_GAP;
+        let inner: InnerSkip = if bounded || no_nl {
+            InnerSkip.Pair {
+                b1: a.b, fold1: a.fold, b2: b.b, fold2: b.fold, gap,
+                pick2: entry_freq(b.b, b.fold) < entry_freq(a.b, a.fold),
+                min_before: a.min_before, max_before: a.max_before, min_after2: b.min_after,
+                prev: a.prev, next: a.next, prev2: b.prev, next2: b.next,
+                line_bound: !bounded && no_nl,
+            }
+        } else { InnerSkip.None };
+        return PrefilterPlan {
+            pf: Prefilter.Pair {
+                first: to_req_byte(a), b2: b.b, fold2: b.fold, gap,
+                min_after2: b.min_after, prev2: b.prev, next2: b.next,
+            },
+            inner,
+        }
+    };
+
+    if best_raw <= 400 || (best_eff <= 25 && best_raw <= 700) {
+        let a: ReqEntry = st.reqs.get(best_i);
+        let has_after: bool = false;
+        let after_b: u8 = 0u8;
+        let after_fold: bool = false;
+        let after_gap: u64 = 0;
+        let after_freq: u64 = std.u64.MAX;
+        for j: u64 in best_i + 1..n {
+            let c: ReqEntry = st.reqs.get(j);
+            if c.min_before <= a.min_before { continue };
+            let cf: u64 = entry_freq(c.b, c.fold);
+            if cf < after_freq {
+                has_after = true;
+                after_b = c.b;
+                after_fold = c.fold;
+                after_gap = c.min_before - a.min_before;
+                after_freq = cf;
+            };
+        };
+        let bounded: bool = a.max_before <= PREFILTER_MAX_GAP;
+        let inner: InnerSkip = if bounded || (no_nl && best_raw <= 250) {
+            InnerSkip.Byte {
+                b: a.b, fold: a.fold,
+                min_before: a.min_before, max_before: a.max_before, min_after: a.min_after,
+                prev: a.prev, next: a.next,
+                line_bound: !bounded && no_nl,
+            }
+        } else { InnerSkip.None };
+        return PrefilterPlan {
+            pf: Prefilter.Byte { anchor: to_req_byte(a), has_after, after_b, after_fold, after_gap },
+            inner,
+        }
+    };
+
+    PrefilterPlan { pf: Prefilter.None, inner: InnerSkip.None }
+}
+
+
+/// `copy` leading skip descriptor (literal bytes live separately on `Matcher.lead_lit` / `PikeProg.lead_lit`
+/// so hot scan loops incur zero enum rehoming).
+priv copy enum LeadSkip {
+    None,
+    Exact { full: bool },
+    Fold { full: bool, o1: u64, c1: u8, m1: u8, o2: u64, c2: u8, m2: u8, fmask: u64 },
+    Byte3 { a: u8, b: u8, c: u8 },
+}
+
+priv struct LeadExtract { lead: LeadSkip, lit: str }
+priv struct LeadAcc { lit: str, exact: u64, fmask: u64, twin: u8, done: bool, extra: bool }
+
+priv fn lead_walk(parts: buf<Part>, sets: buf<Set>, id: u64, mut a: LeadAcc, depth: u64) {
+    if a.done || depth > PAT_DEPTH { a.done = true; a.extra = true; return };
+    match parts.get(id) {
+        Part.Nothing => (),
+        Part.Sym { set } => {
+            let s: Set = sets.get(set); let ex: ExactByte = exact_ascii(s);
+            if !ex.ok || a.lit.len >= PREFILTER_MAX_REQS {
+                if s.ranges.len() == 0 { a.lit = ""; a.exact = 0; a.fmask = 0; a.twin = 0u8 }
+                else if a.lit.len == 0 && s.ranges.len() == 3 {
+                    let (r0, r1, r2) = (s.ranges.get(0), s.ranges.get(1), s.ranges.get(2));
+                    if r0.hi == r0.lo + 1 && r1.hi == r1.lo + 1 && r2.hi == r2.lo + 1 {
+                        if r0.lo == 83 && r1.lo == 115 && r2.lo == 383 { a.twin = 1u8 }
+                        else if r0.lo == 75 && r1.lo == 107 && r2.lo == 8490 { a.twin = 2u8 };
+                    };
+                };
+                a.done = true; a.extra = true; return
+            };
+            let off: u64 = a.lit.len;
+            if ex.fold { a.fmask = a.fmask | (1u64 << off) } else if a.fmask == 0 { a.exact = off + 1 };
+            a.lit.push(std.text.from_scalar(ex.b.to_u32()));
+        },
+        Part.Capture { body, .. } => lead_walk(parts, sets, body, mut a, depth + 1),
+        Part.Series { kids } => {
+            for k: u64 in 0..kids.len() {
+                lead_walk(parts, sets, kids.get(k), mut a, depth + 1);
+                if a.done { if k + 1 < kids.len() { a.extra = true }; return };
+            };
+        },
+        Part.Choice { kids } => if kids.len() == 1 {
+            lead_walk(parts, sets, kids.get(0), mut a, depth + 1);
+        } else { a.done = true; a.extra = true },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            if min == 0 || max == 0 { a.done = true; a.extra = true; return };
+            let take: u64 = if min <= PREFILTER_MAX_REQS { min } else { PREFILTER_MAX_REQS };
+            for _r: u64 in 0..take { lead_walk(parts, sets, body, mut a, depth + 1); if a.done { a.extra = true; return } };
+            if max > min || min > take { a.done = true; a.extra = true };
+        },
+        _ => { a.extra = true },
+    };
+}
+
+/// Extract the longest sound leading ASCII exact/case-folded literal (or `s`/`k` Unicode twin).
+priv fn extract_lead(parsed: Parsed, wrap_word: bool) -> LeadExtract {
+    let a: LeadAcc = LeadAcc { lit: "", exact: 0, fmask: 0, twin: 0u8, done: false, extra: false };
+    lead_walk(parsed.parts, parsed.sets, parsed.root, mut a, 0);
+    let can_full: bool = !a.extra && !wrap_word && !parsed.anchored && !parsed.mixed_anchor && !parsed.has_multiline;
+    if a.exact >= 2 || (can_full && a.exact == 1 && a.lit.len == 1) {
+        let is_full: bool = can_full && a.exact == a.lit.len;
+        let lit: str = if a.exact == a.lit.len { move a.lit } else { a.lit[0..a.exact].clone() };
+        return LeadExtract { lead: LeadSkip.Exact { full: is_full }, lit }
+    };
+    if a.fmask != 0 && a.lit.len >= 1 {
+        let n: u64 = a.lit.len; let o1: u64 = 0; let f1: u64 = std.u64.MAX;
+        for i: u64 in 0..n { let f: u64 = entry_freq(a.lit.byte(i), ((a.fmask >> i) & 1) != 0); if f < f1 { o1 = i; f1 = f } };
+        let c1: u8 = a.lit.byte(o1); let o2: u64 = if n == 1 { 0 } else if o1 == 0 { n - 1 } else { 0 }; let f2: u64 = std.u64.MAX;
+        for i: u64 in 0..n { if a.lit.byte(i) != c1 { let f: u64 = entry_freq(a.lit.byte(i), ((a.fmask >> i) & 1) != 0); if f < f2 { o2 = i; f2 = f } } };
+        let c2: u8 = a.lit.byte(o2);
+        return LeadExtract {
+            lead: LeadSkip.Fold {
+                full: can_full, o1, c1,
+                m1: if ((a.fmask >> o1) & 1) != 0 { 32u8 } else { 0u8 },
+                o2, c2,
+                m2: if ((a.fmask >> o2) & 1) != 0 { 32u8 } else { 0u8 },
+                fmask: a.fmask,
+            },
+            lit: move a.lit,
+        }
+    };
+    if a.twin == 1u8 { LeadExtract { lead: LeadSkip.Byte3 { a: 83u8, b: 115u8, c: 0xc5u8 }, lit: "" } }
+    else if a.twin == 2u8 { LeadExtract { lead: LeadSkip.Byte3 { a: 75u8, b: 107u8, c: 0xe2u8 }, lit: "" } }
+    else { LeadExtract { lead: LeadSkip.None, lit: "" } }
+}
+
+/// Exact ASCII per-byte folded equality against `lit` (lowercase where `fmask` bit is 1).
+@inline
+@overflow(wrap)
+priv fn eq_fold_lit(d: [u8], at: u64, lit: [u8], fmask: u64) -> bool
+    requires at <= d.len && d.len - at >= lit.len
+{
+    let k: u64 = 0;
+    while k < lit.len {
+        let mk: u8 = if ((fmask >> (k & 63)) & 1) != 0 { 32u8 } else { 0u8 };
+        if (d[at + k] | mk) != lit[k] { return false };
+        k += 1;
+    };
+    true
+}
+
+/// Earliest offset `>= from` in `d` matching folded ASCII `lit`, or `d.len`.
+@overflow(wrap)
+priv fn lead_fold_next(
+    d: [u8], from: u64, lit: [u8], o1: u64, c1: u8, m1: u8, o2: u64, c2: u8, m2: u8, fmask: u64,
+) -> u64 requires from <= d.len {
+    let n: u64 = lit.len;
+    if n == 0 { return from };
+    if d.len - from < n { return d.len };
+    if n == 1 { return pf_scan_byte(d, from, d.len, c1, m1 != 0u8) };
+    let starts: u64 = d.len - from - n + 1;
+    let at: u64 = 0;
+    if starts >= 64 && o1 < n && o2 < n {
+        let a: [u8] = d[from + o1..from + o1 + starts];
+        let b: [u8] = d[from + o2..from + o2 + starts];
+        if a.len == starts && b.len == starts {
+            let lim64: u64 = starts - 64;
+            while at <= lim64 {
+                let h0: simd<bool, 32> = ((std.simd.u8x32.load(a, at) | m1) == c1) & ((std.simd.u8x32.load(b, at) | m2) == c2);
+                let h1: simd<bool, 32> = ((std.simd.u8x32.load(a, at + 32) | m1) == c1) & ((std.simd.u8x32.load(b, at + 32) | m2) == c2);
+                if (h0 | h1).bitmask() != 0 {
+                    let mask: u64 = h0.bitmask().to_u64() | (h1.bitmask().to_u64() << 32);
+                    let base: u64 = from + at;
+                    while mask != 0 {
+                        let cand: u64 = base + mask.trailing_zeros();
+                        if eq_fold_lit(d, cand, lit, fmask) { return cand };
+                        mask = mask.clear_lowest();
+                    };
+                };
+                at += 64;
+            };
+        };
+    };
+    let last: u64 = d.len - n + o1 + 1;
+    let scan: u64 = from + at + o1;
+    let f1: bool = m1 != 0u8;
+    while scan < last {
+        let hit: u64 = pf_scan_byte(d, scan, last, c1, f1);
+        if hit >= last { return d.len };
+        let cand: u64 = hit - o1;
+        if (d[cand + o2] | m2) == c2 && eq_fold_lit(d, cand, lit, fmask) { return cand };
+        scan = hit + 1;
+    };
+    d.len
+}
+
+/// Earliest byte offset `>= from` in `d` where a match of `lead` can begin, or `d.len`.
+@overflow(wrap)
+priv fn lead_next(lead: LeadSkip, lit: [u8], d: [u8], from: u64) -> u64 requires from <= d.len {
+    match lead {
+        LeadSkip.None => from,
+        LeadSkip.Exact { .. } => std.bytes.find(d, from, d.len, lit),
+        LeadSkip.Fold { full: _, o1, c1, m1, o2, c2, m2, fmask } => lead_fold_next(d, from, lit, o1, c1, m1, o2, c2, m2, fmask),
+        LeadSkip.Byte3 { a, b, c } => std.bytes.find_byte3(d, from, d.len, a, b, c),
+    }
+}
+
+/// Earliest offset `>= from` where `d[p]` lies in ASCII `lo..=lo+span` (`lo + span <= 127`), or `d.len`.
+@overflow(wrap)
+priv fn skip_range(d: [u8], from: u64, lo: u8, span: u8) -> u64 requires from <= d.len {
+    let at: u64 = from;
+    if d.len - at >= 64 {
+        let lim64: u64 = d.len - 64;
+        while at <= lim64 {
+            let h0: simd<bool, 32> = (std.simd.u8x32.load(d, at) - lo) <= span;
+            let h1: simd<bool, 32> = (std.simd.u8x32.load(d, at + 32) - lo) <= span;
+            if (h0 | h1).bitmask() != 0 {
+                let m: u64 = h0.bitmask().to_u64() | (h1.bitmask().to_u64() << 32);
+                return at + m.trailing_zeros();
+            };
+            at += 64;
+        };
+    };
+    while d.len - at >= 32 {
+        let pm: u32 = ((std.simd.u8x32.load(d, at) - lo) <= span).bitmask();
+        if pm != 0 { return at + pm.to_u64().trailing_zeros() };
+        at += 32;
+    };
+    while at < d.len {
+        if (d[at] - lo) <= span { return at };
+        at += 1;
+    };
+    d.len
+}
+
+/// Earliest offset `>= from` where `(d[p] | 32u8)` is `a`, `b`, or `c` (`a,b,c` in `'a'..'z'`), or `d.len`.
+@overflow(wrap)
+priv fn skip_fold3(d: [u8], from: u64, a: u8, b: u8, c: u8) -> u64 requires from <= d.len {
+    let at: u64 = from;
+    if d.len - at >= 64 {
+        let lim64: u64 = d.len - 64;
+        while at <= lim64 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(d, at) | 32u8;
+            let v1: simd<u8, 32> = std.simd.u8x32.load(d, at + 32) | 32u8;
+            let h0: simd<bool, 32> = (v0 == a) | (v0 == b) | (v0 == c);
+            let h1: simd<bool, 32> = (v1 == a) | (v1 == b) | (v1 == c);
+            if (h0 | h1).bitmask() != 0 {
+                let m: u64 = h0.bitmask().to_u64() | (h1.bitmask().to_u64() << 32);
+                return at + m.trailing_zeros();
+            };
+            at += 64;
+        };
+    };
+    while d.len - at >= 32 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(d, at) | 32u8;
+        let pm: u32 = ((v == a) | (v == b) | (v == c)).bitmask();
+        if pm != 0 { return at + pm.to_u64().trailing_zeros() };
+        at += 32;
+    };
+    while at < d.len {
+        let v: u8 = d[at] | 32u8;
+        if v == a || v == b || v == c { return at };
+        at += 1;
+    };
+    d.len
+}
+
+priv const PF_SWAR_LO: u64 = 0x0101_0101_0101_0101;
+priv const PF_SWAR_HI: u64 = 0x8080_8080_8080_8080;
+priv const PF_SWAR_CASE: u64 = 0x2020_2020_2020_2020;
+
+/// Long-span (`>= 128` B) AVX2 byte scan kept out-of-line so callers stay compact.
+@overflow(wrap)
+priv fn pf_scan_byte_far(d: [u8], from: u64, to: u64, b: u8, fold: bool) -> u64
+    requires from <= to && to <= d.len
+{
+    if fold { std.bytes.find_byte2(d, from, to, b, b - 32u8) }
+    else { std.bytes.find_byte(d, from, to, b) }
+}
+
+/// Fast single/ASCII-folded byte scan in `d[from..to]`: inline 8B SWAR for `< 128` bytes
+/// (1 mask even when `fold == true` via `| 0x20`), AVX2 `pf_scan_byte_far` for longer spans.
+@inline
+@overflow(wrap)
+priv fn pf_scan_byte(d: [u8], from: u64, to: u64, b: u8, fold: bool) -> u64
+    requires from <= to && to <= d.len
+{
+    let mask: u8 = if fold { 32u8 } else { 0u8 };
+    if from >= to { return to };
+    if (d[from] | mask) == b { return from };
+    let at: u64 = from + 1;
+    if to - at >= 128u64 { return pf_scan_byte_far(d, at, to, b, fold) };
+    let pat: u64 = b.to_u64() * PF_SWAR_LO;
+    let cm: u64 = if fold { PF_SWAR_CASE } else { 0u64 };
+    while to - at >= 8u64 {
+        let x: u64 = (std.bytes.load_u64_le(d, at) | cm) ^ pat;
+        let h: u64 = (x - PF_SWAR_LO) & ~x & PF_SWAR_HI;
+        if h != 0u64 { return at + (h.trailing_zeros() >> 3) };
+        at = at + 8u64;
+    };
+    while at < to {
+        if (d[at] | mask) == b { return at };
+        at = at + 1;
+    };
+    to
+}
+
+/// Earliest offset `>= from` matching an inner anchor (`d.len` if none).
+@overflow(wrap)
+priv fn inner_find_hit(inner: InnerSkip, d: [u8], from: u64) -> u64 requires from <= d.len {
+    match inner {
+        InnerSkip.None => from,
+        InnerSkip.Byte { b, fold, min_before, max_before: _, min_after, prev, next, line_bound: _ } => {
+            let avail: u64 = d.len - from;
+            if min_before >= avail || avail - min_before <= min_after { return d.len };
+            let end_p: u64 = d.len - min_after;
+            let scan: u64 = from + min_before;
+            while scan < end_p {
+                let hit: u64 = pf_scan_byte(d, scan, end_p, b, fold);
+                if hit >= end_p { return d.len };
+                if (min_before == 0 || prev.allows(d[hit - 1])) && (min_after == 0 || next.allows(d[hit + 1])) {
+                    return hit;
+                };
+                scan = hit + 1;
+            };
+            d.len
+        },
+        InnerSkip.Pair { b1, fold1, b2, fold2, gap, pick2, min_before, max_before: _, min_after2, prev, next, prev2, next2, line_bound: _ } => {
+            let avail: u64 = d.len - from;
+            if min_before >= avail || avail - min_before <= gap || avail - min_before - gap <= min_after2 { return d.len };
+            let end_p: u64 = d.len - gap - min_after2;
+            let sb: u8 = if pick2 { b2 } else { b1 };
+            let sf: bool = if pick2 { fold2 } else { fold1 };
+            let ob: u8 = if pick2 { b1 } else { b2 };
+            let om: u8 = if pick2 { if fold1 { 32u8 } else { 0u8 } } else { if fold2 { 32u8 } else { 0u8 } };
+            let soff: u64 = if pick2 { gap } else { 0 };
+            let ooff: u64 = if pick2 { 0 } else { gap };
+            let end_s: u64 = end_p + soff;
+            let scan: u64 = from + min_before + soff;
+            while scan < end_s {
+                let hs: u64 = pf_scan_byte(d, scan, end_s, sb, sf);
+                if hs >= end_s { return d.len };
+                let p: u64 = hs - soff;
+                if (d[p + ooff] | om) == ob
+                    && (min_before == 0 || prev.allows(d[p - 1]))
+                    && next.allows(d[p + 1])
+                    && prev2.allows(d[p + gap - 1])
+                    && (min_after2 == 0 || next2.allows(d[p + gap + 1]))
+                {
+                    return p;
+                };
+                scan = hs + 1;
+            };
+            d.len
+        },
+    }
+}
+/// Last newline (`0x0a`) in `d[floor..hit]`, returning `nl + 1`, or `floor` when none.
+@inline
+@overflow(wrap)
+priv fn rfind_nl_after(d: [u8], floor: u64, hit: u64) -> u64 requires floor <= hit && hit <= d.len {
+    let p: u64 = hit;
+    while p > floor {
+        p = p - 1;
+        if d[p] == 10u8 { return p + 1 };
+    };
+    floor
+}
+
+/// Minimum bytes before `inner`'s anchor byte.
+@inline
+priv fn inner_min_before(inner: InnerSkip) -> u64 {
+    match inner {
+        InnerSkip.None => 0,
+        InnerSkip.Byte { min_before, .. } => min_before,
+        InnerSkip.Pair { min_before, .. } => min_before,
+    }
+}
+
+/// Back `floor` up over at most 3 UTF-8 continuation bytes so a bounded skip never splits a
+/// valid multi-byte scalar (which would decode as ill-formed UTF-8 and corrupt `\b`/`\B`).
+@inline
+@overflow(wrap)
+priv fn align_utf8_floor(d: [u8], from: u64, floor: u64) -> u64
+    requires from <= floor && floor <= d.len
+{
+    let p: u64 = floor;
+    let steps: u64 = 0;
+    while p > from && p < d.len && (d[p] & 192u8) == 128u8 && steps < 3 {
+        p = p - 1;
+        steps = steps + 1;
+    };
+    p
+}
+
+/// Safe match-start floor derived from `inner` hit `hit` when searching from `from`.
+@inline
+@overflow(wrap)
+priv fn inner_start_floor(inner: InnerSkip, d: [u8], from: u64, hit: u64) -> u64
+    requires from <= hit && hit <= d.len
+{
+    match inner {
+        InnerSkip.None => from,
+        InnerSkip.Byte { max_before, line_bound, .. } => {
+            if !line_bound {
+                if hit > max_before && hit - max_before > from { align_utf8_floor(d, from, hit - max_before) } else { from }
+            } else {
+                rfind_nl_after(d, from, hit)
+            }
+        },
+        InnerSkip.Pair { max_before, line_bound, .. } => {
+            if !line_bound {
+                if hit > max_before && hit - max_before > from { align_utf8_floor(d, from, hit - max_before) } else { from }
+            } else {
+                rfind_nl_after(d, from, hit)
+            }
+        },
+    }
+}
+
+/// Whether `inner` is bounded or safe to use on a slice of length `rem`.
+@inline
+priv fn inner_ready(inner: InnerSkip, rem: u64) -> bool {
+    match inner {
+        InnerSkip.None => false,
+        InnerSkip.Byte { line_bound, .. } => !line_bound || rem >= 128,
+        InnerSkip.Pair { line_bound, .. } => !line_bound || rem >= 128,
+    }
+}
+
+/// Whether `inner` should take precedence over `lead` (e.g. `(?i)service` Unicode `s`/`ſ` twin).
+priv fn prefer_inner(lead: LeadSkip, inner: InnerSkip) -> bool {
+    if inner is InnerSkip.None { return false };
+    match lead {
+        LeadSkip.None => true,
+        LeadSkip.Byte3 { .. } => true,
+        LeadSkip.Fold { full, o1, o2, .. } => !full && o1 == o2,
+        LeadSkip.Exact { .. } => false,
+    }
+}
+
+/// Compress a 128-bit ASCII start-byte mask (`lo` = `0..63`, `hi` = `64..127`) into `SkipKind`.
+priv fn skip_from_ascii_mask(lo_mask: u64, hi_mask: u64) -> SkipKind {
+    let cnt: u64 = 0;
+    let b0: u8 = 0u8; let b1: u8 = 0u8; let b2: u8 = 0u8;
+    let lo: u8 = 128u8; let hi: u8 = 0u8;
+    for b: u64 in 0..128 {
+        let on: bool = if b < 64 { ((lo_mask >> b) & 1u64) != 0 } else { ((hi_mask >> (b - 64)) & 1u64) != 0 };
+        if on {
+            let bu: u8 = b.to_u8();
+            if cnt == 0 { b0 = bu; lo = bu }
+            else if cnt == 1 { b1 = bu }
+            else if cnt == 2 { b2 = bu };
+            hi = bu;
+            cnt = cnt + 1;
+        };
+    };
+    if cnt == 0 { return SkipKind.None };
+    if cnt == 1 { return SkipKind.Byte { b: b0 } };
+    if cnt == 2 { return SkipKind.Byte2 { a: b0, b: b1 } };
+    if cnt == 3 { return SkipKind.Byte3 { a: b0, b: b1, c: b2 } };
+    // Exact symmetric ASCII letter pairs `{c, c + 32}` (4 or 6 bytes -> Fold2 / Fold3).
+    if lo_mask == 0 && (cnt == 4 || cnt == 6) {
+        let up: u64 = (hi_mask >> 1) & 0x3ff_ffffu64;
+        let dn: u64 = (hi_mask >> 33) & 0x3ff_ffffu64;
+        let only_alpha: bool = (hi_mask & ~((0x3ff_ffffu64 << 1) | (0x3ff_ffffu64 << 33))) == 0;
+        if only_alpha && up == dn {
+            let fc: u64 = 0;
+            let f0: u8 = 0u8; let f1: u8 = 0u8; let f2: u8 = 0u8;
+            for k: u64 in 0..26 {
+                if ((dn >> k) & 1u64) != 0 {
+                    let ch: u8 = (97 + k).to_u8();
+                    if fc == 0 { f0 = ch } else if fc == 1 { f1 = ch } else { f2 = ch };
+                    fc = fc + 1;
+                };
+            };
+            if fc == 2 { return SkipKind.Fold2 { a: f0, b: f1 } };
+            if fc == 3 { return SkipKind.Fold3 { a: f0, b: f1, c: f2 } };
+        };
+    };
+    if hi.wrapping_sub(lo) <= 32u8 { SkipKind.Range { lo, span: hi.wrapping_sub(lo) } }
+    else { SkipKind.None }
+}
+
+/// Extract a sound ASCII leading `SkipKind` from a parsed AST (used by PikeVM).
+priv fn extract_ast_skip(parsed: Parsed) -> SkipKind {
+    let em: EdgeMask = pf_edge(parsed.parts, parsed.sets, parsed.root, true, 0);
+    if !em.ne || em.mask.wide { return SkipKind.None };
+    skip_from_ascii_mask(em.mask.lo, em.mask.hi)
+}
+/// Fast 1-byte inline check whether `v` can leave an idle state under `skip`.
+@inline
+@overflow(wrap)
+priv fn skip_hits_byte(skip: SkipKind, v: u8) -> bool {
+    match skip {
+        SkipKind.None => true,
+        SkipKind.Byte { b } => v == b,
+        SkipKind.Byte2 { a, b } => v == a || v == b,
+        SkipKind.Byte3 { a, b, c } => v == a || v == b || v == c,
+        SkipKind.Fold2 { a, b } => { let lv: u8 = v | 32u8; lv == a || lv == b },
+        SkipKind.Fold3 { a, b, c } => { let lv: u8 = v | 32u8; lv == a || lv == b || lv == c },
+        SkipKind.Range { lo, span } => (v - lo) <= span,
+    }
+}
+
+/// Earliest offset `>= from` in `d` matching `skip`, or `d.len`.
+/// Shares one `find_byte3` call site across `Byte2`/`Byte3` so ELF stays compact.
+@inline
+@overflow(wrap)
+priv fn skip_next(skip: SkipKind, d: [u8], from: u64) -> u64 requires from <= d.len {
+    match skip {
+        SkipKind.None => from,
+        SkipKind.Byte { b } => std.bytes.find_byte(d, from, d.len, b),
+        SkipKind.Byte2 { a, b } => std.bytes.find_byte3(d, from, d.len, a, b, b),
+        SkipKind.Byte3 { a, b, c } => std.bytes.find_byte3(d, from, d.len, a, b, c),
+        SkipKind.Fold2 { a, b } => skip_fold3(d, from, a, b, b),
+        SkipKind.Fold3 { a, b, c } => skip_fold3(d, from, a, b, c),
+        SkipKind.Range { lo, span } => skip_range(d, from, lo, span),
+    }
+}

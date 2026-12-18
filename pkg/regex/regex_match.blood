@@ -1,0 +1,589 @@
+/// regex.matcher: a pattern that a whole `str` matches or not, compiled to a DFA inside a
+/// const, so checking text against it is one pass over its bytes:
+///
+///     const EMAIL: regex.Matcher = regex.matcher("[^@\\s]+@[^@\\s]+\\.[a-z]{2,}", regex.ascii())?;
+///     type Email = str where EMAIL.matches(self);
+///
+/// `matches` is a `for` over the bytes, which the checker proves ends, so a refined type's law may
+/// call it and `Email(x)` is the run-time check. The pattern is the one `regex.parse` reads (see it
+/// for what compiles), and it matches the whole input: `^` is the first byte and `$` the last.
+/// `find`, `is_match` and `find_all` search inside a string instead, carrying every live start at
+/// once so no input can send them backtracking. Unlike `regex.pattern`, which splits text into
+/// pieces and takes the first alternative that matches, a matcher asks only whether some way
+/// through the pattern spells the whole input, so `a|ab` matches `ab`.
+namespace regex;
+
+/// A DFA over a pattern's classes. State 0 is dead and 1 the start: `next[state * stride + class]`
+/// is the state after one scalar of `class`, and bit `k` of `accepts[state]` says a match can end
+/// there when the next symbol is class `k`, or end of input for the bit `one << stride`. Keeping
+/// the whole mask, not one bit, is what makes `$` and `(?!X)` mean what they say: end of input and
+/// the scalar outside `X` are different questions, and a search asks one of them per position.
+/// `alphabet` maps a scalar to its class, as for `reader`.
+///
+/// `fwd` and `un` restate that table for scanning raw bytes: one `u32` per state and class, with
+/// the next state already shifted into its row, so a step is one array load. `fwd` starts where
+/// the pattern does, `un` may start a match at any symbol, and `fast` says the tables were built.
+struct Matcher {
+    priv stride: u64,
+    priv next: buf<u16>,
+    priv accepts: buf<u64>,
+    priv inv: buf<u64>,
+    priv alphabet: Alphabet,
+    /// The pattern starts with `^`, so a search may only try the first byte.
+    anchored: bool,
+    priv fwd: Dfa,
+    priv un: Dfa,
+    fast: bool,
+    /// What a search from every position may jump over while idle in start state(s).
+    priv skip: SkipKind,
+    priv lead: LeadSkip,
+    priv lead_lit: str,
+    priv inner: InnerSkip,
+    /// Multi-literal SIMD prefilter (`SlimTeddy` / `FatTeddy`) for `2..=64` non-empty literals.
+    priv teddy: Option<Teddy>,
+    priv teddy_full: bool,
+    /// Whole-buffer required-byte prefilter derived from the parsed AST.
+    prefilter: Prefilter,
+    /// Class bitmask of `\w` when the pattern uses `\b`/`\B`, or `0` otherwise.
+    priv word_mask: u64,
+    /// Anchored start state when preceded by a word scalar (`2` if distinct from state `1`).
+    priv word_start: u64,
+    /// Compact PikeVM bytecode (shares `alphabet`), enabling `captures` on every `Matcher`.
+    priv prog: PikeProg,
+    /// Route `matches` / `is_match` / `find` / `find_all` through `prog` (lazy, multiline, mixed anchor).
+    priv use_pike: bool,
+    /// Whole-word (`-w`) wrapper active: invalid UTF-8 adjacent to a match disqualifies the boundary.
+    priv wrap_word: bool = false,
+}
+
+/// The bytes that leave an unanchored search's idle start state(s): 1..3 exact ASCII bytes,
+/// 2..3 ASCII case-folded letter pairs, or a contiguous ASCII range of at most 32.
+priv copy enum SkipKind {
+    None,
+    Byte { b: u8 },
+    Byte2 { a: u8, b: u8 },
+    Byte3 { a: u8, b: u8, c: u8 },
+    Fold2 { a: u8, b: u8 },
+    Fold3 { a: u8, b: u8, c: u8 },
+    Range { lo: u8, span: u8 },
+}
+
+/// One row per state of `1 << shift` entries: `trans[state << shift | class]`. The state part of
+/// an entry is already scaled, so a scan reads `trans[(state & STATE_MASK) + class]` and its top
+/// bits say what the arrival state accepts. Empty when the table would be too big.
+priv struct Dfa {
+    trans: buf<u32>,
+    accepts: buf<u64>,
+    inv: buf<u64>,
+    shift: u8,
+}
+
+/// An entry's arrival state accepts for some next symbol.
+priv const MATCH_BIT: u32 = 1u32 << 31u32;
+
+/// An entry's arrival state accepts whatever comes next, end of input included, so a scan stops
+/// without reading another symbol.
+priv const PURE_MATCH_BIT: u32 = 1u32 << 30u32;
+
+/// The state part of a flat transition entry: both tag bits cleared.
+priv const STATE_MASK: u32 = 0x3fff_ffffu32;
+
+/// The most states a matcher may have; a pattern that needs more is refused.
+priv const MATCH_STATES: u64 = 1024;
+
+/// The most entries one flat table may hold: a megabyte of states and classes.
+priv const FLAT_ENTRIES: u64 = 262144;
+
+/// A table that was not built.
+priv fn match_no_dfa() -> Dfa {
+    Dfa { trans: std.buf.new<u32>(), accepts: std.buf.new<u64>(), inv: std.buf.new<u64>(), shift: 0u8 }
+}
+
+/// Whether `m` routes matching directly through linear-time `Pike` rather than an eager DFA.
+fn Matcher.uses_pike(m: Matcher) -> bool { m.use_pike }
+
+/// Parse `text` against the pinned `u` and compile it to a DFA, or refuse it with the bytes that
+/// made it impossible.
+fn matcher(text: str, u: Unicode) -> Matcher fails { Refused } { matcher_from_parsed(parse(text, u)?, WB_NONE, false, BudgetMode.ConstBounded)? }
+
+/// Parse `text` against the builtin pinned UCD 16.0.0 tables and compile it to a DFA.
+/// Supports inline `(?-u)` / `(?u)` / `(?s)` flags; refuses unsupported syntax or unknown properties.
+fn matcher_unicode(text: str) -> Matcher fails { Refused } { matcher_from_parsed(parse_unicode(text)?, WB_NONE, false, BudgetMode.ConstBounded)? }
+
+/// Compile an already-parsed `Parsed` tree to a `Matcher` without re-parsing.
+fn compile_matcher(parsed: Parsed) -> Matcher fails { Refused } { matcher_from_parsed(parsed, WB_NONE, false, BudgetMode.ConstBounded)? }
+
+/// Compile an already-parsed `Parsed` tree for runtime search, falling back automatically to
+/// linear-time `Pike` whenever eager DFA construction exceeds `1024` states or compile work budget.
+fn compile_matcher_runtime(parsed: Parsed) -> Matcher fails { Refused } {
+    matcher_from_parsed(parsed, WB_NONE, false, BudgetMode.Runtime)?
+}
+
+/// Compile `text` (builtin UCD 16.0.0, or ASCII under top-level `(?-u)`) with whole-word
+/// boundaries `(?<!\w)(?:...)(?!\w)`, matching `ripgrep -w` and `bgrep -w`.
+fn compile_word(text: str) -> Matcher fails { Refused } {
+    let parsed: Parsed = parse_unicode(text)?;
+    let ws: Set = if parsed.word_unicode { Set { ranges: regex.ucd.word_ranges() } } else { pat_ascii_word() };
+    word_matcher(move parsed, move ws, BudgetMode.ConstBounded)?
+}
+
+/// Runtime whole-word compiler falling back automatically to linear-time `Pike` on DFA state blowup.
+fn compile_word_runtime(text: str) -> Matcher fails { Refused } {
+    let parsed: Parsed = parse_runtime(text)?;
+    let ws: Set = if parsed.word_unicode { Set { ranges: regex.ucd.word_ranges() } } else { pat_ascii_word() };
+    word_matcher(move parsed, move ws, BudgetMode.Runtime)?
+}
+
+/// Compile `text` against pinned `u` with whole-word boundaries `(?<!\w)(?:...)(?!\w)`.
+fn matcher_word(text: str, u: Unicode) -> Matcher fails { Refused } {
+    let parsed: Parsed = parse(text, u)?;
+    let ws: Set = if parsed.word_unicode { let p: Parser = pat_parser("", false); pat_word(mut p, u) } else { pat_ascii_word() };
+    word_matcher(move parsed, move ws, BudgetMode.ConstBounded)?
+}
+
+priv fn word_matcher(move parsed: Parsed, move ws: Set, budget: BudgetMode) -> Matcher fails { Refused } {
+    if ws.ranges.len() == 0 { fail Refused { from: 0, to: parsed.text_len, why: "the pinned Unicode rows name no scalar for this class" } };
+    let wid: u64 = parsed.sets.len();
+    for i: u64 in 0..parsed.sets.len() { if pat_set_eq(parsed.sets.get(i), ws) { wid = i; break } };
+    if wid == parsed.sets.len() { parsed.sets.push(move ws) };
+    let max_atoms: u64 = if budget is BudgetMode.Runtime { 16384 } else { PAT_ATOMS };
+    if parsed.sets.len() > max_atoms { fail Refused { from: 0, to: parsed.text_len, why: "a pattern may name at most 512 distinct atoms" } };
+    matcher_from_parsed(parsed, wid, true, budget)?
+}
+
+/// Whether `c` is a Unicode 16.0.0 Perl word scalar (`\w` in default Unicode mode).
+fn is_word_scalar(c: u32) -> bool { regex.ucd.is_word(c) }
+
+priv fn matcher_from_parsed(parsed: Parsed, extra_wb: u64, wrap_word: bool, budget: BudgetMode) -> Matcher fails { Refused } {
+    let tlen: u64 = parsed.text_len;
+    let pike_cap: u64 = if budget is BudgetMode.Runtime { PIKE_RUNTIME_MAX_OPS } else { PIKE_MAX_OPS };
+    let plan: PrefilterPlan = extract_prefilter_plan(parsed);
+    let prefilter: Prefilter = plan.pf;
+    let tex: TeddyExtract = extract_teddy(parsed, wrap_word);
+    let teddy_full: bool = tex.full;
+    if parsed.raw_bytes {
+        let wrap_uni: bool = if wrap_word {
+            let ws: Set = parsed.sets.get(extra_wb);
+            ws.ranges.len() > 0 && ws.ranges.get(ws.ranges.len() - 1).hi > 128
+        } else {
+            false
+        };
+        let prog: PikeProg = pike_compile_raw_prog(parsed, wrap_word, wrap_uni, plan.inner, move tex.teddy, teddy_full, pike_cap)?;
+        let dummy_pieces: buf<Piece> = std.buf.one<Piece>(Piece { lo: 0, hi: PAT_SCALARS, class: 0 });
+        return Matcher {
+            stride: 1, next: std.buf.new<u16>(), accepts: std.buf.new<u64>(), inv: std.buf.new<u64>(),
+            alphabet: pat_alphabet(dummy_pieces), anchored: parsed.anchored, fwd: match_no_dfa(), un: match_no_dfa(),
+            fast: false, skip: SkipKind.None, lead: LeadSkip.None, lead_lit: "",
+            inner: InnerSkip.None, teddy: Option.None {}, teddy_full: false, prefilter,
+            word_mask: 0, word_start: 1, prog: move prog, use_pike: true, wrap_word,
+        };
+    };
+    let wb: u64 = pat_wb_set(parsed.parts);
+    let mixed_wb: bool = false;
+    if wb == WB_MIXED || (wrap_word && wb != WB_NONE && wb != extra_wb) {
+        if budget is BudgetMode.Runtime {
+            mixed_wb = true;
+        } else {
+            fail Refused { from: 0, to: tlen, why: "mixing Unicode and ASCII word boundaries in one pattern is refused" };
+        };
+    };
+    if wrap_word { wb = extra_wb };
+    let over_nfa: bool = (budget is BudgetMode.Runtime) && pat_node_cost(parsed.parts, parsed.root) > MAX_NODES;
+    let use_pike: bool = parsed.mixed_anchor || parsed.has_multiline || parsed.has_lazy || mixed_wb || over_nfa;
+    let words: u64 = pat_sig_words(parsed.sets.len());
+    let sig: buf<u64> = std.buf.filled<u64>(words, 0);
+    let pieces: buf<Piece> = pat_compact(pat_partition(parsed.sets, mut sig, words), mut sig, words);
+    let count: u64 = sig.len() / words;
+    if count + 1 > PAT_CLASSES { fail Refused { from: 0, to: tlen, why: "the pattern names more classes than one mask holds" } };
+    let masks: buf<u64> = pat_masks(sig, words, parsed.sets.len());
+    let word_mask: u64 = if wb == WB_NONE || wb == WB_MIXED { 0 } else { masks.get(wb) };
+    let lex_base: LeadExtract = if !parsed.anchored { extract_lead(parsed, wrap_word) } else { LeadExtract { lead: LeadSkip.None, lit: "" } };
+    if use_pike {
+        let prog: PikeProg = pike_compile_prog_with_cap(parsed, masks, count, word_mask, wrap_word, plan.inner, move tex.teddy, teddy_full, pike_cap)?;
+        let alphabet: Alphabet = pat_alphabet(pieces);
+        return Matcher {
+            stride: count, next: std.buf.new<u16>(), accepts: std.buf.new<u64>(), inv: std.buf.new<u64>(),
+            alphabet, anchored: parsed.anchored, fwd: match_no_dfa(), un: match_no_dfa(),
+            fast: false, skip: SkipKind.None, lead: LeadSkip.None, lead_lit: "",
+            inner: InnerSkip.None, teddy: Option.None {}, teddy_full: false, prefilter,
+            word_mask, word_start: 1, prog: move prog, use_pike: true, wrap_word,
+        };
+    };
+    let teddy_opt: Option<Teddy> = move tex.teddy;
+    let prog: PikeProg = pike_compile_prog_with_cap(parsed, masks, count, word_mask, wrap_word, plan.inner, Option.None {}, false, pike_cap)?;
+    let all: u64 = if count + 1 >= 64 { std.u64.MAX } else { (1 << (count + 1)) - 1 };
+    let n: Nfa = nfa();
+    let end: u64 = accept(mut n);
+    let lanes: LanePair = if word_mask == 0 {
+        let s: u64 = pat_lower(mut n, parsed.parts, parsed.root, masks, 1 << count, all, end);
+        LanePair { nw: s, w: s }
+    } else if wrap_word {
+        let end_nw: u64 = ahead(mut n, all ^ word_mask, end);
+        let inner: LanePair = pat_lower_wb(mut n, parsed.parts, parsed.root, masks, word_mask, 1 << count, all, LanePair { nw: end_nw, w: end_nw });
+        LanePair { nw: inner.nw, w: ahead(mut n, 0, end) }
+    } else {
+        pat_lower_wb(mut n, parsed.parts, parsed.root, masks, word_mask, 1 << count, all, LanePair { nw: end, w: end })
+    };
+    let why: str = node_over(n);
+    if why.len > 0 {
+        if budget is BudgetMode.Runtime {
+            let pike_prog: PikeProg = pike_compile_prog_with_cap(parsed, masks, count, word_mask, wrap_word, plan.inner, move teddy_opt, teddy_full, pike_cap)?;
+            return Matcher {
+                stride: count, next: std.buf.new<u16>(), accepts: std.buf.new<u64>(), inv: std.buf.new<u64>(),
+                alphabet: pat_alphabet(pieces), anchored: parsed.anchored, fwd: match_no_dfa(), un: match_no_dfa(),
+                fast: false, skip: SkipKind.None, lead: LeadSkip.None, lead_lit: "",
+                inner: InnerSkip.None, teddy: Option.None {}, teddy_full: false, prefilter,
+                word_mask, word_start: 1, prog: move pike_prog, use_pike: true, wrap_word,
+            };
+        };
+        fail Refused { from: 0, to: tlen, why }
+    };
+    let full: bool = false; let settled: bool = false; let blow: bool = false;
+    let m: Matcher = match_dfa(n, lanes.nw, lanes.w, count + 1, mut full, mut settled, mut blow);
+    if !settled { fail Refused { from: 0, to: tlen, why: "the pattern's assertions do not settle" } };
+    if (blow || full) && teddy_full && (teddy_opt is Option.Some) {
+        let alphabet: Alphabet = pat_alphabet(pieces);
+        return Matcher {
+            stride: count, next: std.buf.new<u16>(), accepts: std.buf.new<u64>(), inv: std.buf.new<u64>(),
+            alphabet, anchored: false, fwd: match_no_dfa(), un: match_no_dfa(),
+            fast: false, skip: SkipKind.None, lead: LeadSkip.None, lead_lit: "",
+            inner: InnerSkip.None, teddy: move teddy_opt, teddy_full: true, prefilter,
+            word_mask, word_start: 1, prog: move prog, use_pike: false, wrap_word,
+        };
+    };
+    if (blow || full) && (budget is BudgetMode.Runtime) {
+        let pike_prog: PikeProg = pike_compile_prog_with_cap(parsed, masks, count, word_mask, wrap_word, plan.inner, move teddy_opt, teddy_full, pike_cap)?;
+        return Matcher {
+            stride: count, next: std.buf.new<u16>(), accepts: std.buf.new<u64>(), inv: std.buf.new<u64>(),
+            alphabet: pat_alphabet(pieces), anchored: parsed.anchored, fwd: match_no_dfa(), un: match_no_dfa(),
+            fast: false, skip: SkipKind.None, lead: LeadSkip.None, lead_lit: "",
+            inner: InnerSkip.None, teddy: Option.None {}, teddy_full: false, prefilter,
+            word_mask, word_start: 1, prog: move pike_prog, use_pike: true, wrap_word,
+        };
+    };
+    if blow { fail Refused { from: 0, to: tlen, why: "the pattern asks for more compile work than the budget allows" } };
+    if full { fail Refused { from: 0, to: tlen, why: "the pattern needs more than 1024 DFA states" } };
+    let alphabet: Alphabet = pat_alphabet(pieces);
+    let word_start: u64 = if lanes.w != lanes.nw { 2 } else { 1 };
+    // A flat scan answers every byte at or above 128 from the one wide cell, so `fast` is true
+    // only for a single wide class; Unicode page-map patterns still build flat `fwd`/`un` tables.
+    let classes: u64 = count + 1;
+    let has_flat: bool = true;
+    let fwd: Dfa = match_flat(m, classes, mut has_flat);
+    let un: Dfa = if has_flat { match_unanchored(mut n, lanes.nw, lanes.w, word_mask, all, classes, mut has_flat) } else { match_no_dfa() };
+    let fast: bool = has_flat && alphabet.pages.len() == 0 && alphabet.cells.len() == 1;
+    let can_skip: bool = has_flat && !parsed.anchored && un.accepts.len() > 1 && un.accepts.get(1) == 0 && (word_mask == 0 || un.accepts.len() <= 2 || un.accepts.get(2) == 0);
+    let skip: SkipKind = if can_skip { match_skip(un, alphabet, pieces, word_mask != 0) } else { SkipKind.None };
+    let lead: LeadSkip = if can_skip { lex_base.lead } else { LeadSkip.None };
+    let lead_lit: str = if can_skip { move lex_base.lit } else { "" };
+    let inner: InnerSkip = if can_skip && prefer_inner(lead, plan.inner) { plan.inner } else { InnerSkip.None };
+    Matcher { stride: m.stride, next: m.next, accepts: m.accepts, inv: m.inv, alphabet, anchored: parsed.anchored, fwd, un, fast, skip, lead, lead_lit: move lead_lit, inner, teddy: move teddy_opt, teddy_full, prefilter, word_mask, word_start, prog: move prog, use_pike: false, wrap_word }
+}
+
+/// The pattern's own table flattened for a scan; `fast` stays false when it would be too big.
+priv fn match_flat(m: Matcher, classes: u64, mut fast: bool) -> Dfa {
+    let eof: u64 = classes - 1;
+    let all: u64 = if eof + 1 >= 64 { std.u64.MAX } else { (1u64 << (eof + 1)) - 1 };
+    let states: u64 = m.accepts.len();
+    let shift: u8 = 0u8;
+    let row: u64 = 1;
+    while row < eof { row = row * 2; shift = shift + 1u8 };
+    if states == 0 || states > MATCH_STATES || states * row > FLAT_ENTRIES {
+        fast = false;
+        return match_no_dfa();
+    };
+    let cap: u64 = 1; while cap < states * row { cap = cap * 2 };
+    let trans: buf<u32> = std.buf.filled<u32>(cap, 0u32);
+    for s: u64 in 0..states {
+        for k: u64 in 0..eof {
+            let to: u64 = m.next.get(s * m.stride + k).to_u64();
+            if to != 0 {
+                let acc: u64 = m.accepts.get(to);
+                let e: u32 = (to << shift.to_u64()).to_u32();
+                if acc != 0 {
+                    e = e | MATCH_BIT;
+                    if (acc & all) == all && inv_allows(m.inv, to) { e = e | PURE_MATCH_BIT };
+                };
+                trans.set(s * row + k, e);
+            };
+        };
+    };
+    let acap: u64 = 2; while acap < states { acap = acap * 2 };
+    let accepts: buf<u64> = std.buf.filled<u64>(acap, 0u64);
+    for s: u64 in 0..states { accepts.set(s, m.accepts.get(s)) };
+    fast = true;
+    Dfa { trans, accepts, inv: m.inv.clone(), shift }
+}
+
+/// The table that may begin a match at any symbol: one node stays ready for it while another
+/// tries it here, so no scan needs to restart from every position. Empty when it does not fit.
+///
+/// Invariant (relied on by `str_un_window`): `match_dfa` interns raw, unclosed NFA target sets
+/// (no epsilon-closure interning and no DFA minimization), and `root0`/`root1` are allocated
+/// strictly after every pattern node. Thus state `1` (`[root0]`) and state `2` (`[root1]` when
+/// `word_mask != 0`) are entered *iff* no pattern `Node.Take` fired on the consumed scalar, so
+/// optional and Kleene-star prefixes (`P*Q`, `P?Q`) are never absorbed into the idle state.
+priv fn match_unanchored(mut n: Nfa, start0: u64, start1: u64, word_mask: u64, all: u64, classes: u64, mut fast: bool) -> Dfa {
+    if !fast {
+        return match_no_dfa();
+    };
+    let need: u64 = if word_mask == 0 { 2 } else { 5 };
+    if n.nodes.len() + need > MAX_NODES {
+        fast = false;
+        return match_no_dfa();
+    };
+    let root0: u64 = 0;
+    let root1: u64 = 0;
+    if word_mask == 0 {
+        let loop_id: u64 = add(mut n, Node.Take { mask: all, to: 0 });
+        root0 = add(mut n, Node.Fork { first: start0, second: loop_id });
+        root1 = root0;
+        if !n.over { n.nodes.set(loop_id, Node.Take { mask: all, to: root0 }) };
+    } else {
+        let loop_w: u64 = add(mut n, Node.Take { mask: word_mask, to: 0 });
+        let loop_nw: u64 = add(mut n, Node.Take { mask: all ^ word_mask, to: 0 });
+        let loop_both: u64 = add(mut n, Node.Fork { first: loop_w, second: loop_nw });
+        root0 = add(mut n, Node.Fork { first: start0, second: loop_both });
+        root1 = add(mut n, Node.Fork { first: start1, second: loop_both });
+        if !n.over {
+            n.nodes.set(loop_w, Node.Take { mask: word_mask, to: root1 });
+            n.nodes.set(loop_nw, Node.Take { mask: all ^ word_mask, to: root0 });
+        };
+    };
+    let full: bool = false;
+    let settled: bool = false;
+    let blown: bool = false;
+    let m: Matcher = match_dfa(n, root0, root1, classes, mut full, mut settled, mut blown);
+    if full || !settled || blown {
+        fast = false;
+        return match_no_dfa();
+    };
+    let ok: bool = false;
+    let dfa: Dfa = match_flat(m, classes, mut ok);
+    if ok {
+        dfa
+    } else {
+        fast = false;
+        match_no_dfa()
+    }
+}
+
+/// Whether `m` carries flat power-of-two byte DFA tables for fast `is_match`/`find` scanning.
+@inline
+fn Matcher.has_flat_dfa(m: Matcher) -> bool {
+    m.fwd.trans.len() > 0 && (m.anchored || m.un.trans.len() > 0)
+}
+
+/// Whether `m` compiled a portable SIMD `Teddy` multi-literal prefilter (`2..=64` literals).
+fn Matcher.has_teddy(m: Matcher) -> bool {
+    (m.teddy is Option.Some) || (m.prog.teddy is Option.Some)
+}
+
+/// Whether `m` is a pure multi-literal alternation served directly by `Teddy`.
+fn Matcher.teddy_is_full(m: Matcher) -> bool {
+    m.teddy_full || m.prog.teddy_full
+}
+
+
+/// ASCII bytes that leave idle start state(s) (`1`, and `2` when `has_wb`) when no non-ASCII
+/// scalar (`>= 128`) can leave them and idle states never accept.
+priv fn match_skip(t: Dfa, alphabet: Alphabet, pieces: buf<Piece>, has_wb: bool) -> SkipKind {
+    if t.accepts.get(1) != 0 { return SkipKind.None };
+    let two: bool = has_wb && t.accepts.len() > 2;
+    if two && t.accepts.get(2) != 0 { return SkipKind.None };
+    let r1: u32 = 1u32 << t.shift.to_u32();
+    let r2: u32 = if two { 2u32 << t.shift.to_u32() } else { r1 };
+    for i: u64 in 0..pieces.len() {
+        let pc: Piece = pieces.get(i);
+        if pc.hi > 128 {
+            let e1: u32 = t.trans.get(r1.to_u64() + pc.class);
+            if e1 != r1 && (!two || e1 != r2) { return SkipKind.None };
+            if two {
+                let e2: u32 = t.trans.get(r2.to_u64() + pc.class);
+                if e2 != r1 && e2 != r2 { return SkipKind.None };
+            };
+        };
+    };
+    let lo_mask: u64 = 0;
+    let hi_mask: u64 = 0;
+    for b: u64 in 0..128 {
+        let cls: u64 = alphabet.ascii[b].to_u64();
+        let e1: u32 = t.trans.get(r1.to_u64() + cls);
+        let leaves: bool = e1 != r1 && (!two || e1 != r2);
+        if !leaves && two {
+            let e2: u32 = t.trans.get(r2.to_u64() + cls);
+            leaves = e2 != r1 && e2 != r2;
+        };
+        if leaves {
+            if b < 64 { lo_mask = lo_mask | (1u64 << b) } else { hi_mask = hi_mask | (1u64 << (b - 64)) };
+        };
+    };
+    skip_from_ascii_mask(lo_mask, hi_mask)
+}
+
+/// The subset construction over `classes` classes, the last of them end of input. A state is the
+/// sorted set of NFA nodes waiting for the next scalar. Stops, setting `full`, once past
+/// `MATCH_STATES` states; `settled` reports whether the assertion closure converged.
+priv fn match_dfa(n: Nfa, root: u64, root1: u64, classes: u64, mut full: bool, mut settled: bool, mut blow: bool) -> Matcher {
+    let eof: u64 = classes - 1;
+    let states: buf<buf<u64>> = std.buf.one<buf<u64>>(std.buf.new<u64>());
+    states.push(std.buf.one<u64>(root));
+    if root1 != root { states.push(std.buf.one<u64>(root1)) };
+    let seen: buf<u64> = numbers(n.nodes.len(), 0);
+    let queued: buf<u64> = numbers(n.nodes.len(), 0);
+    let next: buf<u16> = std.buf.new<u16>();
+    let index: buf<u64> = std.buf.filled<u64>(2048, 0);
+    index_seed(states, mut index);
+    let spent: u64 = 0;
+    for _k: u64 in 0..eof { next.push(0) };
+    let gen: u64 = 0;
+    let s: u64 = 1;
+    blow = false;
+    while s < states.len() && states.len() <= MATCH_STATES && !blow {
+        for k: u64 in 0..eof {
+            gen = gen + 1;
+            let out: buf<u64> = std.buf.new<u64>();
+            spent = spent + match_reach(n, states.get(s), k, mut out, mut seen, mut queued, gen);
+            if spent > COMPILE_WORK_BUDGET { blow = true; break };
+            next.push(intern(mut states, mut index, match_sorted(out)).to_u16());
+        };
+        s = s + 1;
+    };
+    full = s < states.len();
+    let reach_inv: buf<u8> = std.buf.new<u8>();
+    let reach: buf<u64> = node_accepts(n, mut reach_inv, mut settled);
+    let accepts: buf<u64> = std.buf.new<u64>();
+    let nwords: u64 = (states.len() + 63) >> 6;
+    let inv: buf<u64> = std.buf.filled<u64>(nwords, 0u64);
+    for st: u64 in 0..states.len() {
+        let bits: u64 = 0;
+        let ok_inv: bool = false;
+        let set: buf<u64> = states.get(st);
+        for i: u64 in 0..set.len() {
+            let nid: u64 = set.get(i);
+            bits = bits | reach.get(nid);
+            if reach_inv.get(nid) != 0u8 { ok_inv = true };
+        };
+        accepts.push(bits);
+        if ok_inv {
+            let w: u64 = st >> 6;
+            inv.set(w, inv.get(w) | (1u64 << (st & 63)));
+        };
+    };
+    Matcher { stride: eof, next, accepts, inv, alphabet: Alphabet { ascii: [0u8; 128], pages: std.buf.new<u16>(), cells: std.buf.new<u8>() }, anchored: false, fwd: match_no_dfa(), un: match_no_dfa(), fast: false, skip: SkipKind.None, lead: LeadSkip.None, lead_lit: "", inner: InnerSkip.None, teddy: Option.None {}, teddy_full: false, prefilter: Prefilter.None, word_mask: 0, word_start: 1, prog: empty_pike_prog(), use_pike: false }
+}
+
+/// How many sweeps the assertion closure gets: a path of `Ahead`/`Fork` edges settles in one pass
+/// per nesting of a repeat, and repeats only nest through groups, which `PAT_DEPTH` bounds.
+priv const PAT_SETTLE: u64 = 4 * PAT_DEPTH;
+
+/// For each NFA node, the classes under which a match ends here without consuming another symbol:
+/// `Match` allows any, a `Fork` either side, a `Take` none, and an `Ahead` exactly the classes its
+/// mask names. So `$` names end of input alone and `(?!X)` the scalars outside `X`, and a search
+/// still decides at the real next symbol. A cycle can only narrow a path, so sweeping to the least
+/// fixpoint gives the exact mask; `settled` says whether it converged within `PAT_SETTLE` sweeps.
+priv fn node_accepts(n: Nfa, mut inv_out: buf<u8>, mut settled: bool) -> buf<u64> {
+    let nodes: u64 = n.nodes.len();
+    let mask: buf<u64> = numbers(nodes, 0);
+    inv_out = std.buf.filled<u8>(nodes, 0u8);
+    settled = false;
+    for _round: u64 in 0..PAT_SETTLE {
+        let changed: bool = false;
+        for pc: u64 in 0..nodes {
+            let v: u64 = 0;
+            let iv: u8 = 0u8;
+            match n.nodes.get(pc) {
+                Node.Match => { v = std.u64.MAX; iv = 1u8 },
+                Node.Fork { first, second } => {
+                    v = mask.get(first) | mask.get(second);
+                    iv = inv_out.get(first) | inv_out.get(second);
+                },
+                Node.Ahead { mask: bits, to, inv } => {
+                    v = bits & mask.get(to);
+                    iv = if inv { inv_out.get(to) } else { 0u8 };
+                },
+                Node.Take { mask: _, to: _ } => (),
+            };
+            if v != mask.get(pc) { mask.set(pc, v); changed = true };
+            if iv != inv_out.get(pc) { inv_out.set(pc, iv); changed = true };
+        };
+        if !changed { settled = true; break };
+    };
+    mask
+}
+
+/// The nodes `threads` reach by consuming one scalar of class `k`, onto `out`. Every alternative is
+/// followed: no priority cut. The return is the nodes popped, charged to the compile budget.
+priv fn match_reach(n: Nfa, threads: buf<u64>, k: u64, mut out: buf<u64>, mut seen: buf<u64>, mut queued: buf<u64>, gen: u64) -> u64 {
+    let stack: buf<u64> = threads.clone();
+    let visits: u64 = 0;
+    while stack.len() > 0 {
+        let pc: u64 = stack.pop();
+        if seen.get(pc) != gen {
+            seen.set(pc, gen);
+            visits = visits + 1;
+            match n.nodes.get(pc) {
+                Node.Match => (),
+                Node.Fork { first, second } => { stack.push(second); stack.push(first); },
+                Node.Ahead { mask, to, inv: _ } => { if (mask >> k & 1) != 0 { stack.push(to); }; },
+                Node.Take { mask, to } => {
+                    if (mask >> k & 1) != 0 && queued.get(to) != gen {
+                        queued.set(to, gen);
+                        out.push(to);
+                    };
+                },
+            };
+        };
+    };
+    visits
+}
+
+/// `xs` in ascending order, so two orders of one set intern as one state.
+priv fn match_sorted(xs: buf<u64>) -> buf<u64> {
+    let out: buf<u64> = xs.clone();
+    for i: u64 in 1..out.len() {
+        let x: u64 = out.get(i);
+        let j: u64 = i;
+        while j > 0 && out.get(j - 1) > x {
+            out.set(j, out.get(j - 1));
+            j = j - 1;
+        };
+        out.set(j, x);
+    };
+    out
+}
+
+/// Pinned rows for ASCII alone: `A-Z` is `Lu`, `a-z` is `Ll`, `0-9` is `Nd`, tab to carriage
+/// return and space are `White_Space`, and `A-Z` fold to `a-z`. So `\s`, `\d`, `\p{L}` and `(?i:)`
+/// work over ASCII and match no other scalar; pin the UCD files for the rest.
+fn ascii() -> Unicode {
+    let folding: str = "";
+    for c: u64 in 65..91 {
+        folding.push("00");
+        folding.push(match_hex(c));
+        folding.push("; C; 00");
+        folding.push(match_hex(c + 32));
+        folding.push(";\n");
+    };
+    Unicode {
+        general: match_bytes("0030..0039 ; Nd\n0041..005A ; Lu\n0061..007A ; Ll\n"),
+        properties: match_bytes("0009..000D ; White_Space\n0020 ; White_Space\n"),
+        folding: match_bytes(folding),
+    }
+}
+
+/// The two uppercase hex digits of a byte.
+priv fn match_hex(b: u64) -> str {
+    let digits: str = "0123456789ABCDEF";
+    let out: str = "";
+    out.push(std.text.from_scalar(digits.scalar_at(b >> 4)));
+    out.push(std.text.from_scalar(digits.scalar_at(b & 15)));
+    out
+}
+
+/// The bytes of `s`.
+priv fn match_bytes(s: str) -> buf<u8> {
+    let b: buf<u8> = std.buf.filled<u8>(s.len, 0);
+    b.copy_from_str(0, s, 0, s.len);
+    b
+}

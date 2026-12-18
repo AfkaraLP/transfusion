@@ -1,0 +1,4000 @@
+/// Bounded-backtracking PCRE-compatible (`-P`) regular expression engine in pure Blood.
+///
+/// Zero `unsafe`, zero C FFI, and zero overhead on the default linear-time DFA/PikeVM path.
+/// Handles lookahead (`(?=...)`, `(?!...)`), fixed-width and bounded variable-width lookbehind
+/// (`(?<=...)`, `(?<!...)`), and backreferences (`\1`..`\9`, `\k<name>`) with `-i` Unicode/ASCII
+/// case-insensitivity, inline flags, captures, anchors, word boundaries, lazy/possessive
+/// quantifiers, and UTF-8 scalar semantics under a hard step budget shared by a whole search call.
+namespace regex;
+
+/// Raised when a backtracking `-P` search exceeds `PCRE_STEP_BUDGET` choice steps.
+copy struct MatchLimitExceeded {}
+
+/// Maximum backtracking choice steps permitted across ALL start offsets of one search call.
+///
+/// The budget is charged cumulatively by `pcre_search_into_scratch`, not reset per candidate
+/// start offset, so a ReDoS pattern that fails cheaply at every offset still aborts quickly
+/// (2,000,000 steps is <20ms) while every legitimate pattern stays far below it.
+priv const PCRE_STEP_BUDGET: u64 = 2_000_000;
+
+/// Maximum explicit `{m,n}` quantifier bound in PCRE2 (`65535`).
+priv const PCRE_MAX_REPEAT: u64 = 65_535;
+
+/// Maximum group / AST / lookaround nesting depth.
+priv const PCRE_MAX_DEPTH: u64 = 64;
+
+/// Maximum AST nodes permitted per compiled pattern.
+priv const PCRE_MAX_NODES: u64 = 16_384;
+
+/// Maximum bytecode instructions permitted per compiled pattern.
+priv const PCRE_MAX_OPS: u64 = 32_768;
+
+/// Maximum scalar width permitted for a lookbehind assertion (`(?<=...)` / `(?<!...)`).
+priv const PCRE_MAX_LOOKBEHIND: u64 = 256;
+
+/// Sentinel stored in unassigned capture and loop-guard slots.
+priv const PCRE_UNSET: u64 = std.u64.MAX;
+
+/// Sentinel target byte offset for main / lookahead runs (no fixed end target).
+priv const PCRE_NO_TARGET: u64 = std.u64.MAX;
+
+/// Lookaround assertion kind.
+priv copy enum PcreLookKind {
+    PosAhead,
+    NegAhead,
+    PosBehind,
+    NegBehind,
+}
+
+/// Zero-width anchor kind.
+priv copy enum PcreAnchor {
+    StartText,
+    StartSearch,
+    EndText,
+    EndTextOptNl,
+    StartLine,
+    EndLine,
+    StartLineCrlf,
+    EndLineCrlf,
+}
+
+/// One node of the flat PCRE AST arena.
+priv enum PcreNode {
+    Empty,
+    Sym { set: u32 },
+    Anchor { kind: PcreAnchor },
+    WordBound { set: u32, negate: bool },
+    Seq { kids: Vec<u32> },
+    Alt { kids: Vec<u32> },
+    Repeat { body: u32, min: u64, max: u64, lazy: bool, possessive: bool },
+    Capture { idx: u32, body: u32 },
+    Atomic { body: u32 },
+    Look { kind: PcreLookKind, body: u32 },
+    Backref { idx: u32, icase: bool, unicode: bool },
+    ResetStart,
+    Grapheme,
+}
+
+/// Fast scalar-set representation: 128-bit ASCII mask plus sorted disjoint wide ranges (`>= 128`).
+priv struct PcreSet {
+    ascii_lo: u64,
+    ascii_hi: u64,
+    wide: Vec<Chars>,
+}
+
+/// One top-level alternative branch of a variable-width lookbehind assertion.
+priv copy struct PcreLookArm {
+    entry: u32,
+    min_width: u16,
+    max_width: u16,
+}
+
+/// Compiled lookaround sub-program entry inside `PcreMatcher.ops`.
+priv copy struct PcreSub {
+    kind: PcreLookKind,
+    entry: u32,
+    min_width: u64,
+    max_width: u64,
+    arms_off: u32,
+    arms_len: u16,
+}
+
+/// One instruction of the bounded-backtracking PCRE VM.
+priv copy enum PcreOp {
+    Byte { b: u8 },
+    Bytes { off: u32, len: u16 },
+    Char { ch: u32 },
+    Set { id: u32 },
+    RepSet { set_id: u32, min: u32, max: u32, possessive: bool },
+    RepSetLazy { set_id: u32, min: u32, max: u32 },
+    RepBytes { off: u32, len: u16, min: u32, max: u32, possessive: bool },
+    Anchor { kind: PcreAnchor },
+    WordBound { set_id: u32, negate: bool },
+    Jump { to: u32 },
+    Split { first: u32, second: u32 },
+    Save { slot: u16 },
+    CapOpen { group: u16 },
+    CapClose { group: u16 },
+    LoopEnter { slot: u16 },
+    LoopCheck { slot: u16 },
+    AtomSave { slot: u16 },
+    AtomCut { slot: u16 },
+    Backref { group: u16, icase: bool, unicode: bool },
+    Look { sub_idx: u16 },
+    LookAheadLit { off: u32, len: u16, positive: bool },
+    LookBehindLit { off: u32, len: u16, positive: bool },
+    LookAheadSet { set_id: u32, positive: bool },
+    LookBehindSet { set_id: u32, positive: bool },
+    Grapheme,
+    MatchAtTarget,
+    Match,
+}
+
+/// Named capture alias mapping `name` to its 1-based group index (supporting `(?|(?<a>x)|(?<b>y))`).
+priv struct PcreCapAlias {
+    name: str,
+    idx: u32,
+}
+
+/// Compiled bounded-backtracking PCRE matcher supporting lookarounds and backreferences.
+struct PcreMatcher {
+    priv ops: Vec<PcreOp>,
+    priv lit_pool: Vec<u8>,
+    priv sets: Vec<PcreSet>,
+    priv subs: Vec<PcreSub>,
+    priv look_arms: Vec<PcreLookArm>,
+    priv folds: Vec<regex.ucd.Fold>,
+    priv capture_names: buf<str>,
+    priv cap_aliases: Vec<PcreCapAlias>,
+    priv captures: u64,
+    priv active_captures: u64,
+    priv loop_slots: u64,
+    priv atom_slots: u64,
+    priv lit_skip_pc: u32,
+    priv lit_skip_bytes: u64,
+    priv anchored: bool,
+    priv anchored_search: bool,
+    priv has_start_search: bool,
+    priv has_reset_start: bool,
+    priv is_linear: bool,
+    priv lit_covers_masks: bool,
+    priv plan: PcrePlan,
+}
+
+/// Reusable VM scratch buffers for zero-allocation repeated `PcreMatcher` searches.
+struct PcreScratch {
+    priv caps: Vec<u64>,
+    priv open_caps: Vec<u64>,
+    priv loops: Vec<u64>,
+    priv trail: Vec<PcreTrail>,
+    priv choices: Vec<PcreChoice>,
+    priv atoms: Vec<u32>,
+    priv look_starts: Vec<u64>,
+    priv alt_hits: Vec<u64>,
+    priv alt_buf_len: u64,
+    priv alt_buf_tag: u64,
+    priv alt_last_from: u64,
+    priv search_start: u64 = 0,
+    priv budget_hit: bool = false,
+}
+
+/// Whether the most recent search using `sc` hit `PCRE_STEP_BUDGET` (`MatchLimitExceeded`).
+fn PcreScratch.budget_exceeded(sc: PcreScratch) -> bool {
+    sc.budget_hit
+}
+
+/// Whether `parsed` contains no anchors (`^`/`$`/`\A`/`\z`), word boundaries (`\b`/`\B`),
+/// or single-symbol negative lookahead (`Part.Not`, `(?!X)`), so scanning across raw newlines
+/// in a whole buffer yields the exact same matching lines as line-by-line matching.
+fn Parsed.allows_whole_buf(parsed: Parsed) -> bool {
+    for i: u64 in 0..parsed.parts.len() {
+        match parsed.parts.get(i) {
+            .AtEnd | .AtStart | .LineStart | .LineEnd | .Not { .. } | .WordBound { .. } => return false,
+            _ => (),
+        };
+    };
+    true
+}
+
+/// Whether `parsed` contains no line/text anchors (`^`/`$`/`\A`/`\z`), negative lookahead
+/// (`Part.Not`), or `\n` (and `\r` when `crlf` is set), so `-U` matches line-by-line search.
+fn Parsed.allows_line_mode(parsed: Parsed, crlf: bool) -> bool {
+    for i: u64 in 0..parsed.parts.len() {
+        match parsed.parts.get(i) {
+            .AtEnd | .AtStart | .LineStart | .LineEnd | .Not { .. } => return false,
+            .Sym { set } => {
+                let s: Set = parsed.sets.get(set);
+                if pcre_raw_set_holds(s, 10) || (crlf && pcre_raw_set_holds(s, 13)) {
+                    return false
+                };
+            },
+            _ => (),
+        };
+    };
+    true
+}
+
+priv fn needs_pcre_skip_x(pattern: str, at: u64, x_mode: bool) -> u64 {
+    if !x_mode { return at };
+    let n: u64 = pattern.len;
+    let k: u64 = at;
+    while k < n {
+        let c: u8 = pattern.byte(k);
+        if c == '#' {
+            while k < n && pattern.byte(k) != '\n' { k += 1 };
+            if k < n { k += 1 };
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11u8 || c == 12u8 {
+            k += 1;
+        } else {
+            break
+        };
+    };
+    k
+}
+
+/// Whether a possessive quantifier (`*+`, `++`, `?+`, or `{m,n}+`) immediately follows at `at`.
+priv fn needs_pcre_possessive_after(pattern: str, at: u64, x_mode: bool) -> bool {
+    let n: u64 = pattern.len;
+    let k0: u64 = needs_pcre_skip_x(pattern, at, x_mode);
+    if k0 >= n { return false };
+    let q: u8 = pattern.byte(k0);
+    if q == '*' || q == '+' || q == '?' {
+        let k1: u64 = needs_pcre_skip_x(pattern, k0 + 1, x_mode);
+        return k1 < n && pattern.byte(k1) == '+'
+    };
+    if q == '{' {
+        let k: u64 = k0 + 1;
+        let d0: u64 = k;
+        while k < n && pattern.byte(k) >= '0' && pattern.byte(k) <= '9' { k += 1 };
+        if k == d0 { return false };
+        if k < n && pattern.byte(k) == ',' {
+            k += 1;
+            while k < n && pattern.byte(k) >= '0' && pattern.byte(k) <= '9' { k += 1 };
+        };
+        if k < n && pattern.byte(k) == '}' {
+            let k1: u64 = needs_pcre_skip_x(pattern, k + 1, x_mode);
+            return k1 < n && pattern.byte(k1) == '+'
+        };
+    };
+    false
+}
+
+/// Whether `pattern` uses PCRE-only syntax: lookahead (`(?=...)`, `(?!...)`), lookbehind
+/// (`(?<=...)`, `(?<!...)`), atomic groups (`(?>...)`), backreferences (`\1`..`\9`,
+/// `\k<name>`, `\k'name'`, `\k{name}`, `(?P=name)`), `\K`, `\Z`, or group possessive
+/// quantifiers (`(?:ab)++`), ignoring escapes, nested `[...]` character classes, `(?#...)`
+/// comments, and `(?x)` `#` comments.
+fn needs_pcre(pattern: str) -> bool {
+    needs_pcre_scan(pattern, false)
+}
+
+/// Whether `pattern` requires `PcreMatcher` when `-P` is explicitly active (either because Rust
+/// `regex-syntax` refuses it or because PCRE2 assigns different semantics, e.g. UCP `[[:...:]]`,
+/// `\v`/`\V`, `\<`/`\>`, `\p{...}`, or `[...]` set operators).
+fn pcre_only_semantics(pattern: str) -> bool {
+    needs_pcre_scan(pattern, true)
+}
+
+priv fn pcre_is_rust_brace_quant(text: str, at: u64, x_mode: bool) -> bool {
+    let k: u64 = needs_pcre_skip_x(text, at + 1, x_mode);
+    let d0: u64 = k;
+    while k < text.len && text.byte(k) >= '0' && text.byte(k) <= '9' { k += 1 };
+    if k == d0 { return false };
+    k = needs_pcre_skip_x(text, k, x_mode);
+    if k < text.len && text.byte(k) == ',' {
+        k = needs_pcre_skip_x(text, k + 1, x_mode);
+        while k < text.len && text.byte(k) >= '0' && text.byte(k) <= '9' { k += 1 };
+        k = needs_pcre_skip_x(text, k, x_mode);
+    };
+    k < text.len && text.byte(k) == '}'
+}
+
+priv fn needs_pcre_scan(pattern: str, explicit_pcre: bool) -> bool {
+    let n: u64 = pattern.len;
+    let i: u64 = 0;
+    let cls_first: Vec<bool> = Vec.new();
+    let x_mode: bool = false;
+    let x_stack: Vec<bool> = Vec.new();
+    while i < n {
+        let b: u8 = pattern.byte(i);
+        let depth: u64 = cls_first.len();
+        if depth > 0 {
+            let first: bool = cls_first[depth - 1];
+            if b == '\\' && i + 1 < n {
+                let esc: u8 = pattern.byte(i + 1);
+                if esc == 'Q' || esc == 'E' || esc == 'h' || esc == 'H' {
+                    return true
+                };
+                if explicit_pcre && (esc == 'v' || esc == 'V' || esc == '<' || esc == '>' || esc == 'p' || esc == 'P' || esc == 'w' || esc == 'W') {
+                    return true
+                };
+                i += 2;
+                cls_first[depth - 1] = false;
+                continue
+            };
+            if b == '[' && i + 1 < n {
+                if explicit_pcre { return true };
+                let nb: u8 = pattern.byte(i + 1);
+                if nb == ':' || nb == '.' || nb == '=' {
+                    let j: u64 = i + 2;
+                    while j + 1 < n && !(pattern.byte(j) == nb && pattern.byte(j + 1) == ']') {
+                        j += 1;
+                    };
+                    if j + 1 < n {
+                        i = j + 2;
+                        cls_first[depth - 1] = false;
+                        continue
+                    };
+                };
+                cls_first[depth - 1] = false;
+                i += 1;
+                if i < n && pattern.byte(i) == '^' { i += 1 };
+                cls_first.push(true);
+                continue
+            };
+            if explicit_pcre && (b == '&' || b == '-' || b == '~') && i + 1 < n && pattern.byte(i + 1) == b {
+                return true
+            };
+            if b == ']' && !first {
+                let _ = try cls_first.pop();
+                i += 1;
+                continue
+            };
+            cls_first[depth - 1] = false;
+            i += 1;
+            continue
+        };
+        if x_mode && b == '#' {
+            i += 1;
+            while i < n && pattern.byte(i) != '\n' { i += 1 };
+            if i < n { i += 1 };
+            continue
+        };
+        if b == '\\' {
+            if i + 1 < n {
+                let nb: u8 = pattern.byte(i + 1);
+                if (nb >= '1' && nb <= '9')
+                    || nb == 'K' || nb == 'Z' || nb == 'Q' || nb == 'E'
+                    || nb == 'h' || nb == 'H' || nb == 'R' || nb == 'X' || nb == 'G'
+                {
+                    return true
+                };
+                if explicit_pcre && (nb == 'v' || nb == 'V' || nb == '<' || nb == '>' || nb == 'p' || nb == 'P' || nb == 'w' || nb == 'W' || nb == 'b' || nb == 'B') {
+                    return true
+                };
+                if nb == 'k' && i + 2 < n {
+                    let d: u8 = pattern.byte(i + 2);
+                    if d == '<' || d == '\'' || d == '{' { return true };
+                };
+                i += 2;
+            } else {
+                i += 1;
+            };
+            continue
+        };
+        if b == '{' {
+            if explicit_pcre || !pcre_is_rust_brace_quant(pattern, i, x_mode) { return true };
+        };
+        if explicit_pcre && (b == '*' || b == '+' || b == '?') {
+            let k1: u64 = needs_pcre_skip_x(pattern, i + 1, x_mode);
+            if k1 < n && pattern.byte(k1) == '+' { return true };
+        };
+        if b == '[' {
+            i += 1;
+            if i < n && pattern.byte(i) == '^' { i += 1 };
+            cls_first.push(true);
+            continue
+        };
+        if b == '(' {
+            if i + 2 < n && pattern.byte(i + 1) == '?' {
+                let c2: u8 = pattern.byte(i + 2);
+                if c2 == '=' || c2 == '!' || c2 == '>' || c2 == '|' { return true };
+                if c2 == '<' && i + 3 < n {
+                    let c3: u8 = pattern.byte(i + 3);
+                    if c3 == '=' || c3 == '!' { return true };
+                };
+                if c2 == 'P' && i + 3 < n && pattern.byte(i + 3) == '=' { return true };
+                if c2 == '#' {
+                    i += 3;
+                    while i < n {
+                        let cb: u8 = pattern.byte(i);
+                        if cb == '\\' && i + 1 < n {
+                            i += 2;
+                        } else if cb == ')' {
+                            i += 1;
+                            break
+                        } else {
+                            i += 1;
+                        };
+                    };
+                    continue
+                };
+                let k: u64 = i + 2;
+                let next_x: bool = x_mode;
+                let neg_f: bool = false;
+                let valid_f: bool = true;
+                let saw_f: bool = false;
+                while k < n {
+                    let fc: u8 = pattern.byte(k);
+                    if fc == ':' || fc == ')' { break };
+                    if fc == '-' { neg_f = true; saw_f = true; }
+                    else if fc == 'x' { next_x = !neg_f; saw_f = true; }
+                    else if fc == 'i' || fc == 'm' || fc == 's' || fc == 'U' || fc == 'u' || fc == 'R' { saw_f = true; }
+                    else { valid_f = false; break };
+                    k += 1;
+                };
+                if valid_f && saw_f && k < n && pattern.byte(k) == ')' {
+                    x_mode = next_x;
+                    i = k + 1;
+                    continue
+                };
+                if valid_f && saw_f && k < n && pattern.byte(k) == ':' {
+                    x_stack.push(x_mode);
+                    x_mode = next_x;
+                    i = k + 1;
+                    continue
+                };
+            };
+            x_stack.push(x_mode);
+            i += 1;
+            continue
+        };
+        if b == ')' {
+            if (try x_stack.pop()) is .Ok(prev_x) { x_mode = prev_x };
+            if needs_pcre_possessive_after(pattern, i + 1, x_mode) { return true };
+            i += 1;
+            continue
+        };
+        i += 1;
+    };
+    false
+}
+
+/// Compile-time flags for `compile_pcre_with`.
+copy struct PcreOptions {
+    case_insensitive: bool = false,
+    multi_line: bool = false,
+    dot_all: bool = false,
+    crlf: bool = false,
+    need_captures: bool = true,
+}
+
+/// Compile `pattern` with default flags (`case_insensitive = false`, `multi_line = false`, `dot_all = false`).
+fn compile_pcre(pattern: str) -> PcreMatcher fails { Refused } {
+    compile_pcre_with(pattern, PcreOptions {})?
+}
+
+/// Compile `pattern` with explicit case-insensitivity, multiline `^`/`$`, dot-matches-newline, and CRLF flags.
+/// Whether `text[at..]` has PCRE2 `{m}`, `{m,}`, `{m,n}`, or `{,n}` quantifier syntax.
+priv fn pcre_is_brace_quant_syntax(text: str, at: u64) -> bool {
+    let k: u64 = at + 1;
+    let d0: u64 = k;
+    while k < text.len && text.byte(k) >= '0' && text.byte(k) <= '9' { k += 1 };
+    let has_min: bool = k > d0;
+    let has_comma: bool = false;
+    let has_max: bool = false;
+    if k < text.len && text.byte(k) == ',' {
+        has_comma = true;
+        k += 1;
+        let m0: u64 = k;
+        while k < text.len && text.byte(k) >= '0' && text.byte(k) <= '9' { k += 1 };
+        has_max = k > m0;
+    };
+    k < text.len && text.byte(k) == '}' && (has_min || (has_comma && has_max))
+}
+
+/// Parse a PCRE2 `{m}`, `{m,}`, `{m,n}`, or `{,n}` quantifier already checked by `pcre_is_brace_quant_syntax`.
+priv fn pcre_parse_bounds(mut p: Parser, mut min: u64, mut max: u64) fails { Refused } {
+    let from: u64 = p.at;
+    p.at += 1;
+    let low: u64 = p.at;
+    let m: u64 = pat_decimal(mut p);
+    let has_min: bool = p.at > low;
+    if has_min && m > PCRE_MAX_REPEAT {
+        fail Refused { from, to: p.at + 1, why: "number too big in {} quantifier" }
+    };
+    if pat_peek(mut p) == '}' {
+        min = m;
+        max = m;
+        p.at += 1;
+    } else {
+        p.at += 1;
+        min = if has_min { m } else { 0 };
+        max = std.u64.MAX;
+        if pat_peek(mut p) != '}' {
+            max = pat_decimal(mut p);
+            if max > PCRE_MAX_REPEAT {
+                fail Refused { from, to: p.at + 1, why: "number too big in {} quantifier" }
+            };
+        };
+        p.at += 1;
+        if max < min {
+            fail Refused { from, to: p.at, why: "a repetition bound ends before it starts" }
+        };
+    };
+}
+
+/// Skip `(?x)` whitespace/comments and empty `\Q\E` / stray `\E` markers before a quantifier.
+priv fn pcre_skip_ws_and_empty_quotes(mut p: Parser) {
+    loop {
+        pat_skip_ws(mut p);
+        if p.at + 1 < p.text.len && p.text.byte(p.at) == '\\' {
+            let nb: u8 = p.text.byte(p.at + 1);
+            if nb == 'E' {
+                p.at += 2;
+                continue
+            };
+            if nb == 'Q' && p.at + 3 < p.text.len && p.text.byte(p.at + 2) == '\\' && p.text.byte(p.at + 3) == 'E' {
+                p.at += 4;
+                continue
+            };
+            if nb == 'Q' && p.at + 2 == p.text.len {
+                p.at += 2;
+                continue
+            };
+        };
+        break
+    }
+}
+
+/// Reserve or reuse a 1-based capture slot in PCRE mode (handling `(?|...)` branch resets).
+priv fn pcre_alloc_capture(mut p: Parser, mut ast: PcreAst, open: u64, move name: str) -> u32 fails { Refused } {
+    if p.captures >= 16384 {
+        fail Refused { from: open, to: open + 1, why: "too many capture groups" }
+    };
+    let slot0: u64 = p.captures;
+    p.captures += 1;
+    let idx: u32 = p.captures.to_u32();
+    if name.len > 0 {
+        let seen_same: bool = false;
+        for i: u64 in 0..ast.cap_aliases.len() {
+            if ast.cap_aliases[i].name == name {
+                if ast.cap_aliases[i].idx != idx {
+                    fail Refused { from: open, to: p.at, why: "duplicate capture group name" }
+                };
+                seen_same = true;
+            };
+        };
+        if !seen_same {
+            ast.cap_aliases.push(PcreCapAlias { name: name.clone(), idx });
+        };
+    };
+    if slot0 < p.capture_names.len() {
+        if name.len > 0 && p.capture_names.get(slot0).len == 0 {
+            p.capture_names.set(slot0, move name);
+        };
+    } else {
+        p.capture_names.push(move name);
+    };
+    if slot0 >= ast.group_bodies.len() {
+        ast.group_bodies.push(std.u32.MAX);
+    };
+    idx
+}
+
+/// Read `name>` of `(?<name>...)` or `(?P<name>...)` in PCRE mode.
+priv fn pcre_cap_name(mut p: Parser, open: u64) -> str fails { Refused } {
+    let start: u64 = p.at;
+    while pat_peek(mut p) != '>' && pat_peek(mut p) != PAT_END { p.at += 1 };
+    if pat_peek(mut p) != '>' {
+        fail Refused { from: open, to: p.at, why: "a capture group name needs `>`" }
+    };
+    if p.at == start {
+        fail Refused { from: open, to: p.at + 1, why: "a capture group name may not be empty" }
+    };
+    let c0: u8 = p.text.byte(start);
+    if !std.text.is_ascii_alpha(c0) && c0 != '_' {
+        fail Refused { from: start, to: p.at, why: "a capture group name must match [A-Za-z_][A-Za-z0-9_]*" }
+    };
+    for i: u64 in start + 1..p.at {
+        let c: u8 = p.text.byte(i);
+        if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != '_' {
+            fail Refused { from: start, to: p.at, why: "a capture group name must match [A-Za-z_][A-Za-z0-9_]*" }
+        };
+    };
+    let name: str = p.text[start..p.at].clone();
+    p.at += 1;
+    name
+}
+
+fn compile_pcre_with(pattern: str, opts: PcreOptions) -> PcreMatcher fails { Refused } {
+    let p: Parser = pat_parser(pattern, true);
+    p.budget = BudgetMode.Runtime;
+    p.pcre_mode = true;
+    p.flags.icase = opts.case_insensitive;
+    p.flags.multiline = opts.multi_line;
+    p.flags.dotall = opts.dot_all;
+    let u: Unicode = empty_unicode();
+    let ast: PcreAst = pcre_ast_new(opts.crlf);
+    let root: u32 = pcre_parse_tree(mut p, u, mut ast)?;
+    pcre_validate_refs(p, mut ast)?;
+    if pcre_node_cost(ast, root, 0) > PCRE_MAX_OPS {
+        fail Refused { from: 0, to: p.text.len, why: "pattern exceeds the 32768 instruction budget" }
+    };
+    pcre_compile_ast(mut p, u, ast, root, opts.need_captures)?
+}
+
+/// Open group frame kind on the parser stack.
+priv copy enum PcreFrameKind {
+    Plain,
+    BranchReset { base_caps: u64, max_caps: u64 },
+    Capture { idx: u32 },
+    Atomic,
+    Look { kind: PcreLookKind },
+}
+
+/// One open group frame during iterative parsing.
+priv struct PcreFrame {
+    alts: Vec<Vec<u32>>,
+    outer: Flags,
+    open: u64,
+    kind: PcreFrameKind,
+}
+
+/// Deferred backreference check resolved after all capture groups are parsed.
+priv struct PcreRefCheck {
+    node: u32,
+    idx: u32,
+    name: str,
+    from: u64,
+    to: u64,
+}
+
+/// Flat AST builder state paired with `Parser`.
+priv struct PcreAst {
+    nodes: Vec<PcreNode>,
+    refs: Vec<PcreRefCheck>,
+    cap_aliases: Vec<PcreCapAlias>,
+    group_bodies: Vec<u32>,
+    look_top_alts: Vec<u32>,
+    has_icase_u_backref: bool,
+    has_reset_start: bool,
+    has_start_search: bool,
+    crlf: bool,
+}
+
+priv fn pcre_ast_new(crlf: bool) -> PcreAst {
+    PcreAst {
+        nodes: Vec.new(),
+        refs: Vec.new(),
+        cap_aliases: Vec.new(),
+        group_bodies: Vec.new(),
+        look_top_alts: Vec.new(),
+        has_icase_u_backref: false,
+        has_reset_start: false,
+        has_start_search: false,
+        crlf,
+    }
+}
+
+priv fn pcre_is_look_top_alt(ast: PcreAst, node_id: u32) -> bool {
+    for i: u64 in 0..ast.look_top_alts.len() {
+        if ast.look_top_alts[i] == node_id { return true };
+    };
+    false
+}
+
+priv fn pcre_add_node(mut ast: PcreAst, move node: PcreNode, at: u64) -> u32 fails { Refused } {
+    let id: u64 = ast.nodes.len();
+    if id >= PCRE_MAX_NODES {
+        fail Refused { from: at, to: at, why: "pattern exceeds the 16384 AST node budget" }
+    };
+    ast.nodes.push(move node);
+    id.to_u32()
+}
+
+priv fn pcre_frame_new(open: u64, outer: Flags, kind: PcreFrameKind) -> PcreFrame {
+    let alts: Vec<Vec<u32>> = Vec.new();
+    alts.push(Vec.new());
+    PcreFrame { alts, outer, open, kind }
+}
+
+priv fn pcre_push_item(mut frame: PcreFrame, item: u32) {
+    let last: u64 = frame.alts.len() - 1;
+    frame.alts[last].push(item);
+}
+
+priv fn pcre_frame_finish(mut ast: PcreAst, move frame: PcreFrame, at: u64) -> u32 fails { Refused } {
+    let alts: Vec<Vec<u32>> = move frame.alts;
+    let pending: Vec<Vec<u32>> = Vec.with_capacity(alts.len());
+    while alts.len() > 0 {
+        let alt: Vec<u32> = try { alts.pop()? } catch { std.NotFound => break };
+        pending.push(move alt);
+    };
+    let choices: Vec<u32> = Vec.with_capacity(pending.len());
+    while pending.len() > 0 {
+        let alt: Vec<u32> = try { pending.pop()? } catch { std.NotFound => break };
+        if alt.len() == 0 {
+            choices.push(pcre_add_node(mut ast, PcreNode.Empty, at)?);
+        } else if alt.len() == 1 {
+            choices.push(alt[0]);
+        } else {
+            choices.push(pcre_add_node(mut ast, PcreNode.Seq { kids: move alt }, at)?);
+        };
+    };
+    if choices.len() == 1 {
+        choices[0]
+    } else {
+        pcre_add_node(mut ast, PcreNode.Alt { kids: move choices }, at)?
+    }
+}
+
+/// Iteratively parse the full PCRE pattern into `ast`, enforcing `PCRE_MAX_DEPTH`.
+priv fn pcre_parse_tree(mut p: Parser, u: Unicode, mut ast: PcreAst) -> u32 fails { Refused } {
+    let stack: Vec<PcreFrame> = Vec.new();
+    let frame: PcreFrame = pcre_frame_new(0, p.flags, .Plain);
+    loop {
+        pat_skip_ws(mut p);
+        let b: u8 = pat_peek(mut p);
+        if b == PAT_END {
+            if stack.len() > 0 {
+                fail Refused { from: frame.open, to: p.at, why: "a group needs `)`" }
+            };
+            return pcre_frame_finish(mut ast, move frame, p.at)?
+        } else if b == '|' {
+            p.at += 1;
+            if frame.kind is .BranchReset { base_caps, max_caps } {
+                let next_max: u64 = if p.captures > max_caps { p.captures } else { max_caps };
+                p.captures = base_caps;
+                frame.kind = .BranchReset { base_caps, max_caps: next_max };
+            };
+            frame.alts.push(Vec.new());
+            continue
+        } else if b == '(' {
+            pcre_open_group(mut p, mut stack, mut frame, mut ast)?;
+            continue
+        } else if b == ')' {
+            frame = pcre_close_group(mut p, mut stack, move frame, mut ast)?;
+            continue
+        } else if b == '\\' && p.at + 1 < p.text.len && (p.text.byte(p.at + 1) == 'Q' || p.text.byte(p.at + 1) == 'E') {
+            let qb: u8 = p.text.byte(p.at + 1);
+            p.at += 2;
+            if qb == 'E' { continue };
+            let qnodes: Vec<u32> = Vec.new();
+            while p.at < p.text.len {
+                if p.text.byte(p.at) == '\\' && p.at + 1 < p.text.len && p.text.byte(p.at + 1) == 'E' {
+                    p.at += 2;
+                    break
+                };
+                let qfrom: u64 = p.at;
+                let qc: u64 = p.text.scalar_at(qfrom).to_u64();
+                p.at += std.text.scalar_len(p.text.byte(qfrom));
+                let qs: Set = pat_folded(mut p, pat_one(qc), u);
+                let qsid: u64 = pat_set(mut p, move qs);
+                qnodes.push(pcre_add_node(mut ast, PcreNode.Sym { set: qsid.to_u32() }, qfrom)?);
+            };
+            if qnodes.len() > 0 {
+                let nq: u64 = qnodes.len();
+                for qi: u64 in 0..nq - 1 {
+                    pcre_push_item(mut frame, qnodes[qi]);
+                };
+                let last_part: u32 = pcre_parse_quantifier(mut p, mut ast, qnodes[nq - 1])?;
+                pcre_push_item(mut frame, last_part);
+            };
+            continue
+        };
+        let in_look: bool = pcre_in_lookaround(stack, frame.kind);
+        let atom: u32 = pcre_parse_atom(mut p, u, mut ast, in_look)?;
+        let part: u32 = pcre_parse_quantifier(mut p, mut ast, atom)?;
+        pcre_push_item(mut frame, part);
+    }
+}
+
+priv fn pcre_in_lookaround(stack: [PcreFrame], cur_kind: PcreFrameKind) -> bool {
+    if cur_kind is .Look { .. } { return true };
+    for i in 0..stack.len {
+        if stack[i].kind is .Look { .. } { return true };
+    };
+    false
+}
+
+/// Handle `(`: capturing, non-capturing, named, inline flags, comments, and lookarounds.
+priv fn pcre_open_group(
+    mut p: Parser,
+    mut stack: Vec<PcreFrame>,
+    mut frame: PcreFrame,
+    mut ast: PcreAst,
+) fails { Refused } {
+    let open: u64 = p.at;
+    p.at += 1;
+    if pat_peek(mut p) != '?' {
+        if stack.len() + 1 >= PCRE_MAX_DEPTH {
+            fail Refused { from: open, to: open + 1, why: "groups nest past maximum depth 64" }
+        };
+        let idx: u32 = pcre_alloc_capture(mut p, mut ast, open, "")?;
+        stack.push(move frame);
+        frame = pcre_frame_new(open, p.flags, .Capture { idx });
+        return
+    };
+    p.at += 1;
+    let kind: u8 = pat_peek(mut p);
+    if kind == '#' {
+        p.at += 1;
+        while p.at < p.text.len {
+            let cb: u8 = p.text.byte(p.at);
+            if cb == '\\' && p.at + 1 < p.text.len {
+                p.at += 2;
+            } else if cb == ')' {
+                p.at += 1;
+                return
+            } else {
+                p.at += 1;
+            };
+        };
+        fail Refused { from: open, to: p.at, why: "an unclosed inline comment `(?#...)`" }
+    };
+    if kind == ':' {
+        if stack.len() + 1 >= PCRE_MAX_DEPTH {
+            fail Refused { from: open, to: open + 1, why: "groups nest past maximum depth 64" }
+        };
+        p.at += 1;
+        stack.push(move frame);
+        frame = pcre_frame_new(open, p.flags, .Plain);
+        return
+    };
+    if pat_is_flag(kind) {
+        let next: Flags = pat_flags(mut p, p.flags)?;
+        if pat_peek(mut p) == ':' {
+            if stack.len() + 1 >= PCRE_MAX_DEPTH {
+                fail Refused { from: open, to: open + 1, why: "groups nest past maximum depth 64" }
+            };
+            p.at += 1;
+            stack.push(move frame);
+            frame = pcre_frame_new(open, p.flags, .Plain);
+            p.flags = next;
+        } else {
+            p.at += 1;
+            p.flags = next;
+        };
+        return
+    };
+    if stack.len() + 1 >= PCRE_MAX_DEPTH {
+        fail Refused { from: open, to: open + 1, why: "groups nest past maximum depth 64" }
+    };
+    if kind == '=' {
+        p.at += 1;
+        stack.push(move frame);
+        frame = pcre_frame_new(open, p.flags, .Look { kind: .PosAhead });
+        return
+    };
+    if kind == '!' {
+        p.at += 1;
+        stack.push(move frame);
+        frame = pcre_frame_new(open, p.flags, .Look { kind: .NegAhead });
+        return
+    };
+    if kind == '>' {
+        p.at += 1;
+        stack.push(move frame);
+        frame = pcre_frame_new(open, p.flags, .Atomic);
+        return
+    };
+    if kind == '|' {
+        p.at += 1;
+        let bc: u64 = p.captures;
+        stack.push(move frame);
+        frame = pcre_frame_new(open, p.flags, .BranchReset { base_caps: bc, max_caps: bc });
+        return
+    };
+    if kind == '<' {
+        p.at += 1;
+        let after: u8 = pat_peek(mut p);
+        if after == '=' {
+            p.at += 1;
+            stack.push(move frame);
+            frame = pcre_frame_new(open, p.flags, .Look { kind: .PosBehind });
+            return
+        };
+        if after == '!' {
+            p.at += 1;
+            stack.push(move frame);
+            frame = pcre_frame_new(open, p.flags, .Look { kind: .NegBehind });
+            return
+        };
+        let name: str = pcre_cap_name(mut p, open)?;
+        let idx: u32 = pcre_alloc_capture(mut p, mut ast, open, move name)?;
+        stack.push(move frame);
+        frame = pcre_frame_new(open, p.flags, .Capture { idx });
+        return
+    };
+    if kind == 'P' {
+        p.at += 1;
+        let pk: u8 = pat_peek(mut p);
+        if pk == '=' {
+            p.at += 1;
+            let nstart: u64 = p.at;
+            while pat_peek(mut p) != ')' && pat_peek(mut p) != PAT_END { p.at += 1 };
+            if pat_peek(mut p) != ')' || p.at == nstart {
+                fail Refused { from: open, to: p.at, why: "named backreference needs `(?P=name)`" }
+            };
+            let name: str = p.text[nstart..p.at].clone();
+            p.at += 1;
+            let icase: bool = p.flags.icase;
+            let unicode: bool = p.flags.unicode;
+            if icase && unicode { ast.has_icase_u_backref = true };
+            let nid: u32 = pcre_add_node(mut ast, PcreNode.Backref { idx: 0u32, icase, unicode }, open)?;
+            ast.refs.push(PcreRefCheck { node: nid, idx: 0u32, name: move name, from: open, to: p.at });
+            let part: u32 = pcre_parse_quantifier(mut p, mut ast, nid)?;
+            pcre_push_item(mut frame, part);
+            return
+        };
+        if pk != '<' {
+            fail Refused { from: open, to: p.at + 1, why: "only `(?P<name>...)` and `(?P=name)` are supported here" }
+        };
+        p.at += 1;
+        let name: str = pcre_cap_name(mut p, open)?;
+        let idx: u32 = pcre_alloc_capture(mut p, mut ast, open, move name)?;
+        stack.push(move frame);
+        frame = pcre_frame_new(open, p.flags, .Capture { idx });
+        return
+    };
+    fail Refused { from: open, to: p.at + 1, why: "an unknown group prefix is refused" }
+}
+
+/// Handle `)`: close the current group, wrap in Capture/Look, and parse trailing quantifier.
+priv fn pcre_close_group(
+    mut p: Parser,
+    mut stack: Vec<PcreFrame>,
+    move frame: PcreFrame,
+    mut ast: PcreAst,
+) -> PcreFrame fails { Refused } {
+    if stack.len() == 0 {
+        fail Refused { from: p.at, to: p.at + 1, why: "an unmatched `)`" }
+    };
+    let outer_flags: Flags = frame.outer;
+    let kind: PcreFrameKind = frame.kind;
+    let had_top_alt: bool = frame.alts.len() > 1;
+    let body: u32 = pcre_frame_finish(mut ast, move frame, p.at)?;
+    p.at += 1;
+    p.flags = outer_flags;
+    let wrapped: u32 = match kind {
+        .Plain => body,
+        .BranchReset { base_caps: _, max_caps } => {
+            if max_caps > p.captures { p.captures = max_caps };
+            body
+        },
+        .Capture { idx } => {
+            let slot: u64 = idx.to_u64() - 1;
+            let prev_body: u32 = ast.group_bodies[slot];
+            if prev_body == std.u32.MAX {
+                ast.group_bodies[slot] = body;
+            } else {
+                let kids: Vec<u32> = Vec.with_capacity(2);
+                kids.push(prev_body);
+                kids.push(body);
+                ast.group_bodies[slot] = pcre_add_node(mut ast, PcreNode.Alt { kids: move kids }, p.at)?;
+            };
+            pcre_add_node(mut ast, PcreNode.Capture { idx, body }, p.at)?
+        },
+        .Atomic => pcre_add_node(mut ast, PcreNode.Atomic { body }, p.at)?,
+        .Look { kind: lk } => {
+            if had_top_alt && (lk is .PosBehind | .NegBehind) {
+                ast.look_top_alts.push(body);
+            };
+            pcre_add_node(mut ast, PcreNode.Look { kind: lk, body }, p.at)?
+        },
+    };
+    let parent: PcreFrame = try { stack.pop()? } catch {
+        std.NotFound => fail Refused { from: p.at, to: p.at, why: "an unmatched `)`" }
+    };
+    let part: u32 = pcre_parse_quantifier(mut p, mut ast, wrapped)?;
+    pcre_push_item(mut parent, part);
+    parent
+}
+
+/// Parse one atom (class, `.`, anchor, escape, backreference, or literal scalar).
+priv fn pcre_parse_atom(mut p: Parser, u: Unicode, mut ast: PcreAst, in_look: bool) -> u32 fails { Refused } {
+    let b: u8 = pat_peek(mut p);
+    let from: u64 = p.at;
+    if b == '[' {
+        let s: Set = pat_class(mut p, u)?;
+        let sid: u64 = pat_set(mut p, move s);
+        return pcre_add_node(mut ast, PcreNode.Sym { set: sid.to_u32() }, from)?
+    };
+    if b == '.' {
+        p.at += 1;
+        let s: Set = if p.flags.dotall {
+            pat_single(0, PAT_SCALARS)
+        } else if ast.crlf {
+            pat_complement(pat_union(pat_one(10), pat_one(13)))
+        } else {
+            pat_complement(pat_one(10))
+        };
+        let sid: u64 = pat_set(mut p, move s);
+        return pcre_add_node(mut ast, PcreNode.Sym { set: sid.to_u32() }, from)?
+    };
+    if b == '^' {
+        p.at += 1;
+        let ak: PcreAnchor = if p.flags.multiline {
+            if ast.crlf { .StartLineCrlf } else { .StartLine }
+        } else {
+            .StartText
+        };
+        return pcre_add_node(mut ast, PcreNode.Anchor { kind: ak }, from)?
+    };
+    if b == '$' {
+        p.at += 1;
+        let ak: PcreAnchor = if p.flags.multiline {
+            if ast.crlf { .EndLineCrlf } else { .EndLine }
+        } else {
+            .EndText
+        };
+        return pcre_add_node(mut ast, PcreNode.Anchor { kind: ak }, from)?
+    };
+    if b == '\\' {
+        return pcre_parse_backslash(mut p, u, mut ast, from, in_look)?
+    };
+    if b == '*' || b == '+' || b == '?' {
+        fail Refused { from, to: from + 1, why: "a repetition has nothing before it to repeat" }
+    };
+    if b == '{' && pcre_is_brace_quant_syntax(p.text, p.at) {
+        fail Refused { from, to: from + 1, why: "a repetition bound has nothing before it to repeat" }
+    };
+    if b == PAT_END {
+        fail Refused { from, to: from, why: "the pattern ends where an atom belongs" }
+    };
+    let c: u64 = p.text.scalar_at(p.at).to_u64();
+    p.at += std.text.scalar_len(p.text.byte(p.at));
+    let s: Set = pat_folded(mut p, pat_one(c), u);
+    let sid: u64 = pat_set(mut p, move s);
+    pcre_add_node(mut ast, PcreNode.Sym { set: sid.to_u32() }, from)?
+}
+
+/// Parse `\A`, `\z`, `\Z`, `\b`, `\B`, `\1..\9`, `\k<name>`, or delegate to `pat_escape`.
+priv fn pcre_parse_backslash(
+    mut p: Parser,
+    u: Unicode,
+    mut ast: PcreAst,
+    from: u64,
+    in_look: bool,
+) -> u32 fails { Refused } {
+    if p.at + 1 < p.text.len {
+        let nb: u8 = p.text.byte(p.at + 1);
+        if nb == 'A' {
+            p.at += 2;
+            return pcre_add_node(mut ast, PcreNode.Anchor { kind: .StartText }, from)?
+        };
+        if nb == 'z' {
+            p.at += 2;
+            return pcre_add_node(mut ast, PcreNode.Anchor { kind: .EndText }, from)?
+        };
+        if nb == 'Z' {
+            p.at += 2;
+            return pcre_add_node(mut ast, PcreNode.Anchor { kind: .EndTextOptNl }, from)?
+        };
+        if nb == 'G' {
+            p.at += 2;
+            ast.has_start_search = true;
+            return pcre_add_node(mut ast, PcreNode.Anchor { kind: .StartSearch }, from)?
+        };
+        if nb == 'X' {
+            p.at += 2;
+            return pcre_add_node(mut ast, PcreNode.Grapheme, from)?
+        };
+        if nb == 'R' {
+            p.at += 2;
+            let cr_id: u32 = pat_set(mut p, pat_one(13)).to_u32();
+            let lf_id: u32 = pat_set(mut p, pat_one(10)).to_u32();
+            let vs_id: u32 = pat_set(mut p, pat_pcre_vspace(p.flags.unicode)).to_u32();
+            let cr_n: u32 = pcre_add_node(mut ast, PcreNode.Sym { set: cr_id }, from)?;
+            let lf_n: u32 = pcre_add_node(mut ast, PcreNode.Sym { set: lf_id }, from)?;
+            let seq_k: Vec<u32> = Vec.with_capacity(2);
+            seq_k.push(cr_n);
+            seq_k.push(lf_n);
+            let crlf_n: u32 = pcre_add_node(mut ast, PcreNode.Seq { kids: move seq_k }, from)?;
+            let vs_n: u32 = pcre_add_node(mut ast, PcreNode.Sym { set: vs_id }, from)?;
+            let alt_k: Vec<u32> = Vec.with_capacity(2);
+            alt_k.push(crlf_n);
+            alt_k.push(vs_n);
+            let alt_n: u32 = pcre_add_node(mut ast, PcreNode.Alt { kids: move alt_k }, from)?;
+            return pcre_add_node(mut ast, PcreNode.Atomic { body: alt_n }, from)?
+        };
+        if nb == 'K' {
+            if in_look {
+                fail Refused { from, to: p.at + 2, why: "\\K is not allowed in lookarounds" }
+            };
+            p.at += 2;
+            ast.has_reset_start = true;
+            return pcre_add_node(mut ast, PcreNode.ResetStart, from)?
+        };
+        if nb == 'b' || nb == 'B' {
+            p.at += 2;
+            let ws: Set = pat_word(mut p, u);
+            let sid: u64 = pat_set(mut p, move ws);
+            return pcre_add_node(mut ast, PcreNode.WordBound { set: sid.to_u32(), negate: nb == 'B' }, from)?
+        };
+        if nb >= '1' && nb <= '9' {
+            p.at += 2;
+            let idx: u32 = (nb - '0').to_u32();
+            let icase: bool = p.flags.icase;
+            let unicode: bool = p.flags.unicode;
+            if icase && unicode { ast.has_icase_u_backref = true };
+            let nid: u32 = pcre_add_node(mut ast, PcreNode.Backref { idx, icase, unicode }, from)?;
+            ast.refs.push(PcreRefCheck { node: nid, idx, name: "", from, to: p.at });
+            return nid
+        };
+        if nb == 'k' && p.at + 2 < p.text.len {
+            let delim: u8 = p.text.byte(p.at + 2);
+            if delim == '<' || delim == '\'' || delim == '{' {
+                let close: u8 = if delim == '<' { '>' } else if delim == '{' { '}' } else { '\'' };
+                p.at += 3;
+                let nstart: u64 = p.at;
+                while pat_peek(mut p) != close && pat_peek(mut p) != PAT_END { p.at += 1 };
+                if pat_peek(mut p) != close || p.at == nstart {
+                    fail Refused { from, to: p.at, why: "named backreference needs `\\k<name>` or `\\k'name'`" }
+                };
+                let name: str = p.text[nstart..p.at].clone();
+                p.at += 1;
+                let icase: bool = p.flags.icase;
+                let unicode: bool = p.flags.unicode;
+                if icase && unicode { ast.has_icase_u_backref = true };
+                let nid: u32 = pcre_add_node(mut ast, PcreNode.Backref { idx: 0u32, icase, unicode }, from)?;
+                ast.refs.push(PcreRefCheck { node: nid, idx: 0u32, name: move name, from, to: p.at });
+                return nid
+            };
+        };
+    };
+    let item: ClassItem = pat_escape(mut p, u, true)?;
+    let sid: u64 = pat_set(mut p, move item.set);
+    pcre_add_node(mut ast, PcreNode.Sym { set: sid.to_u32() }, from)?
+}
+
+/// Parse an optional trailing quantifier (`?`, `*`, `+`, `{m,n}`) plus lazy `?` or possessive `+`.
+priv fn pcre_parse_quantifier(mut p: Parser, mut ast: PcreAst, atom: u32) -> u32 fails { Refused } {
+    pcre_skip_ws_and_empty_quotes(mut p);
+    let b: u8 = pat_peek(mut p);
+    let min: u64 = 1;
+    let max: u64 = 1;
+    let bounded: bool = b == '{';
+    if b == '?' {
+        min = 0;
+        p.at += 1;
+    } else if b == '*' {
+        min = 0;
+        max = std.u64.MAX;
+        p.at += 1;
+    } else if b == '+' {
+        max = std.u64.MAX;
+        p.at += 1;
+    } else if bounded && pcre_is_brace_quant_syntax(p.text, p.at) {
+        min = 0;
+        max = 0;
+        pcre_parse_bounds(mut p, mut min, mut max)?;
+    } else {
+        return atom
+    };
+    pat_skip_ws(mut p);
+    let q: u8 = pat_peek(mut p);
+    let possessive: bool = q == '+';
+    let has_qmark: bool = q == '?';
+    if possessive || has_qmark { p.at += 1 };
+    pcre_skip_ws_and_empty_quotes(mut p);
+    let after: u8 = pat_peek(mut p);
+    if after == '*' || after == '+' || after == '?' || (after == '{' && pcre_is_brace_quant_syntax(p.text, p.at)) {
+        fail Refused { from: p.at, to: p.at + 1, why: "quantifier does not follow a repeatable item" }
+    };
+    let lazy: bool = if possessive { false } else if has_qmark { !p.flags.swap_greed } else { p.flags.swap_greed };
+    pcre_add_node(mut ast, PcreNode.Repeat { body: atom, min, max, lazy, possessive }, p.at)?
+}
+
+/// Resolve named backreferences and reject references to non-existent capture groups.
+priv fn pcre_validate_refs(p: Parser, mut ast: PcreAst) fails { Refused } {
+    for i: u64 in 0..ast.refs.len() {
+        let from: u64 = ast.refs[i].from;
+        let to: u64 = ast.refs[i].to;
+        let node_id: u64 = ast.refs[i].node.to_u64();
+        let idx: u64 = ast.refs[i].idx.to_u64();
+        if idx == 0 {
+            let found: u64 = 0;
+            for g: u64 in 0..ast.cap_aliases.len() {
+                if ast.cap_aliases[g].name == ast.refs[i].name {
+                    found = ast.cap_aliases[g].idx.to_u64();
+                    break
+                };
+            };
+            if found == 0 {
+                fail Refused { from, to, why: "backreference to unknown capture group name" }
+            };
+            idx = found;
+            match ast.nodes[node_id] {
+                .Backref { icase, unicode, .. } => {
+                    ast.nodes[node_id] = PcreNode.Backref { idx: idx.to_u32(), icase, unicode };
+                },
+                _ => (),
+            };
+        } else if idx > p.captures {
+            fail Refused { from, to, why: "backreference to non-existent capture group" }
+        };
+    }
+}
+
+/// Scalar width bounds of an AST subtree for lookbehind validation and execution.
+priv copy struct WidthBounds {
+    min: u64,
+    max: u64,
+    bounded: bool,
+}
+
+/// Compute `[min, max]` scalar width of `node_id`, failing closed to `bounded = false` on cycles/overflow.
+priv fn pcre_width(ast: PcreAst, node_id: u32, visiting: u64, depth: u64) -> WidthBounds {
+    if depth >= PCRE_MAX_DEPTH {
+        return WidthBounds { min: 0, max: 0, bounded: false }
+    };
+    match ast.nodes[node_id.to_u64()] {
+        .Empty | .Anchor { .. } | .WordBound { .. } | .Look { .. } | .ResetStart => {
+            WidthBounds { min: 0, max: 0, bounded: true }
+        },
+        .Sym { .. } => WidthBounds { min: 1, max: 1, bounded: true },
+        .Grapheme => WidthBounds { min: 1, max: 0, bounded: false },
+        .Capture { body, .. } | .Atomic { body } => pcre_width(ast, body, visiting, depth + 1),
+        .Backref { idx, .. } => {
+            let g: u64 = idx.to_u64();
+            if g == 0 || g > ast.group_bodies.len() || g > 64 {
+                return WidthBounds { min: 0, max: 0, bounded: false }
+            };
+            let bit: u64 = 1u64 << (g - 1);
+            if (visiting & bit) != 0 {
+                return WidthBounds { min: 0, max: 0, bounded: false }
+            };
+            pcre_width(ast, ast.group_bodies[g - 1], visiting | bit, depth + 1)
+        },
+        .Seq { kids } => {
+            let mn: u64 = 0;
+            let mx: u64 = 0;
+            let ok: bool = true;
+            for i: u64 in 0..kids.len() {
+                let w: WidthBounds = pcre_width(ast, kids[i], visiting, depth + 1);
+                mn = pat_saturating_add(mn, w.min);
+                if !w.bounded {
+                    ok = false;
+                } else {
+                    mx = pat_saturating_add(mx, w.max);
+                };
+            };
+            WidthBounds { min: mn, max: mx, bounded: ok }
+        },
+        .Alt { kids } => {
+            if kids.len() == 0 {
+                return WidthBounds { min: 0, max: 0, bounded: true }
+            };
+            let first: WidthBounds = pcre_width(ast, kids[0], visiting, depth + 1);
+            let mn: u64 = first.min;
+            let mx: u64 = first.max;
+            let ok: bool = first.bounded;
+            for i: u64 in 1..kids.len() {
+                let w: WidthBounds = pcre_width(ast, kids[i], visiting, depth + 1);
+                if w.min < mn { mn = w.min };
+                if !w.bounded {
+                    ok = false;
+                } else if w.max > mx {
+                    mx = w.max;
+                };
+            };
+            WidthBounds { min: mn, max: mx, bounded: ok }
+        },
+        .Repeat { body, min, max, .. } => {
+            let w: WidthBounds = pcre_width(ast, body, visiting, depth + 1);
+            let mn: u64 = pat_saturating_mul(min, w.min);
+            if max == std.u64.MAX {
+                if w.bounded && w.max == 0 {
+                    WidthBounds { min: 0, max: 0, bounded: true }
+                } else {
+                    WidthBounds { min: mn, max: 0, bounded: false }
+                }
+            } else if !w.bounded {
+                WidthBounds { min: mn, max: 0, bounded: false }
+            } else {
+                let mx: u64 = pat_saturating_mul(max, w.max);
+                WidthBounds { min: mn, max: mx, bounded: mx <= PCRE_MAX_LOOKBEHIND }
+            }
+        },
+    }
+}
+
+/// Whether every alternative of `node_id` unconditionally begins with `\G` (`StartSearch`).
+priv fn pcre_is_anchored_search(ast: PcreAst, node_id: u32, depth: u64) -> bool {
+    if depth >= PCRE_MAX_DEPTH { return false };
+    match ast.nodes[node_id.to_u64()] {
+        .Anchor { kind } => kind is .StartSearch,
+        .Capture { body, .. } | .Atomic { body } => pcre_is_anchored_search(ast, body, depth + 1),
+        .Seq { kids } => kids.len() > 0 && pcre_is_anchored_search(ast, kids[0], depth + 1),
+        .Alt { kids } => {
+            if kids.len() == 0 { return false };
+            for i: u64 in 0..kids.len() {
+                if !pcre_is_anchored_search(ast, kids[i], depth + 1) { return false };
+            };
+            true
+        },
+        .Repeat { body, min, .. } => min >= 1 && pcre_is_anchored_search(ast, body, depth + 1),
+        _ => false,
+    }
+}
+
+/// Whether every alternative of `node_id` unconditionally begins with `\A` / non-multiline `^`.
+priv fn pcre_is_anchored(ast: PcreAst, node_id: u32, depth: u64) -> bool {
+    if depth >= PCRE_MAX_DEPTH { return false };
+    match ast.nodes[node_id.to_u64()] {
+        .Anchor { kind } => kind is .StartText,
+        .Capture { body, .. } | .Atomic { body } => pcre_is_anchored(ast, body, depth + 1),
+        .Seq { kids } => kids.len() > 0 && pcre_is_anchored(ast, kids[0], depth + 1),
+        .Alt { kids } => {
+            if kids.len() == 0 { return false };
+            for i: u64 in 0..kids.len() {
+                if !pcre_is_anchored(ast, kids[i], depth + 1) { return false };
+            };
+            true
+        },
+        .Repeat { body, min, .. } => min >= 1 && pcre_is_anchored(ast, body, depth + 1),
+        _ => false,
+    }
+}
+
+/// Saturating lowered-cost estimate (with `Empty` costing 1) so deeply nested empty bounded
+/// repetitions like `((((?:){1024}){1024}){1024}){1024}` are refused immediately before lowering.
+priv fn pcre_node_cost(ast: PcreAst, node_id: u32, depth: u64) -> u64 {
+    if depth >= PCRE_MAX_DEPTH { return PCRE_MAX_OPS + 1 };
+    let cap: u64 = PCRE_MAX_OPS + 1;
+    match ast.nodes[node_id.to_u64()] {
+        .Empty | .Sym { .. } | .Anchor { .. } | .WordBound { .. } | .Backref { .. } | .ResetStart | .Grapheme => 1,
+        .Capture { body, .. } | .Atomic { body } | .Look { body, .. } => {
+            let bc: u64 = pcre_node_cost(ast, body, depth + 1);
+            let tot: u64 = pat_saturating_add(bc, 2);
+            if tot > cap { cap } else { tot }
+        },
+        .Seq { kids } => {
+            if kids.len() == 0 { return 1 };
+            let sum: u64 = 0;
+            for i: u64 in 0..kids.len() {
+                sum = pat_saturating_add(sum, pcre_node_cost(ast, kids[i], depth + 1));
+                if sum > PCRE_MAX_OPS { return cap };
+            };
+            if sum == 0 { 1 } else { sum }
+        },
+        .Alt { kids } => {
+            if kids.len() == 0 { return 1 };
+            let sum: u64 = 0;
+            for i: u64 in 0..kids.len() {
+                sum = pat_saturating_add(sum, pat_saturating_add(pcre_node_cost(ast, kids[i], depth + 1), 2));
+                if sum > PCRE_MAX_OPS { return cap };
+            };
+            if sum == 0 { 1 } else { sum }
+        },
+        .Repeat { body, min, max, possessive, .. } => {
+            if min == 0 && max == 0 { return 1 };
+            let poss_ops: u64 = if possessive { 2 } else { 0 };
+            if min <= PCRE_MAX_REPEAT && (max == std.u64.MAX || max <= PCRE_MAX_REPEAT) && pcre_ast_is_bare_sym(ast, body, depth + 1) {
+                return 1 + poss_ops
+            };
+            let bc: u64 = pcre_node_cost(ast, body, depth + 1);
+            if bc > PCRE_MAX_OPS { return cap };
+            let step: u64 = if bc > 0 { bc } else { 1 };
+            let tot: u64 = if max == std.u64.MAX {
+                let reps: u64 = if min <= 1 { 1 } else { pat_saturating_add(min, 1) };
+                pat_saturating_add(pat_saturating_mul(reps, step), 4 + poss_ops)
+            } else {
+                pat_saturating_add(pat_saturating_mul(max, step), pat_saturating_add(max - min, poss_ops))
+            };
+            if tot > cap { cap } else { tot }
+        },
+    }
+}
+
+/// Convert a deduplicated `Set` into a fast ASCII-bitmask + sorted-wide-ranges `PcreSet`.
+priv fn pcre_build_set(s: Set) -> PcreSet {
+    let ascii_lo: u64 = 0;
+    let ascii_hi: u64 = 0;
+    let wide: Vec<Chars> = Vec.new();
+    for i: u64 in 0..s.ranges.len() {
+        let r: Chars = s.ranges.get(i);
+        if r.lo < 128 {
+            let stop: u64 = if r.hi < 128 { r.hi } else { 128 };
+            for c: u64 in r.lo..stop {
+                if c < 64 {
+                    ascii_lo |= 1u64 << c;
+                } else {
+                    ascii_hi |= 1u64 << (c - 64);
+                };
+            };
+        };
+        if r.hi > 128 {
+            let wlo: u64 = if r.lo > 128 { r.lo } else { 128 };
+            wide.push(Chars { lo: wlo, hi: r.hi });
+        };
+    };
+    PcreSet { ascii_lo, ascii_hi, wide }
+}
+
+/// If `s` matches exactly one scalar, return it for specialized `Byte`/`Char` emission.
+priv fn pcre_single_scalar(s: Set) -> Option<u64> {
+    if s.ranges.len() == 1 {
+        let r: Chars = s.ranges.get(0);
+        if r.hi == r.lo + 1 { return Option.Some(r.lo) };
+    };
+    Option.None
+}
+
+/// Deferred lookaround sub-program queued for lowering after the main program.
+priv copy struct PendingSub {
+    sub_idx: u16,
+    kind: PcreLookKind,
+    body: u32,
+}
+
+/// Bytecode compiler accumulator.
+priv struct PcreCompiler {
+    ops: Vec<PcreOp>,
+    lit_pool: Vec<u8>,
+    keep_cap: Vec<bool>,
+    subs: Vec<PcreSub>,
+    pending: Vec<PendingSub>,
+    loop_slots: u64,
+    atom_slots: u64,
+    text_len: u64,
+}
+
+priv fn pcre_emit(mut cc: PcreCompiler, op: PcreOp) -> u32 fails { Refused } {
+    let idx: u64 = cc.ops.len();
+    if idx >= PCRE_MAX_OPS {
+        fail Refused { from: 0, to: cc.text_len, why: "pattern exceeds the 32768 instruction budget" }
+    };
+    cc.ops.push(op);
+    idx.to_u32()
+}
+
+priv fn pcre_add_lit(mut cc: PcreCompiler, bytes: [u8]) -> (u32, u16) fails { Refused } {
+    let off: u64 = cc.lit_pool.len();
+    if bytes.len > 65535 || off + bytes.len > 1_048_576 {
+        fail Refused { from: 0, to: cc.text_len, why: "pattern literal pool exceeds budget" }
+    };
+    for i in 0..bytes.len { cc.lit_pool.push(bytes[i]); };
+    (off.to_u32(), bytes.len.to_u16())
+}
+
+/// Extract exact fixed UTF-8 bytes when `node_id` is deterministic and has no kept captures or side effects.
+priv fn pcre_try_exact_bytes(
+    ast: PcreAst,
+    p: Parser,
+    keep_cap: [bool],
+    node_id: u32,
+    depth: u64,
+    mut out: Vec<u8>,
+) -> bool {
+    if depth >= PCRE_MAX_DEPTH { return false };
+    match ast.nodes[node_id.to_u64()] {
+        .Empty => true,
+        .Sym { set } => match pcre_single_scalar(p.sets.get(set.to_u64())) {
+            .Some(c) => {
+                if out.len() + utf8_width(c) > 4096 { return false };
+                pcre_push_utf8_scalar(c, mut out);
+                true
+            },
+            .None => false,
+        },
+        .Capture { idx, body } => {
+            let g: u64 = idx.to_u64();
+            if g < keep_cap.len && keep_cap[g] {
+                false
+            } else {
+                pcre_try_exact_bytes(ast, p, keep_cap, body, depth + 1, mut out)
+            }
+        },
+        .Atomic { body } => pcre_try_exact_bytes(ast, p, keep_cap, body, depth + 1, mut out),
+        .Seq { kids } => {
+            for i in 0..kids.len() {
+                if !pcre_try_exact_bytes(ast, p, keep_cap, kids[i], depth + 1, mut out) {
+                    return false
+                };
+            };
+            true
+        },
+        .Repeat { body, min, max, .. } => {
+            if min == 0 && max == 0 { return true };
+            if min != max || min > 64 { return false };
+            let sub: Vec<u8> = Vec.new();
+            if !pcre_try_exact_bytes(ast, p, keep_cap, body, depth + 1, mut sub) { return false };
+            if out.len() + min * sub.len() > 4096 { return false };
+            for _r in 0..min {
+                for j in 0..sub.len() { out.push(sub[j]); };
+            };
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether `node_id` is a single `.Sym` with no explicit `.Capture` wrapper (lowered as 1 `RepSet*` op).
+priv fn pcre_ast_is_bare_sym(ast: PcreAst, node_id: u32, depth: u64) -> bool {
+    if depth >= PCRE_MAX_DEPTH { return false };
+    match ast.nodes[node_id.to_u64()] {
+        .Sym { .. } => true,
+        .Atomic { body } => pcre_ast_is_bare_sym(ast, body, depth + 1),
+        .Seq { kids } => kids.len() == 1 && pcre_ast_is_bare_sym(ast, kids[0], depth + 1),
+        _ => false,
+    }
+}
+
+/// Unwrap transparent non-capturing / elided-capture / atomic wrappers around a single `.Sym`.
+priv fn pcre_unwrap_sym(ast: PcreAst, keep_cap: [bool], node_id: u32, depth: u64) -> Option<u32> {
+    if depth >= PCRE_MAX_DEPTH { return Option.None };
+    match ast.nodes[node_id.to_u64()] {
+        .Sym { set } => Option.Some(set),
+        .Capture { idx, body } => {
+            let g: u64 = idx.to_u64();
+            if g < keep_cap.len && keep_cap[g] {
+                Option.None
+            } else {
+                pcre_unwrap_sym(ast, keep_cap, body, depth + 1)
+            }
+        },
+        .Atomic { body } => pcre_unwrap_sym(ast, keep_cap, body, depth + 1),
+        .Seq { kids } => {
+            if kids.len() == 1 {
+                pcre_unwrap_sym(ast, keep_cap, kids[0], depth + 1)
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// What must immediately follow a node in the current continuation, for sound auto-possessification.
+priv copy enum FollowInfo {
+    Any,
+    MustSet { set_id: u32, icase: bool, unicode: bool },
+    EndText,
+    EndLine { crlf: bool },
+}
+
+/// Whether two sorted disjoint scalar `Set`s share zero scalars.
+priv fn pcre_sets_disjoint(a: Set, b: Set) -> bool {
+    let i: u64 = 0;
+    let j: u64 = 0;
+    let na: u64 = a.ranges.len();
+    let nb: u64 = b.ranges.len();
+    while i < na && j < nb {
+        let ra: Chars = a.ranges.get(i);
+        let rb: Chars = b.ranges.get(j);
+        if ra.hi <= rb.lo {
+            i += 1;
+        } else if rb.hi <= ra.lo {
+            j += 1;
+        } else {
+            return false
+        };
+    };
+    true
+}
+
+/// Whether `s` holds scalar `c` (binary search over sorted disjoint `Set.ranges`).
+priv fn pcre_raw_set_holds(s: Set, c: u64) -> bool {
+    let lo: u64 = 0;
+    let hi: u64 = s.ranges.len();
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1;
+        let r: Chars = s.ranges.get(mid);
+        if c < r.lo { hi = mid; }
+        else if c >= r.hi { lo = mid + 1; }
+        else { return true };
+    };
+    false
+}
+
+/// Whether `node_id` is guaranteed to consume zero bytes and can be skipped when computing `FollowInfo`.
+priv fn pcre_is_follow_transparent(ast: PcreAst, node_id: u32) -> bool {
+    match ast.nodes[node_id.to_u64()] {
+        .Empty | .ResetStart | .WordBound { .. } => true,
+        .Anchor { kind } => !(kind is .EndText | .EndLine | .EndLineCrlf),
+        .Look { kind, .. } => !(kind is .PosAhead),
+        _ => false,
+    }
+}
+
+/// Compute what must hold immediately at the start of `node_id` (sound for auto-possessification).
+/// When `allow_lookahead` is `false` (inside `.Backref`), zero-width `PosAhead` assertions are
+/// ignored because a backreference replays only bytes strictly consumed by the referenced group.
+priv fn pcre_follow_of(
+    ast: PcreAst,
+    node_id: u32,
+    visiting: u64,
+    allow_lookahead: bool,
+    depth: u64,
+) -> FollowInfo {
+    if depth >= PCRE_MAX_DEPTH { return .Any };
+    match ast.nodes[node_id.to_u64()] {
+        .Sym { set } => .MustSet { set_id: set, icase: false, unicode: false },
+        .Capture { body, .. } | .Atomic { body } => {
+            pcre_follow_of(ast, body, visiting, allow_lookahead, depth + 1)
+        },
+        .Repeat { body, min, .. } => {
+            if min >= 1 { pcre_follow_of(ast, body, visiting, allow_lookahead, depth + 1) } else { .Any }
+        },
+        .Anchor { kind } => match kind {
+            .EndText => .EndText,
+            .EndLine => .EndLine { crlf: false },
+            .EndLineCrlf => .EndLine { crlf: true },
+            _ => .Any,
+        },
+        .Look { kind, body } => {
+            if allow_lookahead && (kind is .PosAhead) {
+                pcre_follow_of(ast, body, visiting, true, depth + 1)
+            } else {
+                .Any
+            }
+        },
+        .Backref { idx, icase, unicode } => {
+            let g: u64 = idx.to_u64();
+            if g == 0 || g > ast.group_bodies.len() || g > 64 { return .Any };
+            let bit: u64 = 1u64 << (g - 1);
+            if (visiting & bit) != 0 { return .Any };
+            match pcre_follow_of(ast, ast.group_bodies[g - 1], visiting | bit, false, depth + 1) {
+                .MustSet { set_id, icase: gi, unicode: gu } => {
+                    .MustSet { set_id, icase: icase || gi, unicode: unicode || gu }
+                },
+                _ => .Any,
+            }
+        },
+        .Seq { kids } => {
+            for i in 0..kids.len() {
+                let k: u32 = kids[i];
+                if pcre_is_follow_transparent(ast, k) { continue };
+                if ast.nodes[k.to_u64()] is .Look { kind, body } {
+                    if allow_lookahead && (kind is .PosAhead) {
+                        let f: FollowInfo = pcre_follow_of(ast, body, visiting, true, depth + 1);
+                        if !(f is .Any) { return f };
+                    };
+                    continue
+                };
+                return pcre_follow_of(ast, k, visiting, allow_lookahead, depth + 1)
+            };
+            .Any
+        },
+        _ => .Any,
+    }
+}
+
+/// Whether greedy repetition of `set_id` is guaranteed disjoint from `follow`, so auto-possessifying
+/// preserves 100% exact leftmost-first semantics (matches, captures, and backreferences).
+priv fn pcre_follow_disjoint(mut p: Parser, u: Unicode, set_id: u32, follow: FollowInfo) -> bool {
+    let a: Set = p.sets.get(set_id.to_u64());
+    match follow {
+        .Any => false,
+        .EndText => true,
+        .EndLine { crlf } => {
+            !pcre_raw_set_holds(a, 10) && (!crlf || !pcre_raw_set_holds(a, 13))
+        },
+        .MustSet { set_id: b_id, icase, unicode } => {
+            let b: Set = p.sets.get(b_id.to_u64());
+            if !icase {
+                pcre_sets_disjoint(a, b)
+            } else if !unicode {
+                pcre_sets_disjoint(a, pat_fold_ascii(b))
+            } else {
+                pcre_sets_disjoint(a, pat_fold_close(mut p, b, u))
+            }
+        },
+    }
+}
+
+/// Whether exact first scalar `c0` is disjoint from `follow` (sound auto-possessification for `RepBytes`).
+priv fn pcre_scalar_disjoint_follow(mut p: Parser, u: Unicode, c0: u64, follow: FollowInfo) -> bool {
+    match follow {
+        .Any => false,
+        .EndText => true,
+        .EndLine { crlf } => c0 != 10 && (!crlf || c0 != 13),
+        .MustSet { set_id: b_id, icase, unicode } => {
+            let b: Set = p.sets.get(b_id.to_u64());
+            if !icase {
+                !pcre_raw_set_holds(b, c0)
+            } else if !unicode {
+                !pcre_raw_set_holds(pat_fold_ascii(b), c0)
+            } else {
+                !pcre_raw_set_holds(pat_fold_close(mut p, b, u), c0)
+            }
+        },
+    }
+}
+
+/// Lower `node_id` forward into `cc.ops`, applying sound auto-possessification via `follow`.
+priv fn pcre_lower(
+    mut cc: PcreCompiler,
+    mut p: Parser,
+    u: Unicode,
+    ast: PcreAst,
+    node_id: u32,
+    follow: FollowInfo,
+    depth: u64,
+) fails { Refused } {
+    if depth >= PCRE_MAX_DEPTH {
+        fail Refused { from: 0, to: cc.text_len, why: "pattern nests past maximum depth 64" }
+    };
+    match ast.nodes[node_id.to_u64()] {
+        .Empty => (),
+        .Sym { set } => {
+            match pcre_single_scalar(p.sets.get(set.to_u64())) {
+                .Some(c) => {
+                    if c < 128 {
+                        let _ = pcre_emit(mut cc, .Byte { b: c.to_u8() })?;
+                    } else {
+                        let _ = pcre_emit(mut cc, .Char { ch: c.to_u32() })?;
+                    };
+                },
+                .None => {
+                    let _ = pcre_emit(mut cc, .Set { id: set })?;
+                },
+            };
+        },
+        .Anchor { kind } => {
+            let _ = pcre_emit(mut cc, .Anchor { kind })?;
+        },
+        .WordBound { set, negate } => {
+            let _ = pcre_emit(mut cc, .WordBound { set_id: set, negate })?;
+        },
+        .Seq { kids } => {
+            let n: u64 = kids.len();
+            let i: u64 = 0;
+            let run_b: Vec<u8> = Vec.new();
+            let tmp_b: Vec<u8> = Vec.new();
+            while i < n {
+                run_b.clear();
+                let rj: u64 = i;
+                while rj < n {
+                    tmp_b.clear();
+                    let exact_ok: bool = pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), kids[rj], depth + 1, mut tmp_b);
+                    if exact_ok && run_b.len() + tmp_b.len() <= 4096 {
+                        for bk in 0..tmp_b.len() { run_b.push(tmp_b[bk]); };
+                        rj += 1;
+                    } else {
+                        break
+                    };
+                };
+                if rj > i {
+                    if run_b.len() == 1 {
+                        let _ = pcre_emit(mut cc, .Byte { b: run_b[0] })?;
+                    } else if run_b.len() >= 2 {
+                        let (off, len): (u32, u16) = pcre_add_lit(mut cc, run_b.view_of())?;
+                        let _ = pcre_emit(mut cc, .Bytes { off, len })?;
+                    };
+                    i = rj;
+                    continue
+                };
+                let kf: FollowInfo = follow;
+                let j: u64 = i + 1;
+                while j < n {
+                    let kj: u32 = kids[j];
+                    if pcre_is_follow_transparent(ast, kj) {
+                        j += 1;
+                        continue
+                    };
+                    if ast.nodes[kj.to_u64()] is .Look { kind, body } {
+                        if kind is .PosAhead {
+                            let f: FollowInfo = pcre_follow_of(ast, body, 0, true, depth + 1);
+                            if !(f is .Any) {
+                                kf = f;
+                                break
+                            };
+                        };
+                        j += 1;
+                        continue
+                    };
+                    kf = pcre_follow_of(ast, kj, 0, true, depth + 1);
+                    break
+                };
+                pcre_lower(mut cc, mut p, u, ast, kids[i], kf, depth + 1)?;
+                i += 1;
+            };
+        },
+        .Alt { kids } => {
+            pcre_lower_alt(mut cc, mut p, u, ast, kids, follow, depth + 1)?;
+        },
+        .Capture { idx, body } => {
+            let gu: u64 = idx.to_u64();
+            let keep: bool = gu < cc.keep_cap.len() && cc.keep_cap[gu];
+            if keep {
+                let g: u16 = idx.to_u16();
+                let _ = pcre_emit(mut cc, .CapOpen { group: g })?;
+                pcre_lower(mut cc, mut p, u, ast, body, follow, depth + 1)?;
+                let _ = pcre_emit(mut cc, .CapClose { group: g })?;
+            } else {
+                pcre_lower(mut cc, mut p, u, ast, body, follow, depth + 1)?;
+            };
+        },
+        .Atomic { body } => {
+            let exact_b: Vec<u8> = Vec.new();
+            if pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut exact_b) {
+                if exact_b.len() == 1 {
+                    let _ = pcre_emit(mut cc, .Byte { b: exact_b[0] })?;
+                } else if exact_b.len() >= 2 {
+                    let (off, len): (u32, u16) = pcre_add_lit(mut cc, exact_b.view_of())?;
+                    let _ = pcre_emit(mut cc, .Bytes { off, len })?;
+                };
+            } else {
+                let aid: u64 = cc.atom_slots;
+                if aid >= 65535 {
+                    fail Refused { from: 0, to: cc.text_len, why: "too many atomic groups or possessive quantifiers" }
+                };
+                cc.atom_slots += 1;
+                let atom_slot: u16 = aid.to_u16();
+                let _ = pcre_emit(mut cc, .AtomSave { slot: atom_slot })?;
+                pcre_lower(mut cc, mut p, u, ast, body, follow, depth + 1)?;
+                let _ = pcre_emit(mut cc, .AtomCut { slot: atom_slot })?;
+            };
+        },
+        .Repeat { body, min, max, lazy, possessive } => {
+            pcre_lower_repeat(mut cc, mut p, u, ast, body, min, max, lazy, possessive, follow, depth + 1)?;
+        },
+        .Backref { idx, icase, unicode } => {
+            let _ = pcre_emit(mut cc, .Backref { group: idx.to_u16(), icase, unicode })?;
+        },
+        .ResetStart => {
+            let _ = pcre_emit(mut cc, .Save { slot: 0u16 })?;
+        },
+        .Grapheme => {
+            let _ = pcre_emit(mut cc, .Grapheme)?;
+        },
+        .Look { kind, body } => {
+            let min_w: u64 = 0;
+            let max_w: u64 = 0;
+            if kind is .PosBehind | .NegBehind {
+                let wb: WidthBounds = pcre_width(ast, body, 0, depth + 1);
+                if !wb.bounded || wb.max > PCRE_MAX_LOOKBEHIND {
+                    fail Refused {
+                        from: 0,
+                        to: cc.text_len,
+                        why: "lookbehind must have a bounded width of at most 256 scalars",
+                    }
+                };
+                min_w = wb.min;
+                max_w = wb.max;
+            };
+            let lit_b: Vec<u8> = Vec.new();
+            let is_exact: bool = pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut lit_b);
+            if is_exact && lit_b.len() == 0 && (kind is .PosAhead | .PosBehind) {
+                return
+            };
+            if is_exact && lit_b.len() >= 1 && lit_b.len() <= 65535 {
+                let (off, len): (u32, u16) = pcre_add_lit(mut cc, lit_b.view_of())?;
+                if kind is .PosAhead | .NegAhead {
+                    let _ = pcre_emit(mut cc, .LookAheadLit { off, len, positive: kind is .PosAhead })?;
+                } else {
+                    let _ = pcre_emit(mut cc, .LookBehindLit { off, len, positive: kind is .PosBehind })?;
+                };
+                return
+            };
+            if kind is .PosAhead | .NegAhead {
+                let ahead_set: Option<u32> = pcre_unwrap_sym(ast, cc.keep_cap.view_of(), body, depth + 1);
+                if ahead_set is .None {
+                    if ast.nodes[body.to_u64()] is .Repeat { body: rbody, min: rmin, max: rmax, .. } {
+                        if rmin == 1 && rmax >= 1 {
+                            ahead_set = pcre_unwrap_sym(ast, cc.keep_cap.view_of(), rbody, depth + 1);
+                        };
+                    };
+                };
+                if ahead_set is .Some(set_id) {
+                    let _ = pcre_emit(mut cc, .LookAheadSet { set_id, positive: kind is .PosAhead })?;
+                    return
+                };
+            };
+            if kind is .PosBehind | .NegBehind {
+                if pcre_unwrap_sym(ast, cc.keep_cap.view_of(), body, depth + 1) is .Some(set_id) {
+                    let _ = pcre_emit(mut cc, .LookBehindSet { set_id, positive: kind is .PosBehind })?;
+                    return
+                };
+            };
+            let sub_idx: u64 = cc.subs.len();
+            if sub_idx >= 65535 {
+                fail Refused { from: 0, to: cc.text_len, why: "too many lookarounds in pattern" }
+            };
+            cc.subs.push(PcreSub { kind, entry: 0u32, min_width: min_w, max_width: max_w, arms_off: 0u32, arms_len: 0u16 });
+            cc.pending.push(PendingSub { sub_idx: sub_idx.to_u16(), kind, body });
+            let _ = pcre_emit(mut cc, .Look { sub_idx: sub_idx.to_u16() })?;
+        },
+    }
+}
+
+priv fn pcre_lower_alt(
+    mut cc: PcreCompiler,
+    mut p: Parser,
+    u: Unicode,
+    ast: PcreAst,
+    kids: Vec<u32>,
+    follow: FollowInfo,
+    depth: u64,
+) fails { Refused } {
+    let n: u64 = kids.len();
+    if n == 0 { return };
+    if n == 1 {
+        pcre_lower(mut cc, mut p, u, ast, kids[0], follow, depth)?;
+        return
+    };
+    let end_jumps: Vec<u32> = Vec.new();
+    for i: u64 in 0..n - 1 {
+        let split_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?;
+        let arm_pc: u32 = cc.ops.len().to_u32();
+        pcre_lower(mut cc, mut p, u, ast, kids[i], follow, depth)?;
+        let jmp_pc: u32 = pcre_emit(mut cc, .Jump { to: 0u32 })?;
+        end_jumps.push(jmp_pc);
+        let next_pc: u32 = cc.ops.len().to_u32();
+        cc.ops[split_pc.to_u64()] = .Split { first: arm_pc, second: next_pc };
+    };
+    pcre_lower(mut cc, mut p, u, ast, kids[n - 1], follow, depth)?;
+    let exit_pc: u32 = cc.ops.len().to_u32();
+    for i: u64 in 0..end_jumps.len() {
+        cc.ops[end_jumps[i].to_u64()] = .Jump { to: exit_pc };
+    }
+}
+
+priv fn pcre_alloc_loop(mut cc: PcreCompiler) -> u16 fails { Refused } {
+    let id: u64 = cc.loop_slots;
+    if id >= 65535 {
+        fail Refused { from: 0, to: cc.text_len, why: "too many loops in pattern" }
+    };
+    cc.loop_slots += 1;
+    id.to_u16()
+}
+
+priv fn pcre_lower_repeat(
+    mut cc: PcreCompiler,
+    mut p: Parser,
+    u: Unicode,
+    ast: PcreAst,
+    body: u32,
+    min: u64,
+    max: u64,
+    lazy: bool,
+    possessive: bool,
+    follow: FollowInfo,
+    depth: u64,
+) fails { Refused } {
+    if min == 0 && max == 0 { return };
+    if min == max && min <= 64 {
+        let fixed_b: Vec<u8> = Vec.new();
+        if pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut fixed_b) {
+            if fixed_b.len() == 0 { return };
+            if min * fixed_b.len() <= 4096 {
+                let tot: Vec<u8> = Vec.with_capacity(min * fixed_b.len());
+                for _r in 0..min {
+                    for j in 0..fixed_b.len() { tot.push(fixed_b[j]); };
+                };
+                if tot.len() == 1 {
+                    let _ = pcre_emit(mut cc, .Byte { b: tot[0] })?;
+                } else {
+                    let (off, len): (u32, u16) = pcre_add_lit(mut cc, tot.view_of())?;
+                    let _ = pcre_emit(mut cc, .Bytes { off, len })?;
+                };
+                return
+            };
+        };
+    };
+    let eff_lazy: bool = lazy && min != max;
+    if min <= 65535 && (max == std.u64.MAX || max <= 65535) {
+        if !eff_lazy {
+            if pcre_unwrap_sym(ast, cc.keep_cap.view_of(), body, depth + 1) is .Some(set) {
+                let auto_poss: bool = possessive || min == max || pcre_follow_disjoint(mut p, u, set, follow);
+                let max_u32: u32 = if max == std.u64.MAX { std.u32.MAX } else { max.to_u32() };
+                let _ = pcre_emit(mut cc, .RepSet { set_id: set, min: min.to_u32(), max: max_u32, possessive: auto_poss })?;
+                return
+            };
+            let rep_b: Vec<u8> = Vec.new();
+            if pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut rep_b) && rep_b.len() >= 2 && rep_b.len() <= 65535 {
+                let (c0, w0): (u64, u64) = pcre_decode_utf8(rep_b.view_of(), 0);
+                let auto_poss: bool = possessive || min == max || (w0 > 0 && pcre_scalar_disjoint_follow(mut p, u, c0, follow));
+                let max_u32: u32 = if max == std.u64.MAX { std.u32.MAX } else { max.to_u32() };
+                let (off, len): (u32, u16) = pcre_add_lit(mut cc, rep_b.view_of())?;
+                let _ = pcre_emit(mut cc, .RepBytes { off, len, min: min.to_u32(), max: max_u32, possessive: auto_poss })?;
+                return
+            };
+        } else if !possessive {
+            if pcre_unwrap_sym(ast, cc.keep_cap.view_of(), body, depth + 1) is .Some(set) {
+                let max_u32: u32 = if max == std.u64.MAX { std.u32.MAX } else { max.to_u32() };
+                let _ = pcre_emit(mut cc, .RepSetLazy { set_id: set, min: min.to_u32(), max: max_u32 })?;
+                return
+            };
+        };
+    };
+    let atom_slot: u16 = 0u16;
+    if possessive {
+        let aid: u64 = cc.atom_slots;
+        if aid >= 65535 {
+            fail Refused { from: 0, to: cc.text_len, why: "too many possessive quantifiers" }
+        };
+        cc.atom_slots += 1;
+        atom_slot = aid.to_u16();
+        let _ = pcre_emit(mut cc, .AtomSave { slot: atom_slot })?;
+    };
+    let body_follow: FollowInfo = if max == 1 { follow } else { .Any };
+    if min == 0 && max == 1 {
+        let split_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?;
+        let body_pc: u32 = cc.ops.len().to_u32();
+        pcre_lower(mut cc, mut p, u, ast, body, body_follow, depth)?;
+        let exit_pc: u32 = cc.ops.len().to_u32();
+        cc.ops[split_pc.to_u64()] = if lazy {
+            .Split { first: exit_pc, second: body_pc }
+        } else {
+            .Split { first: body_pc, second: exit_pc }
+        };
+    } else if min == 0 && max == std.u64.MAX {
+        let lslot: u16 = pcre_alloc_loop(mut cc)?;
+        let loop_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?;
+        let body_pc: u32 = cc.ops.len().to_u32();
+        let _ = pcre_emit(mut cc, .LoopEnter { slot: lslot })?;
+        pcre_lower(mut cc, mut p, u, ast, body, .Any, depth)?;
+        let _ = pcre_emit(mut cc, .LoopCheck { slot: lslot })?;
+        let _ = pcre_emit(mut cc, .Jump { to: loop_pc })?;
+        let exit_pc: u32 = cc.ops.len().to_u32();
+        cc.ops[loop_pc.to_u64()] = if lazy {
+            .Split { first: exit_pc, second: body_pc }
+        } else {
+            .Split { first: body_pc, second: exit_pc }
+        };
+    } else if min == 1 && max == std.u64.MAX {
+        let lslot: u16 = pcre_alloc_loop(mut cc)?;
+        let body_pc: u32 = cc.ops.len().to_u32();
+        let _ = pcre_emit(mut cc, .LoopEnter { slot: lslot })?;
+        pcre_lower(mut cc, mut p, u, ast, body, .Any, depth)?;
+        let split_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?;
+        let again_pc: u32 = cc.ops.len().to_u32();
+        let _ = pcre_emit(mut cc, .LoopCheck { slot: lslot })?;
+        let _ = pcre_emit(mut cc, .Jump { to: body_pc })?;
+        let exit_pc: u32 = cc.ops.len().to_u32();
+        cc.ops[split_pc.to_u64()] = if lazy {
+            .Split { first: exit_pc, second: again_pc }
+        } else {
+            .Split { first: again_pc, second: exit_pc }
+        };
+    } else {
+        for _i: u64 in 0..min {
+            pcre_lower(mut cc, mut p, u, ast, body, body_follow, depth)?;
+        };
+        if max == std.u64.MAX {
+            let lslot: u16 = pcre_alloc_loop(mut cc)?;
+            let loop_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?;
+            let body_pc: u32 = cc.ops.len().to_u32();
+            let _ = pcre_emit(mut cc, .LoopEnter { slot: lslot })?;
+            pcre_lower(mut cc, mut p, u, ast, body, .Any, depth)?;
+            let _ = pcre_emit(mut cc, .LoopCheck { slot: lslot })?;
+            let _ = pcre_emit(mut cc, .Jump { to: loop_pc })?;
+            let exit_pc: u32 = cc.ops.len().to_u32();
+            cc.ops[loop_pc.to_u64()] = if lazy {
+                .Split { first: exit_pc, second: body_pc }
+            } else {
+                .Split { first: body_pc, second: exit_pc }
+            };
+        } else {
+            let extra: u64 = max - min;
+            let splits: Vec<u32> = Vec.new();
+            for _i: u64 in 0..extra {
+                let sp: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?;
+                splits.push(sp);
+                pcre_lower(mut cc, mut p, u, ast, body, .Any, depth)?;
+            };
+            let exit_pc: u32 = cc.ops.len().to_u32();
+            for i: u64 in 0..splits.len() {
+                let sp: u32 = splits[i];
+                let body_pc: u32 = sp + 1u32;
+                cc.ops[sp.to_u64()] = if lazy {
+                    .Split { first: exit_pc, second: body_pc }
+                } else {
+                    .Split { first: body_pc, second: exit_pc }
+                };
+            };
+        };
+    };
+    if possessive {
+        let _ = pcre_emit(mut cc, .AtomCut { slot: atom_slot })?;
+    }
+}
+
+/// Build sorted simple case-folding table for Unicode case-insensitive backreferences.
+priv fn pcre_sorted_folds() -> Vec<regex.ucd.Fold> {
+    let raw: buf<regex.ucd.Fold> = regex.ucd.simple_folds();
+    let out: Vec<regex.ucd.Fold> = Vec.with_capacity(raw.len());
+    for i: u64 in 0..raw.len() {
+        out.push(raw.get(i));
+    };
+    out.sort_by(|a: regex.ucd.Fold, b: regex.ucd.Fold| -> std.Ordering {
+        if a.plain < b.plain {
+            std.Ordering.Less
+        } else if a.plain > b.plain {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    });
+    out
+}
+
+/// Compile parsed AST + deduplicated `Set`s into a `PcreMatcher`.
+priv fn pcre_compile_ast(mut p: Parser, u: Unicode, move ast: PcreAst, root: u32, need_captures: bool) -> PcreMatcher fails { Refused } {
+    let sets: Vec<PcreSet> = Vec.with_capacity(p.sets.len());
+    for i: u64 in 0..p.sets.len() {
+        sets.push(pcre_build_set(p.sets.get(i)));
+    };
+    let keep_cap: Vec<bool> = Vec.filled(p.captures + 1, need_captures);
+    let active_captures: u64 = if need_captures { p.captures } else { 0 };
+    if !need_captures && p.captures > 0 {
+        for i in 0..ast.nodes.len() {
+            if ast.nodes[i] is .Backref { idx, .. } {
+                let g: u64 = idx.to_u64();
+                if g <= p.captures {
+                    keep_cap[g] = true;
+                    if g > active_captures { active_captures = g };
+                };
+            };
+        };
+    };
+    let cc: PcreCompiler = PcreCompiler {
+        ops: Vec.new(),
+        lit_pool: Vec.new(),
+        keep_cap: move keep_cap,
+        subs: Vec.new(),
+        pending: Vec.new(),
+        loop_slots: 0,
+        atom_slots: 0,
+        text_len: p.text.len,
+    };
+    pcre_lower(mut cc, mut p, u, ast, root, .Any, 0)?;
+    let _ = pcre_emit(mut cc, .Match)?;
+    let look_arms: Vec<PcreLookArm> = Vec.new();
+    let qi: u64 = 0;
+    while qi < cc.pending.len() {
+        let sub: PendingSub = cc.pending[qi];
+        qi += 1;
+        let prev: PcreSub = cc.subs[sub.sub_idx.to_u64()];
+        let handled_multi: bool = false;
+        if (sub.kind is .PosBehind | .NegBehind) && prev.min_width != prev.max_width && pcre_is_look_top_alt(ast, sub.body) {
+            if ast.nodes[sub.body.to_u64()] is .Alt { kids } {
+                if kids.len() >= 2 && look_arms.len() + kids.len() <= 65535 {
+                    let arms_off: u32 = look_arms.len().to_u32();
+                    let arms_len: u16 = kids.len().to_u16();
+                    for k: u64 in 0..kids.len() {
+                        let kid: u32 = kids[k];
+                        let wb: WidthBounds = pcre_width(ast, kid, 0, 0);
+                        let arm_entry: u32 = cc.ops.len().to_u32();
+                        pcre_lower(mut cc, mut p, u, ast, kid, .Any, 0)?;
+                        let _ = pcre_emit(mut cc, .MatchAtTarget)?;
+                        look_arms.push(PcreLookArm {
+                            entry: arm_entry,
+                            min_width: wb.min.to_u16(),
+                            max_width: wb.max.to_u16(),
+                        });
+                    };
+                    cc.subs[sub.sub_idx.to_u64()] = PcreSub {
+                        kind: prev.kind,
+                        entry: 0u32,
+                        min_width: prev.min_width,
+                        max_width: prev.max_width,
+                        arms_off,
+                        arms_len,
+                    };
+                    handled_multi = true;
+                };
+            };
+        };
+        if !handled_multi {
+            let entry: u32 = cc.ops.len().to_u32();
+            cc.subs[sub.sub_idx.to_u64()] = PcreSub {
+                kind: prev.kind,
+                entry,
+                min_width: prev.min_width,
+                max_width: prev.max_width,
+                arms_off: 0u32,
+                arms_len: 0u16,
+            };
+            pcre_lower(mut cc, mut p, u, ast, sub.body, .Any, 0)?;
+            if sub.kind is .PosBehind | .NegBehind {
+                let _ = pcre_emit(mut cc, .MatchAtTarget)?;
+            } else {
+                let _ = pcre_emit(mut cc, .Match)?;
+            };
+        };
+    };
+    let anchored: bool = pcre_is_anchored(ast, root, 0);
+    let anchored_search: bool = pcre_is_anchored_search(ast, root, 0);
+    let plan: PcrePlan = pcre_extract_plan(ast, p.sets, sets, root, anchored);
+    let is_linear: bool = !ast.has_reset_start
+        && active_captures == 0
+        && cc.loop_slots == 0
+        && cc.atom_slots == 0
+        && cc.subs.len() == 0;
+    let pc0_targeted: bool = false;
+    for i in 0..cc.ops.len() {
+        match cc.ops[i] {
+            .Jump { to } => {
+                is_linear = false;
+                if to == 0u32 { pc0_targeted = true };
+            },
+            .Split { first, second } => {
+                is_linear = false;
+                if first == 0u32 || second == 0u32 { pc0_targeted = true };
+            },
+            .RepSet { possessive, .. } | .RepBytes { possessive, .. } => {
+                if !possessive { is_linear = false };
+            },
+            .Byte { .. } | .Bytes { .. } | .Char { .. } | .Set { .. }
+            | .Anchor { .. } | .WordBound { .. } | .Grapheme
+            | .LookAheadLit { .. } | .LookBehindLit { .. } | .LookAheadSet { .. } | .LookBehindSet { .. }
+            | .Match => (),
+            _ => { is_linear = false; },
+        };
+    };
+    let lit_covers_masks: bool = false;
+    let lit_skip_pc: u32 = 0u32;
+    let lit_skip_bytes: u64 = 0;
+    if !anchored && !anchored_search && !ast.has_start_search {
+        if plan.start_scan is .Lit { lit, behind_shift } {
+            let lv: [u8] = lit.bytes.view_of();
+            if behind_shift == 0 && !lit.any_fold && lv.len > 0 {
+                if lv.len >= plan.pos_masks.len.to_u64()
+                    && plan.start_mask.allows(lv[0])
+                    && pcre_pos_masks_ok(plan.pos_masks, lv, 0)
+                {
+                    lit_covers_masks = true;
+                };
+                if !pc0_targeted && cc.ops.len() > 0 {
+                    match cc.ops[0] {
+                        .Byte { b } => {
+                            if lv[0] == b {
+                                lit_skip_pc = 1u32;
+                                lit_skip_bytes = 1;
+                            };
+                        },
+                        .Bytes { off, len } => {
+                            let o: u64 = off.to_u64();
+                            let l: u64 = len.to_u64();
+                            if l <= lv.len && pcre_exact_holds(lv, 0, cc.lit_pool.view_of()[o..o + l]) {
+                                lit_skip_pc = 1u32;
+                                lit_skip_bytes = l;
+                            };
+                        },
+                        _ => (),
+                    };
+                };
+            };
+        };
+    };
+    let folds: Vec<regex.ucd.Fold> = if ast.has_icase_u_backref {
+        pcre_sorted_folds()
+    } else {
+        Vec.new()
+    };
+    PcreMatcher {
+        ops: move cc.ops,
+        lit_pool: move cc.lit_pool,
+        sets: move sets,
+        subs: move cc.subs,
+        look_arms: move look_arms,
+        folds: move folds,
+        capture_names: pike_clone_names(p.capture_names),
+        cap_aliases: move ast.cap_aliases,
+        captures: p.captures,
+        active_captures,
+        loop_slots: cc.loop_slots,
+        atom_slots: cc.atom_slots,
+        lit_skip_pc,
+        lit_skip_bytes,
+        anchored,
+        anchored_search,
+        has_start_search: ast.has_start_search,
+        has_reset_start: ast.has_reset_start,
+        is_linear,
+        lit_covers_masks,
+        plan,
+    }
+}
+
+/// Whether `m` contains a `\K` (`ResetStart`) match-start reset operator.
+fn PcreMatcher.has_reset_start(m: PcreMatcher) -> bool {
+    m.has_reset_start
+}
+
+/// Whether `m` uses no line/text anchors, lookarounds, or backreferences and cannot match `\n`
+/// (nor `\r` when `crlf` is set), so `-U` matches standard line-by-line search.
+fn PcreMatcher.allows_line_mode(m: PcreMatcher, crlf: bool) -> bool {
+    let lits: [u8] = m.lit_pool.view_of();
+    for i: u64 in 0..m.ops.len() {
+        match m.ops[i] {
+            .Byte { b } => if b == 10u8 || (crlf && b == 13u8) { return false },
+            .Bytes { off, len } | .RepBytes { off, len, .. } => {
+                let o: u64 = off.to_u64();
+                let hi: u64 = o + len.to_u64();
+                for k in o..hi {
+                    let b: u8 = lits[k];
+                    if b == 10u8 || (crlf && b == 13u8) { return false };
+                };
+            },
+            .Char { ch } => if ch == 10u32 || (crlf && ch == 13u32) { return false },
+            .Set { id } => {
+                let s: PcreSet = m.sets[id.to_u64()];
+                if pcre_set_holds_ascii(s, 10u8) || (crlf && pcre_set_holds_ascii(s, 13u8)) { return false };
+            },
+            .RepSet { set_id, .. } | .RepSetLazy { set_id, .. } => {
+                let s: PcreSet = m.sets[set_id.to_u64()];
+                if pcre_set_holds_ascii(s, 10u8) || (crlf && pcre_set_holds_ascii(s, 13u8)) { return false };
+            },
+            .Anchor { .. } | .Look { .. } | .LookAheadLit { .. } | .LookBehindLit { .. }
+            | .LookAheadSet { .. } | .LookBehindSet { .. } | .Backref { .. } | .Grapheme => return false,
+            _ => (),
+        };
+    };
+    true
+}
+
+priv fn pcre_scratch_new(active_captures: u64, loop_slots: u64, atom_slots: u64, is_linear: bool) -> PcreScratch {
+    if is_linear {
+        return PcreScratch {
+            caps: Vec.new(),
+            open_caps: Vec.new(),
+            loops: Vec.new(),
+            trail: Vec.new(),
+            choices: Vec.new(),
+            atoms: Vec.new(),
+            look_starts: Vec.new(),
+            alt_hits: Vec.new(),
+            alt_buf_len: 0,
+            alt_buf_tag: 0,
+            alt_last_from: 0,
+        }
+    };
+    let nslots: u64 = (active_captures + 1) * 2;
+    let oslots: u64 = if active_captures > 0 { active_captures + 1 } else { 0 };
+    PcreScratch {
+        caps: Vec.filled(nslots, PCRE_UNSET),
+        open_caps: if oslots > 0 { Vec.filled(oslots, PCRE_UNSET) } else { Vec.new() },
+        loops: if loop_slots > 0 { Vec.filled(loop_slots, PCRE_UNSET) } else { Vec.new() },
+        trail: Vec.new(),
+        choices: Vec.new(),
+        atoms: if atom_slots > 0 { Vec.filled(atom_slots, 0u32) } else { Vec.new() },
+        look_starts: Vec.new(),
+        alt_hits: Vec.new(),
+        alt_buf_len: 0,
+        alt_buf_tag: 0,
+        alt_last_from: 0,
+    }
+}
+
+/// Allocate reusable VM scratch buffers sized for `m`.
+fn PcreMatcher.scratch(m: PcreMatcher) -> PcreScratch {
+    pcre_scratch_new(m.active_captures, m.loop_slots, m.atom_slots, m.is_linear)
+}
+
+/// Reset per-buffer cached alternation hit offsets before scanning a new buffer.
+fn PcreScratch.reset_buf(mut sc: PcreScratch) {
+    for i in 0..sc.alt_hits.len() {
+        sc.alt_hits[i] = PCRE_UNSET;
+    };
+    sc.alt_buf_len = 0;
+    sc.alt_buf_tag = 0;
+    sc.alt_last_from = 0;
+}
+
+/// Capture group names in 1-based open-paren order (`""` if unnamed; index `i` is group `i + 1`).
+fn PcreMatcher.capture_names(m: PcreMatcher) -> [str] {
+    m.capture_names.slice(0, m.capture_names.len())
+}
+
+/// 1-based capture group index for `name`, or `None` if no capture group has that name.
+fn PcreMatcher.capture_index(m: PcreMatcher, name: str) -> Option<u32> {
+    if name.len == 0 { return Option.None };
+    for i: u64 in 0..m.cap_aliases.len() {
+        if m.cap_aliases[i].name == name {
+            return Option.Some(m.cap_aliases[i].idx)
+        };
+    };
+    Option.None
+}
+
+@inline
+priv fn pcre_step_utf8(hay: [u8], pos: u64) -> u64 {
+    let b: u8 = hay[pos];
+    if b < 128u8 { return pos + 1 };
+    let w: u64 = match_utf8(hay, pos);
+    pos + (if w > 0 { w } else { 1 })
+}
+
+/// Stateless straight-line `O(n)` execution for `m.is_linear == true` (`PCRE_UNSET` = no match,
+/// else match end offset `0..=hay.len`; zero backtracking, so no step budget applies).
+priv fn pcre_run_linear(
+    ops: [PcreOp],
+    sets: [PcreSet],
+    lits: [u8],
+    hay: [u8],
+    entry_pc: u32,
+    start_pos: u64,
+    search_start: u64,
+) -> u64 {
+    let pc: u64 = entry_pc.to_u64();
+    let pos: u64 = start_pos;
+    loop {
+        match ops[pc] {
+            .Byte { b } => {
+                if pos >= hay.len || hay[pos] != b { return PCRE_UNSET };
+                pos += 1;
+                pc += 1;
+            },
+            .Bytes { off, len } => {
+                let o: u64 = off.to_u64();
+                let l: u64 = len.to_u64();
+                if !pcre_exact_holds(hay, pos, lits[o..o + l]) { return PCRE_UNSET };
+                pos += l;
+                pc += 1;
+            },
+            .Char { ch } => {
+                let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                if w == 0 || sc_val != ch.to_u64() { return PCRE_UNSET };
+                pos += w;
+                pc += 1;
+            },
+            .Set { id } => {
+                if pos >= hay.len { return PCRE_UNSET };
+                let b: u8 = hay[pos];
+                if b < 128u8 {
+                    if !pcre_set_holds_ascii(sets[id.to_u64()], b) { return PCRE_UNSET };
+                    pos += 1;
+                } else {
+                    let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                    if w == 0 || !pcre_set_holds(sets[id.to_u64()], sc_val) { return PCRE_UNSET };
+                    pos += w;
+                };
+                pc += 1;
+            },
+            .RepSet { set_id, min, max, .. } => {
+                let set: PcreSet = sets[set_id.to_u64()];
+                let has_wide: bool = set.wide.len() > 0;
+                let min_u: u64 = min.to_u64();
+                let max_u: u64 = if max == std.u32.MAX { std.u64.MAX } else { max.to_u64() };
+                let matched: u64 = 0;
+                while matched < max_u && pos < hay.len {
+                    let b: u8 = hay[pos];
+                    if b < 128u8 {
+                        if !pcre_set_holds_ascii(set, b) { break };
+                        pos += 1;
+                        matched += 1;
+                    } else {
+                        if !has_wide { break };
+                        let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                        if w == 0 || !pcre_set_holds(set, sc_val) { break };
+                        pos += w;
+                        matched += 1;
+                    };
+                };
+                if matched < min_u { return PCRE_UNSET };
+                pc += 1;
+            },
+            .RepBytes { off, len, min, max, .. } => {
+                let o: u64 = off.to_u64();
+                let l: u64 = len.to_u64();
+                let pat_sl: [u8] = lits[o..o + l];
+                let min_u: u64 = min.to_u64();
+                let max_u: u64 = if max == std.u32.MAX { std.u64.MAX } else { max.to_u64() };
+                let matched: u64 = 0;
+                while matched < max_u && pcre_exact_holds(hay, pos, pat_sl) {
+                    pos += l;
+                    matched += 1;
+                };
+                if matched < min_u { return PCRE_UNSET };
+                pc += 1;
+            },
+            .Anchor { kind } => {
+                if !pcre_check_anchor(kind, hay, pos, search_start) { return PCRE_UNSET };
+                pc += 1;
+            },
+            .WordBound { set_id, negate } => {
+                if !pcre_check_word_bound(sets[set_id.to_u64()], negate, hay, pos) { return PCRE_UNSET };
+                pc += 1;
+            },
+            .Grapheme => {
+                let next_p: u64 = pcre_grapheme_end(hay, pos);
+                if next_p <= pos { return PCRE_UNSET };
+                pos = next_p;
+                pc += 1;
+            },
+            .LookAheadLit { off, len, positive } => {
+                let o: u64 = off.to_u64();
+                let l: u64 = len.to_u64();
+                if pcre_exact_holds(hay, pos, lits[o..o + l]) != positive { return PCRE_UNSET };
+                pc += 1;
+            },
+            .LookBehindLit { off, len, positive } => {
+                let o: u64 = off.to_u64();
+                let l: u64 = len.to_u64();
+                let hit: bool = pos >= l && pcre_exact_holds(hay, pos - l, lits[o..o + l]);
+                if hit != positive { return PCRE_UNSET };
+                pc += 1;
+            },
+            .LookAheadSet { set_id, positive } => {
+                let hit: bool = if pos >= hay.len {
+                    false
+                } else if hay[pos] < 128u8 {
+                    pcre_set_holds_ascii(sets[set_id.to_u64()], hay[pos])
+                } else {
+                    let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                    w > 0 && pcre_set_holds(sets[set_id.to_u64()], sc_val)
+                };
+                if hit != positive { return PCRE_UNSET };
+                pc += 1;
+            },
+            .LookBehindSet { set_id, positive } => {
+                let hit: bool = if pos == 0 {
+                    false
+                } else if hay[pos - 1] < 128u8 {
+                    pcre_set_holds_ascii(sets[set_id.to_u64()], hay[pos - 1])
+                } else {
+                    match pcre_prev_scalar(hay, pos) {
+                        .Some(prev) => {
+                            let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, prev);
+                            w > 0 && pcre_set_holds(sets[set_id.to_u64()], sc_val)
+                        },
+                        .None => false,
+                    }
+                };
+                if hit != positive { return PCRE_UNSET };
+                pc += 1;
+            },
+            .Match => return pos,
+            _ => return PCRE_UNSET,
+        };
+    }
+}
+
+/// Scratch-free search for `m.is_linear == true`, returning `(lo, hi)` in registers (`lo == PCRE_UNSET` on miss).
+priv fn pcre_search_linear(m: PcreMatcher, hay: [u8], at: u64) -> (u64, u64) {
+    if hay.len < m.plan.min_line_bytes { return (PCRE_UNSET, 0) };
+    let start_floor: u64 = if at > m.plan.min_behind_bytes { at } else { m.plan.min_behind_bytes };
+    if start_floor > hay.len { return (PCRE_UNSET, 0) };
+    let pos: u64 = align_utf8_ceil(hay, start_floor);
+    let ops: [PcreOp] = m.ops.view_of();
+    let sets: [PcreSet] = m.sets.view_of();
+    let lits: [u8] = m.lit_pool.view_of();
+    if m.anchored {
+        if pos > 0 || hay.len < m.plan.min_match_bytes { return (PCRE_UNSET, 0) };
+        if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return (PCRE_UNSET, 0) };
+        if !pcre_pos_masks_ok(m.plan.pos_masks, hay, 0) { return (PCRE_UNSET, 0) };
+        let hi: u64 = pcre_run_linear(ops, sets, lits, hay, 0u32, 0, at);
+        return if hi <= hay.len { (0, hi) } else { (PCRE_UNSET, 0) }
+    };
+    if m.anchored_search {
+        if pos != at || hay.len - pos < m.plan.min_match_bytes { return (PCRE_UNSET, 0) };
+        if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return (PCRE_UNSET, 0) };
+        if !pcre_pos_masks_ok(m.plan.pos_masks, hay, pos) { return (PCRE_UNSET, 0) };
+        let hi: u64 = pcre_run_linear(ops, sets, lits, hay, 0u32, pos, at);
+        return if hi <= hay.len { (pos, hi) } else { (PCRE_UNSET, 0) }
+    };
+    let min_m: u64 = m.plan.min_match_bytes;
+    let smask: ByteMask = m.plan.start_mask;
+    let pm: PcrePosMasks = m.plan.pos_masks;
+    let covers: bool = m.lit_covers_masks;
+    let skip_pc: u32 = m.lit_skip_pc;
+    let skip_b: u64 = m.lit_skip_bytes;
+    loop {
+        match m.plan.start_scan {
+            .Lit { lit, behind_shift } => {
+                if pos < behind_shift { pos = behind_shift };
+                if pos > hay.len { return (PCRE_UNSET, 0) };
+                let hit: u64 = pcre_lit_find(lit, hay, pos - behind_shift);
+                if hit >= hay.len || hit + behind_shift > hay.len { return (PCRE_UNSET, 0) };
+                pos = hit + behind_shift;
+            },
+            .Skip { kind } => {
+                let hit: u64 = skip_next(kind, hay, pos);
+                if hit >= hay.len { return (PCRE_UNSET, 0) };
+                pos = hit;
+            },
+            .WordStart { .. } => {
+                let hit: u64 = pcre_next_word_start(hay, pos);
+                if hit >= hay.len { return (PCRE_UNSET, 0) };
+                pos = hit;
+            },
+            .None => (),
+        };
+        if hay.len - pos < min_m { return (PCRE_UNSET, 0) };
+        let quick_ok: bool = covers;
+        if !quick_ok {
+            quick_ok = true;
+            if pos < hay.len && !smask.allows(hay[pos]) {
+                quick_ok = false;
+            } else if pm.len > 0u8 && !pcre_pos_masks_ok(pm, hay, pos) {
+                quick_ok = false;
+            };
+        };
+        if quick_ok {
+            let hi: u64 = pcre_run_linear(ops, sets, lits, hay, skip_pc, pos + skip_b, at);
+            if hi <= hay.len { return (pos, hi) };
+        };
+        if pos >= hay.len { return (PCRE_UNSET, 0) };
+        pos = pcre_step_utf8(hay, pos);
+    }
+}
+
+/// Whether `hay` contains a match of `m`.
+fn PcreMatcher.is_match(m: PcreMatcher, hay: [u8]) -> bool {
+    if m.is_linear {
+        let (lo, _): (u64, u64) = pcre_search_linear(m, hay, 0);
+        return lo != PCRE_UNSET
+    };
+    m.find_at(hay, 0) is .Some(_)
+}
+
+/// Leftmost-first match of `m` in `hay`.
+fn PcreMatcher.find(m: PcreMatcher, hay: [u8]) -> Option<Span> {
+    m.find_at(hay, 0)
+}
+
+/// Leftmost-first match of `m` in `hay` starting at or after byte `at`, reusing `sc`.
+fn PcreMatcher.find_at_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch) -> Option<Span> {
+    if at > hay.len { return Option.None };
+    if m.anchored && at > 0 { return Option.None };
+    if m.is_linear {
+        let (lo, hi): (u64, u64) = pcre_search_linear(m, hay, at);
+        return if lo != PCRE_UNSET { Option.Some(Span { lo, hi }) } else { Option.None }
+    };
+    if pcre_search_into_scratch(m, hay, at, mut sc) {
+        Option.Some(Span { lo: sc.caps[0], hi: sc.caps[1] })
+    } else {
+        Option.None
+    }
+}
+
+/// Leftmost-first match of `m` in `hay` starting at or after byte `at`.
+fn PcreMatcher.find_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Span> {
+    if at > hay.len { return Option.None };
+    if m.anchored && at > 0 { return Option.None };
+    if hay.len < m.plan.min_line_bytes { return Option.None };
+    if m.is_linear {
+        let (lo, hi): (u64, u64) = pcre_search_linear(m, hay, at);
+        return if lo != PCRE_UNSET { Option.Some(Span { lo, hi }) } else { Option.None }
+    };
+    let sc: PcreScratch = m.scratch();
+    if pcre_search_into_scratch(m, hay, at, mut sc) {
+        Option.Some(Span { lo: sc.caps[0], hi: sc.caps[1] })
+    } else {
+        Option.None
+    }
+}
+
+/// Whether `hay` contains at least one valid multiline match of `m` (ignoring a zero-width match
+/// at `hay.len` when `drop_eof_after_nl` is set).
+fn PcreMatcher.has_multiline_match(m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool) -> bool {
+    if hay.len < m.plan.min_line_bytes { return false };
+    if m.is_linear {
+        let (lo, hi): (u64, u64) = pcre_search_linear(m, hay, 0);
+        if lo == PCRE_UNSET { return false };
+        let end_hi: u64 = if hi < lo { lo } else { hi };
+        return !(lo == end_hi && lo == hay.len && drop_eof_after_nl)
+    };
+    let sc: PcreScratch = m.scratch();
+    if !pcre_search_into_scratch(m, hay, 0, mut sc) { return false };
+    let lo: u64 = sc.caps[0];
+    let hi: u64 = if sc.caps[1] < lo { lo } else { sc.caps[1] };
+    !(lo == hi && lo == hay.len && drop_eof_after_nl)
+}
+
+/// Zero-allocation count of all non-overlapping leftmost-first matches of `m` in `hay`, applying
+/// ripgrep's zero-width step and optional trailing-newline EOF empty-match suppression.
+fn PcreMatcher.count_all(m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool) -> u64 {
+    if hay.len < m.plan.min_line_bytes { return 0 };
+    let count: u64 = 0;
+    let pos: u64 = 0;
+    let has_last_ne: bool = false;
+    let last_ne_end: u64 = 0;
+    if m.is_linear {
+        loop {
+            if pos > hay.len || (m.anchored && pos > 0) { break };
+            let (lo, raw_hi): (u64, u64) = pcre_search_linear(m, hay, pos);
+            if lo == PCRE_UNSET { break };
+            let hi: u64 = if raw_hi < lo { lo } else { raw_hi };
+            if lo < hi {
+                count += 1;
+                has_last_ne = true;
+                last_ne_end = hi;
+                pos = if hi > pos { hi } else if pos < hay.len { pcre_step_utf8(hay, pos) } else { break };
+            } else {
+                if has_last_ne && lo == last_ne_end {
+                    if pos >= hay.len { break };
+                    pos = pcre_step_utf8(hay, pos);
+                    continue
+                };
+                if lo == hay.len && drop_eof_after_nl { break };
+                count += 1;
+                let base: u64 = if hi > pos { hi } else { pos };
+                if base >= hay.len { break };
+                pos = pcre_step_utf8(hay, base);
+            };
+        };
+        return count
+    };
+    let sc: PcreScratch = m.scratch();
+    loop {
+        if pos > hay.len || (m.anchored && pos > 0) { break };
+        if !pcre_search_into_scratch(m, hay, pos, mut sc) { break };
+        let lo: u64 = sc.caps[0];
+        let raw_hi: u64 = sc.caps[1];
+        let hi: u64 = if raw_hi < lo { lo } else { raw_hi };
+        if lo < hi {
+            count += 1;
+            has_last_ne = true;
+            last_ne_end = hi;
+            pos = if hi > pos { hi } else if pos < hay.len { pcre_step_utf8(hay, pos) } else { break };
+        } else {
+            if has_last_ne && lo == last_ne_end {
+                if pos >= hay.len { break };
+                pos = pcre_step_utf8(hay, pos);
+                continue
+            };
+            if lo == hay.len && drop_eof_after_nl { break };
+            count += 1;
+            let base: u64 = if hi > pos { hi } else { pos };
+            if base >= hay.len { break };
+            pos = pcre_step_utf8(hay, base);
+        };
+    };
+    count
+}
+
+/// Leftmost-first match of `m` in `hay` at or after byte `at`, returning capture group spans
+/// (`0` = full match, `1..=captures` = explicit groups).
+fn PcreMatcher.captures_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Vec<Option<Span>>> {
+    if at > hay.len { return Option.None };
+    if m.anchored && at > 0 { return Option.None };
+    if hay.len < m.plan.min_line_bytes { return Option.None };
+    let groups: u64 = m.captures + 1;
+    if m.is_linear {
+        let (lo, hi): (u64, u64) = pcre_search_linear(m, hay, at);
+        if lo == PCRE_UNSET { return Option.None };
+        let out: Vec<Option<Span>> = Vec.with_capacity(groups);
+        out.push(Option.Some(Span { lo, hi }));
+        for _g: u64 in 1..groups { out.push(Option.None); };
+        return Option.Some(move out)
+    };
+    let sc: PcreScratch = m.scratch();
+    if !pcre_search_into_scratch(m, hay, at, mut sc) {
+        return Option.None
+    };
+    let out: Vec<Option<Span>> = Vec.with_capacity(groups);
+    for g: u64 in 0..groups {
+        if g <= m.active_captures {
+            let lo: u64 = sc.caps[g * 2];
+            let hi: u64 = sc.caps[g * 2 + 1];
+            if lo != PCRE_UNSET && hi != PCRE_UNSET {
+                out.push(Option.Some(Span { lo, hi }));
+            } else {
+                out.push(Option.None);
+            };
+        } else {
+            out.push(Option.None);
+        };
+    };
+    Option.Some(move out)
+}
+
+/// Leftmost-first captures of `m` in `hay` at or after byte `at`, failing explicitly when the
+/// backtracking search exceeds `PCRE_STEP_BUDGET`.
+///
+/// `captures_at` answers `Option.None` both for "no match" and for "budget exhausted"; the
+/// fallible form keeps them distinct so `RegExp.prototype.exec` can throw `RangeError` instead
+/// of silently reporting no match.
+fn PcreMatcher.try_captures_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Vec<Option<Span>>> fails { MatchLimitExceeded } {
+    if at > hay.len { return Option.None };
+    if m.anchored && at > 0 { return Option.None };
+    if hay.len < m.plan.min_line_bytes { return Option.None };
+    let groups: u64 = m.captures + 1;
+    if m.is_linear {
+        let (lo, hi): (u64, u64) = pcre_search_linear(m, hay, at);
+        if lo == PCRE_UNSET { return Option.None };
+        let out: Vec<Option<Span>> = Vec.with_capacity(groups);
+        out.push(Option.Some(Span { lo, hi }));
+        for _g: u64 in 1..groups { out.push(Option.None); };
+        return Option.Some(move out)
+    };
+    let sc: PcreScratch = m.scratch();
+    if !pcre_search_into_scratch(m, hay, at, mut sc) {
+        if pcre_did_exceed_budget(sc) { fail MatchLimitExceeded {} };
+        return Option.None
+    };
+    let out: Vec<Option<Span>> = Vec.with_capacity(groups);
+    for g: u64 in 0..groups {
+        if g <= m.active_captures {
+            let lo: u64 = sc.caps[g * 2];
+            let hi: u64 = sc.caps[g * 2 + 1];
+            if lo != PCRE_UNSET && hi != PCRE_UNSET {
+                out.push(Option.Some(Span { lo, hi }));
+            } else {
+                out.push(Option.None);
+            };
+        } else {
+            out.push(Option.None);
+        };
+    };
+    Option.Some(move out)
+}
+
+/// Reset capture and loop slots to `PCRE_UNSET` after an attempt that wrote without trailing.
+@inline
+priv fn pcre_reset_slots(mut sc: PcreScratch) {
+    let nc: u64 = sc.caps.len();
+    for i: u64 in 0..nc { sc.caps[i] = PCRE_UNSET; };
+    let no: u64 = sc.open_caps.len();
+    for i: u64 in 0..no { sc.open_caps[i] = PCRE_UNSET; };
+    let nl: u64 = sc.loops.len();
+    for i: u64 in 0..nl { sc.loops[i] = PCRE_UNSET; };
+}
+
+/// Whether `hay` contains a match of `m`, failing explicitly on `MatchLimitExceeded`.
+fn PcreMatcher.try_is_match(m: PcreMatcher, hay: [u8]) -> bool fails { MatchLimitExceeded } {
+    if m.is_linear {
+        let (lo, _): (u64, u64) = pcre_search_linear(m, hay, 0);
+        return lo != PCRE_UNSET
+    };
+    m.try_find_at(hay, 0)? is .Some(_)
+}
+
+/// Leftmost-first match of `m` in `hay`, failing explicitly on `MatchLimitExceeded`.
+fn PcreMatcher.try_find(m: PcreMatcher, hay: [u8]) -> Option<Span> fails { MatchLimitExceeded } {
+    m.try_find_at(hay, 0)?
+}
+
+/// Leftmost-first match of `m` in `hay` starting at or after byte `at`, reusing `sc` and failing on `MatchLimitExceeded`.
+@inline
+priv fn pcre_clear_budget(mut sc: PcreScratch) {
+    sc.budget_hit = false;
+}
+
+@inline
+priv fn pcre_did_exceed_budget(sc: PcreScratch) -> bool {
+    sc.budget_hit
+}
+
+fn PcreMatcher.try_find_at_scratch(
+    m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch,
+) -> Option<Span> fails { MatchLimitExceeded } {
+    pcre_clear_budget(mut sc);
+    if at > hay.len { return Option.None };
+    if m.anchored && at > 0 { return Option.None };
+    if m.is_linear {
+        let (lo, hi): (u64, u64) = pcre_search_linear(m, hay, at);
+        return if lo != PCRE_UNSET { Option.Some(Span { lo, hi }) } else { Option.None }
+    };
+    if pcre_search_into_scratch(m, hay, at, mut sc) {
+        Option.Some(Span { lo: sc.caps[0], hi: sc.caps[1] })
+    } else if pcre_did_exceed_budget(sc) {
+        fail MatchLimitExceeded {}
+    } else {
+        Option.None
+    }
+}
+
+/// Leftmost-first match of `m` in `hay` starting at or after byte `at`, failing on `MatchLimitExceeded`.
+fn PcreMatcher.try_find_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Span> fails { MatchLimitExceeded } {
+    if at > hay.len { return Option.None };
+    if m.anchored && at > 0 { return Option.None };
+    if hay.len < m.plan.min_line_bytes { return Option.None };
+    if m.is_linear {
+        let (lo, hi): (u64, u64) = pcre_search_linear(m, hay, at);
+        return if lo != PCRE_UNSET { Option.Some(Span { lo, hi }) } else { Option.None }
+    };
+    let sc: PcreScratch = m.scratch();
+    m.try_find_at_scratch(hay, at, mut sc)?
+}
+
+/// Fallible `has_multiline_match` propagating `MatchLimitExceeded`.
+fn PcreMatcher.try_has_multiline_match(
+    m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool,
+) -> bool fails { MatchLimitExceeded } {
+    if hay.len < m.plan.min_line_bytes { return false };
+    if m.is_linear {
+        let (lo, hi): (u64, u64) = pcre_search_linear(m, hay, 0);
+        if lo == PCRE_UNSET { return false };
+        let end_hi: u64 = if hi < lo { lo } else { hi };
+        return !(lo == end_hi && lo == hay.len && drop_eof_after_nl)
+    };
+    let sc: PcreScratch = m.scratch();
+    if !pcre_search_into_scratch(m, hay, 0, mut sc) {
+        if pcre_did_exceed_budget(sc) { fail MatchLimitExceeded {} };
+        return false
+    };
+    let lo: u64 = sc.caps[0];
+    let hi: u64 = if sc.caps[1] < lo { lo } else { sc.caps[1] };
+    !(lo == hi && lo == hay.len && drop_eof_after_nl)
+}
+
+/// Fallible `count_all` propagating `MatchLimitExceeded`.
+fn PcreMatcher.try_count_all(
+    m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool,
+) -> u64 fails { MatchLimitExceeded } {
+    if hay.len < m.plan.min_line_bytes { return 0 };
+    if m.is_linear {
+        return m.count_all(hay, drop_eof_after_nl)
+    };
+    let count: u64 = 0;
+    let pos: u64 = 0;
+    let has_last_ne: bool = false;
+    let last_ne_end: u64 = 0;
+    let sc: PcreScratch = m.scratch();
+    loop {
+        if pos > hay.len || (m.anchored && pos > 0) { break };
+        if !pcre_search_into_scratch(m, hay, pos, mut sc) {
+            if pcre_did_exceed_budget(sc) { fail MatchLimitExceeded {} };
+            break
+        };
+        let lo: u64 = sc.caps[0];
+        let raw_hi: u64 = sc.caps[1];
+        let hi: u64 = if raw_hi < lo { lo } else { raw_hi };
+        if lo < hi {
+            count += 1;
+            has_last_ne = true;
+            last_ne_end = hi;
+            pos = if hi > pos { hi } else if pos < hay.len { pcre_step_utf8(hay, pos) } else { break };
+        } else {
+            if has_last_ne && lo == last_ne_end {
+                if pos >= hay.len { break };
+                pos = pcre_step_utf8(hay, pos);
+                continue
+            };
+            if lo == hay.len && drop_eof_after_nl { break };
+            count += 1;
+            let base: u64 = if hi > pos { hi } else { pos };
+            if base >= hay.len { break };
+            pos = pcre_step_utf8(hay, base);
+        };
+    };
+    count
+}
+
+/// Search `hay` from `at` for the first match, writing capture offsets into `sc.caps`.
+/// `steps` accumulates across every candidate start offset (a whole-search `match_limit`, not a
+/// per-attempt reset) and `sc.budget_hit = true` whenever `PCRE_STEP_BUDGET` is exceeded.
+priv fn pcre_search_into_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch) -> bool {
+    sc.search_start = at;
+    sc.budget_hit = false;
+    sc.trail.clear();
+    sc.choices.clear();
+    let has_state: bool = m.active_captures > 0 || m.loop_slots > 0;
+    if has_state { pcre_reset_slots(mut sc); };
+    if hay.len < m.plan.min_line_bytes { return false };
+    let start_floor: u64 = if at > m.plan.min_behind_bytes { at } else { m.plan.min_behind_bytes };
+    if start_floor > hay.len { return false };
+    let pos: u64 = align_utf8_ceil(hay, start_floor);
+    let steps: u64 = 0;
+    if m.anchored {
+        if pos > 0 || hay.len < m.plan.min_match_bytes { return false };
+        if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return false };
+        if !pcre_pos_masks_ok(m.plan.pos_masks, hay, 0) { return false };
+        let out: ExecOutcome = pcre_run_sub_scratch(m, hay, 0u32, 0, 0, PCRE_NO_TARGET, mut sc, mut steps, 0);
+        if out is .BudgetExceeded {
+            sc.trail.clear();
+            if has_state { pcre_reset_slots(mut sc); };
+            sc.budget_hit = true;
+            return false
+        };
+        return out is .Matched
+    };
+    if m.anchored_search {
+        if pos != at || hay.len - pos < m.plan.min_match_bytes { return false };
+        if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return false };
+        if !pcre_pos_masks_ok(m.plan.pos_masks, hay, pos) { return false };
+        let out: ExecOutcome = pcre_run_sub_scratch(m, hay, 0u32, pos, pos, PCRE_NO_TARGET, mut sc, mut steps, 0);
+        if out is .BudgetExceeded {
+            sc.trail.clear();
+            if has_state { pcre_reset_slots(mut sc); };
+            sc.budget_hit = true;
+            return false
+        };
+        return out is .Matched
+    };
+    let min_m: u64 = m.plan.min_match_bytes;
+    let smask: ByteMask = m.plan.start_mask;
+    let pm: PcrePosMasks = m.plan.pos_masks;
+    let covers: bool = m.lit_covers_masks;
+    let skip_pc: u32 = m.lit_skip_pc;
+    let skip_b: u64 = m.lit_skip_bytes;
+    loop {
+        match m.plan.start_scan {
+            .Lit { lit, behind_shift } => {
+                if pos < behind_shift { pos = behind_shift };
+                if pos > hay.len { return false };
+                let hit: u64 = pcre_lit_find(lit, hay, pos - behind_shift);
+                if hit >= hay.len || hit + behind_shift > hay.len { return false };
+                pos = hit + behind_shift;
+            },
+            .Skip { kind } => {
+                let hit: u64 = skip_next(kind, hay, pos);
+                if hit >= hay.len { return false };
+                pos = hit;
+            },
+            .WordStart { .. } => {
+                let hit: u64 = pcre_next_word_start(hay, pos);
+                if hit >= hay.len { return false };
+                pos = hit;
+            },
+            .None => (),
+        };
+        if hay.len - pos < min_m { return false };
+        let quick_ok: bool = covers;
+        if !quick_ok {
+            quick_ok = true;
+            if pos < hay.len && !smask.allows(hay[pos]) {
+                quick_ok = false;
+            } else if pm.len > 0u8 && !pcre_pos_masks_ok(pm, hay, pos) {
+                quick_ok = false;
+            };
+        };
+        if quick_ok {
+            let out: ExecOutcome = pcre_run_sub_scratch(
+                m, hay, skip_pc, pos + skip_b, pos, PCRE_NO_TARGET, mut sc, mut steps, 0,
+            );
+            match out {
+                .Matched => return true,
+                .BudgetExceeded => {
+                    sc.trail.clear();
+                    if has_state { pcre_reset_slots(mut sc); };
+                    sc.budget_hit = true;
+                    return false
+                },
+                .NoMatch => (),
+            };
+            sc.trail.clear();
+            if has_state { pcre_reset_slots(mut sc); };
+            // A failed attempt near the shared budget aborts here instead of retrying every
+            // remaining offset, because the next attempt would start already over the limit.
+            if steps >= PCRE_STEP_BUDGET {
+                sc.budget_hit = true;
+                return false
+            };
+        };
+        if pos >= hay.len { return false };
+        pos = pcre_step_utf8(hay, pos);
+    }
+}
+
+/// Result of running one VM program or lookaround sub-program.
+priv copy enum ExecOutcome {
+    Matched,
+    NoMatch,
+    BudgetExceeded,
+}
+
+/// Backtrack choice frame (`back_min != PCRE_UNSET` marks a greedy `RepSet`/`RepBytes` backtrack cursor).
+priv copy struct PcreChoice {
+    pc: u32,
+    trail_len: u32,
+    back_step: u32,
+    pos: u64,
+    back_min: u64,
+}
+
+/// Which slot table a trail undo record restores.
+priv copy enum PcreTrailKind {
+    Cap,
+    OpenCap,
+    Loop,
+}
+
+/// One undo record on the backtracking trail.
+priv copy struct PcreTrail {
+    kind: PcreTrailKind,
+    slot: u16,
+    prev: u64,
+}
+
+/// Restore `caps`, `open_caps`, and `loops` by popping trail entries down to `target_len`.
+priv fn pcre_unwind(
+    mut trail: Vec<PcreTrail>,
+    target_len: u64,
+    mut caps: Vec<u64>,
+    mut open_caps: Vec<u64>,
+    mut loops: Vec<u64>,
+) {
+    while trail.len() > target_len {
+        let t: PcreTrail = try { trail.pop()? } catch { std.NotFound => break };
+        match t.kind {
+            .Cap => { caps[t.slot.to_u64()] = t.prev; },
+            .OpenCap => { open_caps[t.slot.to_u64()] = t.prev; },
+            .Loop => { loops[t.slot.to_u64()] = t.prev; },
+        };
+    }
+}
+
+/// Decode one valid UTF-8 scalar at `hay[pos..]`, returning `(scalar, byte_width)` or `(0, 0)` on ill-formed bytes.
+@inline
+@overflow(wrap)
+priv fn pcre_decode_utf8(hay: [u8], pos: u64) -> (u64, u64) {
+    if pos >= hay.len { return (0, 0) };
+    let b: u8 = hay[pos];
+    if b < 128u8 { return (b.to_u64(), 1) };
+    let w: u64 = match_utf8(hay, pos);
+    if w < 2 { return (0, 0) };
+    let c1: u64 = (hay[pos + 1] & 63u8).to_u64();
+    let sc: u64 = if w == 2 {
+        ((b & 31u8).to_u64() << 6) | c1
+    } else if w == 3 {
+        ((b & 15u8).to_u64() << 12) | (c1 << 6) | (hay[pos + 2] & 63u8).to_u64()
+    } else {
+        ((b & 7u8).to_u64() << 18)
+            | (c1 << 12)
+            | ((hay[pos + 2] & 63u8).to_u64() << 6)
+            | (hay[pos + 3] & 63u8).to_u64()
+    };
+    (sc, w)
+}
+
+/// Step backward one valid UTF-8 scalar ending at `pos`, or `None` at byte 0 / ill-formed bytes.
+@inline
+priv fn pcre_prev_scalar(hay: [u8], pos: u64) -> Option<u64> {
+    if pos == 0 { return Option.None };
+    let p: u64 = pos - 1;
+    let back: u64 = 0;
+    while p > 0 && back < 3 && (hay[p] & 192u8) == 128u8 {
+        p -= 1;
+        back += 1;
+    };
+    let w: u64 = match_utf8(hay, p);
+    if w > 0 && p + w == pos {
+        Option.Some(p)
+    } else {
+        Option.None
+    }
+}
+
+/// Test whether `PcreSet` holds scalar `c`.
+@inline
+priv fn pcre_set_holds(s: PcreSet, c: u64) -> bool {
+    if c < 64 {
+        ((s.ascii_lo >> c) & 1u64) != 0
+    } else if c < 128 {
+        ((s.ascii_hi >> (c - 64)) & 1u64) != 0
+    } else {
+        let lo: u64 = 0;
+        let hi: u64 = s.wide.len();
+        while lo < hi {
+            let mid: u64 = (lo + hi) >> 1;
+            let r: Chars = s.wide[mid];
+            if c < r.lo {
+                hi = mid;
+            } else if c >= r.hi {
+                lo = mid + 1;
+            } else {
+                return true
+            };
+        };
+        false
+    }
+}
+
+@inline
+priv fn pcre_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Map `c` to its canonical simple case-folded scalar via sorted `folds`.
+priv fn pcre_fold_scalar(folds: Vec<regex.ucd.Fold>, c: u64) -> u64 {
+    if c < 128 {
+        return pcre_ascii_lower(c.to_u8()).to_u64()
+    };
+    let lo: u64 = 0;
+    let hi: u64 = folds.len();
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1;
+        let f: regex.ucd.Fold = folds[mid];
+        if c < f.plain {
+            hi = mid;
+        } else if c > f.plain {
+            lo = mid + 1;
+        } else {
+            return f.folded
+        };
+    };
+    c
+}
+
+/// Evaluate zero-width anchor `kind` at byte offset `pos` in `hay`.
+@inline
+/// Advance past one UAX #29 extended grapheme cluster (`\X`) starting at `hay[pos..]`, or `0` on EOF / ill-formed UTF-8.
+priv fn pcre_grapheme_end(hay: [u8], pos: u64) -> u64 {
+    if pos >= hay.len { return 0 };
+    let b0: u8 = hay[pos];
+    if b0 < 128u8 {
+        if b0 == 13u8 {
+            return if pos + 1 < hay.len && hay[pos + 1] == 10u8 { pos + 2 } else { pos + 1 };
+        };
+        if b0 == 10u8 || b0 < 32u8 || b0 == 127u8 { return pos + 1 };
+        if pos + 1 >= hay.len || hay[pos + 1] < 128u8 { return pos + 1 };
+    };
+    let (c0, w0): (u64, u64) = pcre_decode_utf8(hay, pos);
+    if w0 == 0 { return 0 };
+    let g0: u8 = regex.ucd.gcb_kind(c0.to_u32());
+    if g0 == 1u8 {
+        return if pos + 1 < hay.len && hay[pos + 1] == 10u8 { pos + 2 } else { pos + 1 };
+    };
+    if g0 == 2u8 || g0 == 3u8 { return pos + w0 };
+    let cur: u64 = pos + w0;
+    let prev: u8 = g0;
+    let ri_odd: bool = g0 == 5u8;
+    let ep_seen: bool = g0 == 14u8;
+    while cur < hay.len {
+        let (c, w): (u64, u64) = pcre_decode_utf8(hay, cur);
+        if w == 0 { break };
+        let g: u8 = regex.ucd.gcb_kind(c.to_u32());
+        if g == 1u8 || g == 2u8 || g == 3u8 { break };
+        let keep: bool = if prev == 9u8 && (g == 9u8 || g == 10u8 || g == 12u8 || g == 13u8) {
+            true
+        } else if (prev == 12u8 || prev == 10u8) && (g == 10u8 || g == 11u8) {
+            true
+        } else if (prev == 13u8 || prev == 11u8) && g == 11u8 {
+            true
+        } else if g == 6u8 || g == 4u8 || g == 7u8 {
+            true
+        } else if prev == 8u8 {
+            true
+        } else if prev == 4u8 && ep_seen && g == 14u8 {
+            true
+        } else if prev == 5u8 && ri_odd && g == 5u8 {
+            true
+        } else {
+            false
+        };
+        if !keep { break };
+        if g == 14u8 {
+            ep_seen = true;
+        } else if g != 6u8 && g != 4u8 {
+            ep_seen = false;
+        };
+        ri_odd = if g == 5u8 { !ri_odd } else { false };
+        prev = g;
+        cur += w;
+    };
+    cur
+}
+
+priv fn pcre_check_anchor(kind: PcreAnchor, hay: [u8], pos: u64, search_start: u64) -> bool {
+    match kind {
+        .StartText => pos == 0,
+        .StartSearch => pos == search_start,
+        .EndText => pos == hay.len,
+        .EndTextOptNl => pos == hay.len || (pos + 1 == hay.len && hay[pos] == '\n'),
+        .StartLine => pos == 0 || hay[pos - 1] == '\n',
+        .EndLine => pos == hay.len || hay[pos] == '\n',
+        .StartLineCrlf => pos == 0 || hay[pos - 1] == '\n' || (hay[pos - 1] == '\r' && (pos == hay.len || hay[pos] != '\n')),
+        .EndLineCrlf => pos == hay.len || hay[pos] == '\r' || (hay[pos] == '\n' && (pos == 0 || hay[pos - 1] != '\r')),
+    }
+}
+
+/// Fast ASCII-byte membership test on `PcreSet` (caller guarantees `b < 128`).
+@inline
+priv fn pcre_set_holds_ascii(s: PcreSet, b: u8) -> bool {
+    let c: u64 = b.to_u64();
+    if c < 64 {
+        ((s.ascii_lo >> c) & 1u64) != 0
+    } else {
+        ((s.ascii_hi >> (c - 64)) & 1u64) != 0
+    }
+}
+
+/// Evaluate `\b` / `\B` word boundary against word set `s` at byte offset `pos`.
+@inline
+priv fn pcre_check_word_bound(s: PcreSet, negate: bool, hay: [u8], pos: u64) -> bool {
+    let left_word: bool = if pos == 0 {
+        false
+    } else {
+        let lb: u8 = hay[pos - 1];
+        if lb < 128u8 {
+            pcre_set_holds_ascii(s, lb)
+        } else {
+            match pcre_prev_scalar(hay, pos) {
+                .Some(prev) => {
+                    let (sc, w): (u64, u64) = pcre_decode_utf8(hay, prev);
+                    w > 0 && pcre_set_holds(s, sc)
+                },
+                .None => false,
+            }
+        }
+    };
+    let right_word: bool = if pos >= hay.len {
+        false
+    } else {
+        let rb: u8 = hay[pos];
+        if rb < 128u8 {
+            pcre_set_holds_ascii(s, rb)
+        } else {
+            let (sc, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+            w > 0 && pcre_set_holds(s, sc)
+        }
+    };
+    let bound: bool = left_word != right_word;
+    if negate { !bound } else { bound }
+}
+
+/// Match backreference `hay[lo..hi]` at `pos`, returning new byte offset on match.
+@inline
+priv fn pcre_match_backref(
+    m: PcreMatcher,
+    hay: [u8],
+    pos: u64,
+    lo: u64,
+    hi: u64,
+    icase: bool,
+    unicode: bool,
+) -> Option<u64> {
+    if lo == PCRE_UNSET || hi == PCRE_UNSET || hi < lo { return Option.None };
+    let len: u64 = hi - lo;
+    if !icase {
+        if pos + len > hay.len { return Option.None };
+        for k: u64 in 0..len {
+            if hay[lo + k] != hay[pos + k] { return Option.None };
+        };
+        return Option.Some(pos + len)
+    };
+    if !unicode {
+        if pos + len > hay.len { return Option.None };
+        for k: u64 in 0..len {
+            if pcre_ascii_lower(hay[lo + k]) != pcre_ascii_lower(hay[pos + k]) {
+                return Option.None
+            };
+        };
+        return Option.Some(pos + len)
+    };
+    let p1: u64 = lo;
+    let p2: u64 = pos;
+    while p1 < hi {
+        if p2 >= hay.len { return Option.None };
+        let b1: u8 = hay[p1];
+        let b2: u8 = hay[p2];
+        if b1 < 128u8 && b2 < 128u8 {
+            if pcre_ascii_lower(b1) != pcre_ascii_lower(b2) { return Option.None };
+            p1 += 1;
+            p2 += 1;
+        } else {
+            let (c1, w1): (u64, u64) = pcre_decode_utf8(hay, p1);
+            let (c2, w2): (u64, u64) = pcre_decode_utf8(hay, p2);
+            if w1 == 0 || w2 == 0 || p1 + w1 > hi { return Option.None };
+            if pcre_fold_scalar(m.folds, c1) != pcre_fold_scalar(m.folds, c2) {
+                return Option.None
+            };
+            p1 += w1;
+            p2 += w2;
+        };
+    };
+    Option.Some(p2)
+}
+
+/// Evaluate lookaround sub-program `sub` at `pos`, propagating budget exhaustion faithfully.
+priv fn pcre_eval_look_scratch(
+    m: PcreMatcher,
+    hay: [u8],
+    sub: PcreSub,
+    pos: u64,
+    mut sc: PcreScratch,
+    mut steps: u64,
+    depth: u64,
+) -> ExecOutcome {
+    if depth >= PCRE_MAX_DEPTH { return .NoMatch };
+    match sub.kind {
+        .PosAhead | .NegAhead => {
+            let mark: u64 = sc.trail.len();
+            let res: ExecOutcome = pcre_run_sub_scratch(
+                m, hay, sub.entry, pos, pos, PCRE_NO_TARGET, mut sc, mut steps, depth + 1,
+            );
+            match res {
+                .BudgetExceeded => .BudgetExceeded,
+                .Matched => {
+                    if sub.kind is .PosAhead {
+                        .Matched
+                    } else {
+                        pcre_unwind(mut sc.trail, mark, mut sc.caps, mut sc.open_caps, mut sc.loops);
+                        .NoMatch
+                    }
+                },
+                .NoMatch => {
+                    pcre_unwind(mut sc.trail, mark, mut sc.caps, mut sc.open_caps, mut sc.loops);
+                    if sub.kind is .PosAhead { .NoMatch } else { .Matched }
+                },
+            }
+        },
+        .PosBehind | .NegBehind => {
+            let is_pos: bool = sub.kind is .PosBehind;
+            if sub.min_width == sub.max_width {
+                let cur: u64 = pos;
+                let ok_back: bool = true;
+                for _i: u64 in 0..sub.min_width {
+                    if cur > 0 && hay[cur - 1] < 128u8 {
+                        cur -= 1;
+                    } else {
+                        match pcre_prev_scalar(hay, cur) {
+                            .Some(prev) => { cur = prev; },
+                            .None => {
+                                ok_back = false;
+                                break
+                            },
+                        };
+                    };
+                };
+                if !ok_back {
+                    return if is_pos { .NoMatch } else { .Matched }
+                };
+                let mark: u64 = sc.trail.len();
+                let res: ExecOutcome = pcre_run_sub_scratch(
+                    m, hay, sub.entry, cur, cur, pos, mut sc, mut steps, depth + 1,
+                );
+                return match res {
+                    .BudgetExceeded => .BudgetExceeded,
+                    .Matched => {
+                        if is_pos {
+                            .Matched
+                        } else {
+                            pcre_unwind(mut sc.trail, mark, mut sc.caps, mut sc.open_caps, mut sc.loops);
+                            .NoMatch
+                        }
+                    },
+                    .NoMatch => {
+                        pcre_unwind(mut sc.trail, mark, mut sc.caps, mut sc.open_caps, mut sc.loops);
+                        if is_pos { .NoMatch } else { .Matched }
+                    },
+                }
+            };
+            let starts_base: u64 = sc.look_starts.len();
+            sc.look_starts.push(pos);
+            let cur: u64 = pos;
+            for _i: u64 in 0..sub.max_width {
+                if cur > 0 && hay[cur - 1] < 128u8 {
+                    cur -= 1;
+                    sc.look_starts.push(cur);
+                } else {
+                    match pcre_prev_scalar(hay, cur) {
+                        .Some(prev) => {
+                            cur = prev;
+                            sc.look_starts.push(cur);
+                        },
+                        .None => break,
+                    };
+                };
+            };
+            let avail: u64 = (sc.look_starts.len() - starts_base) - 1;
+            if avail < sub.min_width {
+                sc.look_starts.truncate(starts_base);
+                return if is_pos { .NoMatch } else { .Matched }
+            };
+            if sub.arms_len > 0u16 {
+                let base_arm: u64 = sub.arms_off.to_u64();
+                let n_arms: u64 = sub.arms_len.to_u64();
+                for ai: u64 in 0..n_arms {
+                    let arm: PcreLookArm = m.look_arms[base_arm + ai];
+                    let amin: u64 = arm.min_width.to_u64();
+                    if avail < amin { continue };
+                    let amax: u64 = arm.max_width.to_u64();
+                    let w: u64 = if avail < amax { avail } else { amax };
+                    loop {
+                        let start_off: u64 = sc.look_starts[starts_base + w];
+                        let mark: u64 = sc.trail.len();
+                        let res: ExecOutcome = pcre_run_sub_scratch(
+                            m, hay, arm.entry, start_off, start_off, pos, mut sc, mut steps, depth + 1,
+                        );
+                        match res {
+                            .BudgetExceeded => {
+                                sc.look_starts.truncate(starts_base);
+                                return .BudgetExceeded
+                            },
+                            .Matched => {
+                                sc.look_starts.truncate(starts_base);
+                                if is_pos {
+                                    return .Matched
+                                } else {
+                                    pcre_unwind(mut sc.trail, mark, mut sc.caps, mut sc.open_caps, mut sc.loops);
+                                    return .NoMatch
+                                }
+                            },
+                            .NoMatch => {
+                                pcre_unwind(mut sc.trail, mark, mut sc.caps, mut sc.open_caps, mut sc.loops);
+                            },
+                        };
+                        if w == amin { break };
+                        w -= 1;
+                    };
+                };
+                sc.look_starts.truncate(starts_base);
+                return if is_pos { .NoMatch } else { .Matched }
+            };
+            let w: u64 = avail;
+            loop {
+                let start_off: u64 = sc.look_starts[starts_base + w];
+                let mark: u64 = sc.trail.len();
+                let res: ExecOutcome = pcre_run_sub_scratch(
+                    m, hay, sub.entry, start_off, start_off, pos, mut sc, mut steps, depth + 1,
+                );
+                match res {
+                    .BudgetExceeded => {
+                        sc.look_starts.truncate(starts_base);
+                        return .BudgetExceeded
+                    },
+                    .Matched => {
+                        sc.look_starts.truncate(starts_base);
+                        if is_pos {
+                            return .Matched
+                        } else {
+                            pcre_unwind(mut sc.trail, mark, mut sc.caps, mut sc.open_caps, mut sc.loops);
+                            return .NoMatch
+                        }
+                    },
+                    .NoMatch => {
+                        pcre_unwind(mut sc.trail, mark, mut sc.caps, mut sc.open_caps, mut sc.loops);
+                    },
+                };
+                if w == sub.min_width { break };
+                w -= 1;
+            };
+            sc.look_starts.truncate(starts_base);
+            if is_pos { .NoMatch } else { .Matched }
+        },
+    }
+}
+
+/// Execute bytecode starting at `entry_pc` from byte offset `start_pos`, reusing `sc`.
+priv fn pcre_run_sub_scratch(
+    m: PcreMatcher,
+    hay: [u8],
+    entry_pc: u32,
+    start_pos: u64,
+    match_start: u64,
+    target_pos: u64,
+    mut sc: PcreScratch,
+    mut steps: u64,
+    depth: u64,
+) -> ExecOutcome {
+    if depth == 0 && m.has_reset_start {
+        sc.caps[0] = match_start;
+    };
+    let ops: [PcreOp] = m.ops.view_of();
+    let sets: [PcreSet] = m.sets.view_of();
+    let lits: [u8] = m.lit_pool.view_of();
+    let choice_base: u64 = sc.choices.len();
+    let pc: u32 = entry_pc;
+    let pos: u64 = start_pos;
+    loop {
+        let ok: bool = true;
+        match ops[pc.to_u64()] {
+            .Byte { b } => {
+                if pos < hay.len && hay[pos] == b {
+                    pos += 1;
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .Bytes { off, len } => {
+                let o: u64 = off.to_u64();
+                let l: u64 = len.to_u64();
+                if pcre_exact_holds(hay, pos, lits[o..o + l]) {
+                    pos += l;
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .Char { ch } => {
+                let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                if w > 0 && sc_val == ch.to_u64() {
+                    pos += w;
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .Set { id } => {
+                if pos < hay.len && hay[pos] < 128u8 {
+                    if pcre_set_holds_ascii(sets[id.to_u64()], hay[pos]) {
+                        pos += 1;
+                        pc += 1u32;
+                    } else {
+                        ok = false;
+                    };
+                } else {
+                    let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                    if w > 0 && pcre_set_holds(sets[id.to_u64()], sc_val) {
+                        pos += w;
+                        pc += 1u32;
+                    } else {
+                        ok = false;
+                    };
+                };
+            },
+            .RepSet { set_id, min, max, possessive } => {
+                let set: PcreSet = sets[set_id.to_u64()];
+                let has_wide: bool = set.wide.len() > 0;
+                let min_u: u64 = min.to_u64();
+                let max_u: u64 = if max == std.u32.MAX { std.u64.MAX } else { max.to_u64() };
+                let in_bt: bool = sc.choices.len() > choice_base || depth > 0;
+                let cap_u: u64 = if in_bt {
+                    if steps >= PCRE_STEP_BUDGET {
+                        sc.choices.truncate(choice_base);
+                        return .BudgetExceeded
+                    };
+                    let rem_scaled: u64 = (PCRE_STEP_BUDGET - steps) << 4;
+                    if max_u < rem_scaled { max_u } else { rem_scaled }
+                } else {
+                    max_u
+                };
+                let matched: u64 = 0;
+                let min_pos: u64 = pos;
+                let prev_pos: u64 = pos;
+                while matched < cap_u && pos < hay.len {
+                    let b: u8 = hay[pos];
+                    if b < 128u8 {
+                        if !pcre_set_holds_ascii(set, b) { break };
+                        prev_pos = pos;
+                        pos += 1;
+                        matched += 1;
+                    } else {
+                        if !has_wide { break };
+                        let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                        if w == 0 || !pcre_set_holds(set, sc_val) { break };
+                        prev_pos = pos;
+                        pos += w;
+                        matched += 1;
+                    };
+                    if matched == min_u { min_pos = pos };
+                };
+                if in_bt {
+                    steps += matched >> 4;
+                    if steps >= PCRE_STEP_BUDGET && matched < max_u && pos < hay.len {
+                        sc.choices.truncate(choice_base);
+                        return .BudgetExceeded
+                    };
+                };
+                if matched < min_u {
+                    ok = false;
+                } else {
+                    if !possessive && matched > min_u {
+                        sc.choices.push(PcreChoice {
+                            pc: pc + 1u32,
+                            trail_len: sc.trail.len().to_u32(),
+                            back_step: 0u32,
+                            pos: prev_pos,
+                            back_min: min_pos,
+                        });
+                    };
+                    pc += 1u32;
+                };
+            },
+            .RepSetLazy { set_id, min, max } => {
+                let set: PcreSet = sets[set_id.to_u64()];
+                let has_wide: bool = set.wide.len() > 0;
+                let min_u: u64 = min.to_u64();
+                let matched: u64 = 0;
+                while matched < min_u && pos < hay.len {
+                    let b: u8 = hay[pos];
+                    if b < 128u8 {
+                        if !pcre_set_holds_ascii(set, b) { break };
+                        pos += 1;
+                        matched += 1;
+                    } else {
+                        if !has_wide { break };
+                        let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                        if w == 0 || !pcre_set_holds(set, sc_val) { break };
+                        pos += w;
+                        matched += 1;
+                    };
+                };
+                if matched < min_u {
+                    ok = false;
+                } else {
+                    let rem: u64 = if max == std.u32.MAX { std.u64.MAX } else { (max - min).to_u64() };
+                    if rem > 0 && pos < hay.len {
+                        let next_w: u64 = if hay[pos] < 128u8 {
+                            if pcre_set_holds_ascii(set, hay[pos]) { 1 } else { 0 }
+                        } else if has_wide {
+                            let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                            if w > 0 && pcre_set_holds(set, sc_val) { w } else { 0 }
+                        } else {
+                            0
+                        };
+                        if next_w > 0 {
+                            let next_rem: u64 = if rem == std.u64.MAX { std.u64.MAX - 1 } else { rem - 1 };
+                            sc.choices.push(PcreChoice {
+                                pc: pc + 1u32,
+                                trail_len: sc.trail.len().to_u32(),
+                                back_step: set_id | 0x8000_0000u32,
+                                pos: pos + next_w,
+                                back_min: next_rem,
+                            });
+                        };
+                    };
+                    pc += 1u32;
+                };
+            },
+            .RepBytes { off, len, min, max, possessive } => {
+                let o: u64 = off.to_u64();
+                let l: u64 = len.to_u64();
+                let pat_sl: [u8] = lits[o..o + l];
+                let min_u: u64 = min.to_u64();
+                let max_u: u64 = if max == std.u32.MAX { std.u64.MAX } else { max.to_u64() };
+                let in_bt: bool = sc.choices.len() > choice_base || depth > 0;
+                let cap_u: u64 = if in_bt {
+                    if steps >= PCRE_STEP_BUDGET {
+                        sc.choices.truncate(choice_base);
+                        return .BudgetExceeded
+                    };
+                    let rem_scaled: u64 = (PCRE_STEP_BUDGET - steps) << 4;
+                    if max_u < rem_scaled { max_u } else { rem_scaled }
+                } else {
+                    max_u
+                };
+                let base_pos: u64 = pos;
+                let matched: u64 = 0;
+                while matched < cap_u && pcre_exact_holds(hay, pos, pat_sl) {
+                    pos += l;
+                    matched += 1;
+                };
+                if in_bt {
+                    steps += matched >> 4;
+                    if steps >= PCRE_STEP_BUDGET && matched < max_u && pcre_exact_holds(hay, pos, pat_sl) {
+                        sc.choices.truncate(choice_base);
+                        return .BudgetExceeded
+                    };
+                };
+                if matched < min_u {
+                    ok = false;
+                } else {
+                    if !possessive && matched > min_u {
+                        sc.choices.push(PcreChoice {
+                            pc: pc + 1u32,
+                            trail_len: sc.trail.len().to_u32(),
+                            back_step: l.to_u32(),
+                            pos: pos - l,
+                            back_min: base_pos + min_u * l,
+                        });
+                    };
+                    pc += 1u32;
+                };
+            },
+            .Anchor { kind } => {
+                if pcre_check_anchor(kind, hay, pos, sc.search_start) {
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .Grapheme => {
+                let next_p: u64 = pcre_grapheme_end(hay, pos);
+                if next_p > pos {
+                    pos = next_p;
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .WordBound { set_id, negate } => {
+                if pcre_check_word_bound(sets[set_id.to_u64()], negate, hay, pos) {
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .Jump { to } => { pc = to; },
+            .Split { first, second } => {
+                if steps >= PCRE_STEP_BUDGET {
+                    sc.choices.truncate(choice_base);
+                    return .BudgetExceeded
+                };
+                steps += 1;
+                sc.choices.push(PcreChoice { pc: second, trail_len: sc.trail.len().to_u32(), back_step: 0u32, pos, back_min: PCRE_UNSET });
+                pc = first;
+            },
+            .Save { slot } => {
+                let s: u64 = slot.to_u64();
+                if sc.choices.len() > 0 || depth > 0 {
+                    sc.trail.push(PcreTrail { kind: .Cap, slot, prev: sc.caps[s] });
+                };
+                sc.caps[s] = pos;
+                pc += 1u32;
+            },
+            .CapOpen { group } => {
+                let g: u64 = group.to_u64();
+                if sc.choices.len() > 0 || depth > 0 {
+                    sc.trail.push(PcreTrail { kind: .OpenCap, slot: group, prev: sc.open_caps[g] });
+                };
+                sc.open_caps[g] = pos;
+                pc += 1u32;
+            },
+            .CapClose { group } => {
+                let g: u64 = group.to_u64();
+                let base: u64 = g * 2;
+                if sc.choices.len() > 0 || depth > 0 {
+                    sc.trail.push(PcreTrail { kind: .Cap, slot: base.to_u16(), prev: sc.caps[base] });
+                    sc.trail.push(PcreTrail { kind: .Cap, slot: (base + 1).to_u16(), prev: sc.caps[base + 1] });
+                };
+                sc.caps[base] = sc.open_caps[g];
+                sc.caps[base + 1] = pos;
+                pc += 1u32;
+            },
+            .LoopEnter { slot } => {
+                let s: u64 = slot.to_u64();
+                if sc.choices.len() > 0 || depth > 0 {
+                    sc.trail.push(PcreTrail { kind: .Loop, slot, prev: sc.loops[s] });
+                };
+                sc.loops[s] = pos;
+                pc += 1u32;
+            },
+            .LoopCheck { slot } => {
+                if pos == sc.loops[slot.to_u64()] {
+                    ok = false;
+                } else {
+                    pc += 1u32;
+                };
+            },
+            .AtomSave { slot } => {
+                sc.atoms[slot.to_u64()] = sc.choices.len().to_u32();
+                pc += 1u32;
+            },
+            .AtomCut { slot } => {
+                let cut: u64 = sc.atoms[slot.to_u64()].to_u64();
+                if sc.choices.len() > cut { sc.choices.truncate(cut) };
+                pc += 1u32;
+            },
+            .Backref { group, icase, unicode } => {
+                let base: u64 = group.to_u64() * 2;
+                match pcre_match_backref(m, hay, pos, sc.caps[base], sc.caps[base + 1], icase, unicode) {
+                    .Some(next_pos) => {
+                        pos = next_pos;
+                        pc += 1u32;
+                    },
+                    .None => { ok = false; },
+                };
+            },
+            .Look { sub_idx } => {
+                if steps >= PCRE_STEP_BUDGET {
+                    sc.choices.truncate(choice_base);
+                    return .BudgetExceeded
+                };
+                steps += 1;
+                let sub: PcreSub = m.subs[sub_idx.to_u64()];
+                match pcre_eval_look_scratch(m, hay, sub, pos, mut sc, mut steps, depth) {
+                    .Matched => { pc += 1u32; },
+                    .NoMatch => { ok = false; },
+                    .BudgetExceeded => {
+                        sc.choices.truncate(choice_base);
+                        return .BudgetExceeded
+                    },
+                };
+            },
+            .LookAheadLit { off, len, positive } => {
+                let o: u64 = off.to_u64();
+                let l: u64 = len.to_u64();
+                if pcre_exact_holds(hay, pos, lits[o..o + l]) == positive {
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .LookBehindLit { off, len, positive } => {
+                let o: u64 = off.to_u64();
+                let l: u64 = len.to_u64();
+                let hit: bool = pos >= l && pcre_exact_holds(hay, pos - l, lits[o..o + l]);
+                if hit == positive {
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .LookAheadSet { set_id, positive } => {
+                let hit: bool = if pos >= hay.len {
+                    false
+                } else if hay[pos] < 128u8 {
+                    pcre_set_holds_ascii(sets[set_id.to_u64()], hay[pos])
+                } else {
+                    let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos);
+                    w > 0 && pcre_set_holds(sets[set_id.to_u64()], sc_val)
+                };
+                if hit == positive {
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .LookBehindSet { set_id, positive } => {
+                let hit: bool = if pos == 0 {
+                    false
+                } else if hay[pos - 1] < 128u8 {
+                    pcre_set_holds_ascii(sets[set_id.to_u64()], hay[pos - 1])
+                } else {
+                    match pcre_prev_scalar(hay, pos) {
+                        .Some(prev) => {
+                            let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, prev);
+                            w > 0 && pcre_set_holds(sets[set_id.to_u64()], sc_val)
+                        },
+                        .None => false,
+                    }
+                };
+                if hit == positive {
+                    pc += 1u32;
+                } else {
+                    ok = false;
+                };
+            },
+            .MatchAtTarget => {
+                if pos == target_pos {
+                    sc.choices.truncate(choice_base);
+                    return .Matched
+                } else {
+                    ok = false;
+                };
+            },
+            .Match => {
+                if depth == 0 {
+                    if !m.has_reset_start { sc.caps[0] = match_start; };
+                    sc.caps[1] = pos;
+                };
+                sc.choices.truncate(choice_base);
+                return .Matched
+            },
+        };
+        if !ok {
+            if sc.choices.len() == choice_base {
+                return .NoMatch
+            };
+            if steps >= PCRE_STEP_BUDGET {
+                sc.choices.truncate(choice_base);
+                return .BudgetExceeded
+            };
+            steps += 1;
+            let c: PcreChoice = try { sc.choices.pop()? } catch { std.NotFound => return .NoMatch };
+            pcre_unwind(mut sc.trail, c.trail_len.to_u64(), mut sc.caps, mut sc.open_caps, mut sc.loops);
+            if (c.back_step & 0x8000_0000u32) != 0u32 {
+                if c.back_min > 0 && c.pos < hay.len {
+                    let lset: PcreSet = sets[(c.back_step & 0x7fff_ffffu32).to_u64()];
+                    let nw: u64 = if hay[c.pos] < 128u8 {
+                        if pcre_set_holds_ascii(lset, hay[c.pos]) { 1 } else { 0 }
+                    } else if lset.wide.len() > 0 {
+                        let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, c.pos);
+                        if w > 0 && pcre_set_holds(lset, sc_val) { w } else { 0 }
+                    } else {
+                        0
+                    };
+                    if nw > 0 {
+                        let next_rem: u64 = if c.back_min == std.u64.MAX - 1 { std.u64.MAX - 1 } else { c.back_min - 1 };
+                        sc.choices.push(PcreChoice {
+                            pc: c.pc,
+                            trail_len: c.trail_len,
+                            back_step: c.back_step,
+                            pos: c.pos + nw,
+                            back_min: next_rem,
+                        });
+                    };
+                };
+            } else if c.back_min != PCRE_UNSET && c.pos > c.back_min {
+                if c.back_step > 0u32 {
+                    let sb: u64 = c.back_step.to_u64();
+                    if c.pos >= c.back_min + sb {
+                        sc.choices.push(PcreChoice {
+                            pc: c.pc,
+                            trail_len: c.trail_len,
+                            back_step: c.back_step,
+                            pos: c.pos - sb,
+                            back_min: c.back_min,
+                        });
+                    };
+                } else if c.pos > 0 && hay[c.pos - 1] < 128u8 {
+                    let prev_p: u64 = c.pos - 1;
+                    if prev_p >= c.back_min {
+                        sc.choices.push(PcreChoice {
+                            pc: c.pc,
+                            trail_len: c.trail_len,
+                            back_step: 0u32,
+                            pos: prev_p,
+                            back_min: c.back_min,
+                        });
+                    };
+                } else if pcre_prev_scalar(hay, c.pos) is .Some(prev_p) {
+                    if prev_p >= c.back_min {
+                        sc.choices.push(PcreChoice {
+                            pc: c.pc,
+                            trail_len: c.trail_len,
+                            back_step: 0u32,
+                            pos: prev_p,
+                            back_min: c.back_min,
+                        });
+                    };
+                };
+            };
+            pc = c.pc;
+            pos = c.pos;
+        };
+    }
+}

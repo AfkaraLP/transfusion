@@ -159,6 +159,7 @@ pub fn call_method(it: &mut Interp, recv: &mut Value, m: Sym, a: &mut Vec<Value>
         _ => {}
     }
     match recv {
+        Value::Simd(v) => crate::simd::method(v, name, a),
         Value::Int(b, t) => int_method(it, int_val(*b, *t), *t, name, a),
         Value::F64(f) => float_method(it, *f, false, name, a),
         Value::F32(f) => float_method(it, *f as f64, true, name, a),

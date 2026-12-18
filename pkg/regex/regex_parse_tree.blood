@@ -1,0 +1,631 @@
+/// The reader's frame machine: one `Frame` per open group, `pat_tree` walking the text once, the
+/// groups and inline flags it opens, quantifiers, and the atoms that are one scalar, `.`, `^`/`$`
+/// or a word boundary. Character classes and escapes are in `regex_parse.blood`; the scalar sets
+/// they name are in `regex_parse_sets.blood`.
+namespace regex;
+
+/// One part, returning its index.
+priv fn pat_part(mut p: Parser, move v: Part) -> u64 {
+    let id: u64 = p.parts.len();
+    p.parts.push(move v);
+    id
+}
+
+/// Hash of a canonical (sorted, disjoint, merged) scalar set.
+priv fn pat_set_hash(s: Set) -> u64 {
+    let h: u64 = 14695981039346656037;
+    let n: u64 = s.ranges.len();
+    h = (h ^ n).wrapping_mul(1099511628211);
+    for i: u64 in 0..n {
+        let r: Chars = s.ranges.get(i);
+        h = (h ^ r.lo).wrapping_mul(1099511628211);
+        h = (h ^ r.hi).wrapping_mul(1099511628211);
+    };
+    h
+}
+
+/// Whether two canonical scalar sets hold the exact same ranges.
+priv fn pat_set_eq(a: Set, b: Set) -> bool {
+    let n: u64 = a.ranges.len();
+    if n != b.ranges.len() { return false };
+    for i: u64 in 0..n {
+        let ra: Chars = a.ranges.get(i);
+        let rb: Chars = b.ranges.get(i);
+        if ra.lo != rb.lo || ra.hi != rb.hi { return false };
+    };
+    true
+}
+
+/// Intern one atom's canonical set, deduplicating identical sets in `p.sets`.
+priv fn pat_set(mut p: Parser, move s: Set) -> u64 {
+    let h: u64 = pat_set_hash(s);
+    for i: u64 in 0..p.sets.len() {
+        if p.set_hashes.get(i) == h && pat_set_eq(p.sets.get(i), s) { return i };
+    };
+    let id: u64 = p.sets.len();
+    p.sets.push(move s);
+    p.set_hashes.push(h);
+    id
+}
+
+/// One atom as a part.
+priv fn pat_symbol(mut p: Parser, move s: Set) -> u64 {
+    let id: u64 = pat_set(mut p, move s);
+    pat_part(mut p, Part.Sym { set: id })
+}
+
+/// Skip ASCII whitespace and `#...\n` comments when free-spacing mode `(?x)` is active.
+priv fn pat_skip_ws(mut p: Parser) {
+    if !p.flags.extended { return };
+    loop {
+        let b: u8 = pat_peek(mut p);
+        if (b >= 9 && b <= 13) || b == 32 {
+            p.at = p.at + 1;
+        } else if b == 35 {
+            p.at = p.at + 1;
+            while pat_peek(mut p) != 10 && pat_peek(mut p) != PAT_END { p.at = p.at + 1 };
+            if pat_peek(mut p) == 10 { p.at = p.at + 1 };
+        } else {
+            break
+        };
+    }
+}
+
+/// Whether byte `b` begins an inline flag list inside `(?...)`.
+priv fn pat_is_flag(b: u8) -> bool {
+    b == 105 || b == 117 || b == 115 || b == 109 || b == 120 || b == 85 || b == 45
+}
+
+/// Reserve a 1-based capture index in open-paren order, rejecting `> PAT_CAPTURES` groups.
+priv fn pat_alloc_capture(mut p: Parser, open: u64, move name: str) -> u64 fails { Refused } {
+    let cap_limit: u64 = if p.budget is BudgetMode.Runtime { 16384 } else { PAT_CAPTURES };
+    if p.captures >= cap_limit {
+        fail Refused { from: open, to: open + 1, why: "a pattern may name at most 64 capture groups" }
+    };
+    p.captures = p.captures + 1;
+    p.capture_names.push(move name);
+    p.captures
+}
+
+/// Read `name>` of a `(?<name>...)` or `(?P<name>...)` capture group, rejecting empty,
+/// malformed (`[A-Za-z_][A-Za-z0-9_]*`), unclosed, or duplicate names.
+priv fn pat_cap_name(mut p: Parser, open: u64) -> str fails { Refused } {
+    let start: u64 = p.at;
+    while pat_peek(mut p) != 62 && pat_peek(mut p) != PAT_END { p.at = p.at + 1 };
+    if pat_peek(mut p) != 62 {
+        fail Refused { from: open, to: p.at, why: "a capture group name needs `>`" }
+    };
+    if p.at == start {
+        fail Refused { from: open, to: p.at + 1, why: "a capture group name may not be empty" }
+    };
+    let c0: u8 = p.text.byte(start);
+    if !std.text.is_ascii_alpha(c0) && c0 != 95 {
+        fail Refused { from: start, to: p.at, why: "a capture group name must match [A-Za-z_][A-Za-z0-9_]*" }
+    };
+    for i: u64 in start + 1..p.at {
+        let c: u8 = p.text.byte(i);
+        if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != 95 {
+            fail Refused { from: start, to: p.at, why: "a capture group name must match [A-Za-z_][A-Za-z0-9_]*" }
+        };
+    };
+    let name: str = p.text[start..p.at].clone();
+    for i: u64 in 0..p.capture_names.len() {
+        if p.capture_names.get(i) == name {
+            fail Refused { from: start, to: p.at, why: "duplicate capture group name" }
+        };
+    };
+    p.at = p.at + 1;
+    name
+}
+
+/// The whole text as one part: the loop that lets `|` and `(` nest without recursion.
+priv fn pat_tree(mut p: Parser, u: Unicode) -> u64 fails { Refused } {
+    let stack: buf<Frame> = std.buf.new<Frame>();
+    let f: Frame = pat_frame(0, p.flags, false);
+    let done: u64 = loop {
+        pat_skip_ws(mut p);
+        let b: u8 = pat_peek(mut p);
+        if b == PAT_END {
+            if stack.len() > 0 {
+                fail Refused { from: f.open, to: p.at, why: "a group needs `)`" }
+            };
+            break pat_frame_part(mut p, mut f)
+        } else if b == 124 {
+            p.at = p.at + 1;
+            f.alts.push(std.buf.new<u64>());
+            continue
+        } else if b == 40 {
+            pat_open(mut p, mut stack, mut f)?;
+            continue
+        } else if b == 41 {
+            f = pat_close(mut p, mut stack, mut f)?;
+            continue
+        };
+        let atom: u64 = pat_atom(mut p, u)?;
+        let part: u64 = pat_quantified(mut p, atom)?;
+        let kids = f.alts.pop(); kids.push(part); f.alts.push(kids);
+        continue
+    };
+    done
+}
+
+/// `(`: a new frame, which the matching `)` closes. `(?i)`/`(?-u)` set flags and open nothing.
+priv fn pat_open(mut p: Parser, mut stack: buf<Frame>, mut f: Frame) fails { Refused } {
+    let open: u64 = p.at;
+    if stack.len() + 1 >= PAT_DEPTH {
+        fail Refused { from: open, to: open + 1, why: "groups nest too deep" }
+    };
+    p.at = p.at + 1;
+    if pat_peek(mut p) != 63 {
+        let idx: u64 = pat_alloc_capture(mut p, open, "")?;
+        f = pat_enter(mut stack, move f, open, p.flags, false, idx, "");
+    } else {
+        p.at = p.at + 1;
+        let kind: u8 = pat_peek(mut p);
+        if kind == 58 {
+            p.at = p.at + 1;
+            f = pat_enter(mut stack, move f, open, p.flags, false, 0, "");
+        } else if pat_is_flag(kind) {
+            let next: Flags = pat_flags(mut p, p.flags)?;
+            if pat_peek(mut p) == 58 {
+                p.at = p.at + 1;
+                f = pat_enter(mut stack, move f, open, p.flags, false, 0, "");
+                p.flags = next;
+            } else {
+                p.at = p.at + 1;
+                p.flags = next;
+            }
+        } else if kind == 33 {
+            p.at = p.at + 1;
+            f = pat_enter(mut stack, move f, open, p.flags, true, 0, "");
+        } else if kind == 61 {
+            fail Refused { from: open, to: p.at + 1, why: "`(?=...)` is refused; only `(?!X)` with one symbol" }
+        } else if kind == 60 {
+            p.at = p.at + 1;
+            let after: u8 = pat_peek(mut p);
+            if after == 61 || after == 33 {
+                fail Refused { from: open, to: p.at + 1, why: "lookbehind is refused" }
+            };
+            let name: str = pat_cap_name(mut p, open)?;
+            let idx: u64 = pat_alloc_capture(mut p, open, name.clone())?;
+            f = pat_enter(mut stack, move f, open, p.flags, false, idx, move name);
+        } else if kind == 80 {
+            p.at = p.at + 1;
+            if pat_peek(mut p) != 60 {
+                fail Refused { from: open, to: p.at + 1, why: "only `(?P<name>...)` is supported here" }
+            };
+            p.at = p.at + 1;
+            let name: str = pat_cap_name(mut p, open)?;
+            let idx: u64 = pat_alloc_capture(mut p, open, name.clone())?;
+            f = pat_enter(mut stack, move f, open, p.flags, false, idx, move name);
+        } else {
+            fail Refused { from: open, to: p.at + 1, why: "an unknown group prefix is refused" }
+        }
+    }
+}
+
+/// Remember `f` and start a frame inside it, with `outer` the flags to restore afterwards.
+priv fn pat_enter(mut stack: buf<Frame>, move f: Frame, open: u64, outer: Flags, assert: bool, cap_idx: u64, move cap_name: str) -> Frame {
+    stack.push(move f);
+    pat_cap_frame(open, outer, assert, cap_idx, move cap_name)
+}
+
+/// `)`: the frame's alternatives become one part, then its quantifier.
+priv fn pat_close(mut p: Parser, mut stack: buf<Frame>, mut f: Frame) -> Frame fails { Refused } {
+    if stack.len() == 0 {
+        fail Refused { from: p.at, to: p.at + 1, why: "an unmatched `)`" }
+    };
+    let atom: u64 = pat_frame_part(mut p, mut f);
+    p.at = p.at + 1;
+    p.flags = f.outer;
+    let inner: u64 = if f.assert {
+        pat_assert(mut p, f.open, atom)?
+    } else if f.cap_idx > 0 {
+        pat_part(mut p, Part.Capture { idx: f.cap_idx, name: f.cap_name.clone(), body: atom })
+    } else {
+        atom
+    };
+    let outer: Frame = stack.pop();
+    let part: u64 = pat_quantified(mut p, inner)?;
+    let kids = outer.alts.pop(); kids.push(part); outer.alts.push(kids);
+    outer
+}
+
+/// A frame's alternatives, as one part. Pop in source order to transfer each series to its node.
+priv fn pat_frame_part(mut p: Parser, mut frame: Frame) -> u64 {
+    let pending = std.buf.new<buf<u64>>();
+    for _i: u64 in 0..frame.alts.len() { pending.push(frame.alts.pop()); };
+    let choices: buf<u64> = std.buf.new<u64>();
+    for _i: u64 in 0..pending.len() {
+        let kids = pending.pop();
+        if kids.len() == 0 {
+            choices.push(pat_part(mut p, Part.Nothing {}));
+        } else if kids.len() == 1 {
+            choices.push(kids.get(0));
+        } else {
+            choices.push(pat_part(mut p, Part.Series { kids }));
+        };
+    };
+    if choices.len() == 1 {
+        choices.get(0)
+    } else {
+        p.has_choice = true;
+        pat_part(mut p, Part.Choice { kids: choices })
+    }
+}
+
+/// `(?!X)`, where `X` must be one class or scalar.
+priv fn pat_assert(mut p: Parser, open: u64, inner: u64) -> u64 fails { Refused } {
+    let set: u64 = 0;
+    if pat_single_symbol(p.parts, inner) {
+        match p.parts.get(inner) {
+            Part.Sym { set: s } => set = s,
+            _ => set = 0,
+        };
+    } else {
+        fail Refused { from: open, to: p.at, why: "an assertion may name one class or scalar, no more" }
+    };
+    pat_part(mut p, Part.Not { set })
+}
+
+/// Whether part `i` is one `Sym`, which an assertion and a possessive repeat need.
+priv fn pat_single_symbol(parts: buf<Part>, i: u64) -> bool {
+    match parts.get(i) {
+        Part.Sym { set: _ } => true,
+        _ => false,
+    }
+}
+
+/// The flags of a `(?..` prefix, up to the `:` or `)` that ends them, starting from `cur` so
+/// untouched flags are preserved (e.g. `(?i)(?-u)` keeps `i` on). `-` clears subsequent flags.
+priv fn pat_flags(mut p: Parser, cur: Flags) -> Flags fails { Refused } {
+    let f: Flags = cur;
+    let negate: bool = false;
+    let seen_after_dash: bool = false;
+    loop {
+        let b: u8 = pat_peek(mut p);
+        if b == 105 {
+            f.icase = !negate;
+            if negate { seen_after_dash = true };
+            p.at = p.at + 1;
+        } else if b == 117 {
+            f.unicode = !negate;
+            if negate { seen_after_dash = true };
+            p.at = p.at + 1;
+        } else if b == 115 {
+            f.dotall = !negate;
+            if negate { seen_after_dash = true };
+            p.at = p.at + 1;
+        } else if b == 109 {
+            f.multiline = !negate;
+            if negate { seen_after_dash = true };
+            p.at = p.at + 1;
+        } else if b == 120 {
+            f.extended = !negate;
+            if negate { seen_after_dash = true };
+            p.at = p.at + 1;
+        } else if b == 85 {
+            f.swap_greed = !negate;
+            if negate { seen_after_dash = true };
+            p.at = p.at + 1;
+        } else if b == 45 {
+            if negate {
+                fail Refused { from: p.at, to: p.at + 1, why: "flag negation `-` may appear only once" }
+            };
+            negate = true;
+            p.at = p.at + 1;
+        } else if b == 58 || b == 41 {
+            if negate && !seen_after_dash {
+                fail Refused { from: p.at - 1, to: p.at, why: "dangling flag negation `-`" }
+            };
+            break f
+        } else {
+            fail Refused { from: p.at, to: p.at + 1, why: "only `i`, `m`, `s`, `u`, `x` and `U` are flags here" }
+        };
+        continue
+    }
+}
+
+/// Whether `id` contains any explicit capture group (`Part.Capture`).
+priv fn pat_has_capture(parts: buf<Part>, id: u64) -> bool {
+    match parts.get(id) {
+        Part.Capture { .. } => true,
+        Part.Series { kids } | Part.Choice { kids } => {
+            for k: u64 in 0..kids.len() {
+                if pat_has_capture(parts, kids.get(k)) { return true };
+            };
+            false
+        },
+        Part.Repeat { body, .. } => pat_has_capture(parts, body),
+        _ => false,
+    }
+}
+
+/// `atom` with the quantifier(s) that follow it, if any.
+priv fn pat_quantified(mut p: Parser, atom: u64) -> u64 fails { Refused } {
+    let cur: u64 = atom;
+    loop {
+        pat_skip_ws(mut p);
+        let b: u8 = pat_peek(mut p);
+        let min: u64 = 1;
+        let max: u64 = 1;
+        let bounded: bool = b == 123;
+        if b == 63 {
+            min = 0;
+            p.at = p.at + 1;
+        } else if b == 42 {
+            min = 0;
+            max = std.u64.MAX;
+            p.at = p.at + 1;
+        } else if b == 43 {
+            max = std.u64.MAX;
+            p.at = p.at + 1;
+        } else if bounded {
+            min = 0;
+            max = 0;
+            pat_bounds(mut p, mut min, mut max)?;
+        } else {
+            break
+        };
+        pat_skip_ws(mut p);
+        let q: u8 = pat_peek(mut p);
+        let possessive: bool = !(p.budget is BudgetMode.Runtime) && q == 43;
+        let has_qmark: bool = q == 63;
+        if possessive || has_qmark { p.at = p.at + 1 };
+        if possessive && !pat_single_symbol(p.parts, cur) {
+            fail Refused { from: p.at - 1, to: p.at, why: "a possessive repeat needs one class or scalar, not a group" }
+        };
+        let lazy: bool = if possessive { false } else if has_qmark { !p.flags.swap_greed } else { p.flags.swap_greed };
+        if lazy { p.has_lazy = true };
+        if (p.budget is BudgetMode.Runtime) && (p.parts.get(cur) is Part.Nothing) {
+            ()
+        } else if (p.budget is BudgetMode.Runtime) && !possessive && min == max && min != std.u64.MAX {
+            let collapsed: bool = false;
+            if p.parts.get(cur) is Part.Repeat { body: ib, min: imin, max: imax, possessive: false, lazy: ilazy } {
+                if imin == imax && imin != std.u64.MAX && !pat_has_capture(p.parts, ib) {
+                    let prod: u64 = pat_saturating_mul(imin, min);
+                    cur = pat_part(mut p, Part.Repeat { body: ib, min: prod, max: prod, possessive: false, lazy: lazy || ilazy });
+                    collapsed = true;
+                };
+            };
+            if !collapsed {
+                cur = pat_part(mut p, Part.Repeat { body: cur, min, max, possessive, lazy });
+            };
+        } else {
+            cur = pat_part(mut p, Part.Repeat { body: cur, min, max, possessive, lazy });
+        };
+        if !(p.budget is BudgetMode.Runtime) { break };
+    };
+    cur
+}
+
+/// `{m}`, `{m,}` or `{m,n}` at the cursor, into `min` and `max`.
+priv fn pat_bounds(mut p: Parser, mut min: u64, mut max: u64) fails { Refused } {
+    let from: u64 = p.at;
+    p.at = p.at + 1;
+    pat_skip_ws(mut p);
+    let low: u64 = p.at;
+    let m: u64 = pat_decimal(mut p);
+    let has_min: bool = p.at > low;
+    pat_skip_ws(mut p);
+    if pat_peek(mut p) == 125 {
+        if !has_min { fail Refused { from, to: p.at + 1, why: "a repetition bound needs a number" } };
+        min = m;
+        max = m;
+        p.at = p.at + 1;
+    } else if pat_peek(mut p) == 44 {
+        if !has_min {
+            fail Refused { from, to: p.at + 1, why: "a repetition bound needs a number" }
+        };
+        p.at = p.at + 1;
+        pat_skip_ws(mut p);
+        min = m;
+        max = std.u64.MAX;
+        if pat_peek(mut p) != 125 { max = pat_decimal(mut p) };
+        pat_skip_ws(mut p);
+        if pat_peek(mut p) != 125 {
+            fail Refused { from, to: p.at, why: "a repetition bound needs `}`" }
+        };
+        p.at = p.at + 1;
+        if max < min {
+            fail Refused { from, to: p.at, why: "a repetition bound ends before it starts" }
+        };
+        if !(p.budget is BudgetMode.Runtime) && max != std.u64.MAX && max - min > PAT_UNROLL {
+            fail Refused { from, to: p.at, why: "a repetition is unrolled and may span at most 1024" }
+        };
+    } else {
+        fail Refused { from, to: p.at, why: "a repetition bound needs `}`" }
+    };
+    if !(p.budget is BudgetMode.Runtime) && min > PAT_UNROLL {
+        fail Refused { from, to: p.at, why: "a repetition is unrolled and may span at most 1024" }
+    };
+}
+
+/// A decimal number at the cursor, or 0.
+priv fn pat_decimal(mut p: Parser) -> u64 {
+    let v: u64 = 0;
+    while pat_peek(mut p) >= 48 && pat_peek(mut p) <= 57 {
+        if v < 1000000000 { v = v * 10 + pat_peek(mut p).to_u64() - 48 };
+        p.at = p.at + 1;
+    };
+    v
+}
+
+/// One atom at the cursor, which is never `(` or `)`.
+priv fn pat_atom(mut p: Parser, u: Unicode) -> u64 fails { Refused } {
+    let b: u8 = pat_peek(mut p);
+    let from: u64 = p.at;
+    if b == 91 {
+        let s: Set = pat_class(mut p, u)?;
+        pat_symbol(mut p, s)
+    } else if b == 46 {
+        p.at = p.at + 1;
+        let s: Set = if pat_runtime_bytes(p) {
+            if p.flags.dotall { pat_byte_all() } else { pat_byte_complement(pat_one(10)) }
+        } else if p.flags.dotall {
+            pat_single(0, PAT_SCALARS)
+        } else {
+            pat_complement(pat_one(10))
+        };
+        pat_symbol(mut p, s)
+    } else if b == 36 {
+        p.at = p.at + 1;
+        if p.flags.multiline {
+            p.has_multiline = true;
+            pat_part(mut p, Part.LineEnd {})
+        } else {
+            pat_part(mut p, Part.AtEnd {})
+        }
+    } else if b == 94 {
+        p.at = p.at + 1;
+        if p.flags.multiline {
+            p.has_multiline = true;
+            pat_part(mut p, Part.LineStart {})
+        } else {
+            pat_part(mut p, Part.AtStart {})
+        }
+    } else if b == 92 {
+        if p.at + 1 < p.text.len {
+            let nb: u8 = p.text.byte(p.at + 1);
+            if nb == 65 {
+                p.at = p.at + 2;
+                return pat_part(mut p, Part.AtStart {});
+            } else if nb == 122 {
+                p.at = p.at + 2;
+                return pat_part(mut p, Part.AtEnd {});
+            } else if nb == 98 || nb == 66 || (!p.pcre_mode && (nb == 60 || nb == 62)) {
+                p.at = p.at + 2;
+                let ws: Set = pat_word(mut p, u);
+                if ws.ranges.len() == 0 {
+                    fail Refused { from, to: p.at, why: "the pinned Unicode rows name no scalar for this class" }
+                };
+                let id: u64 = pat_set(mut p, move ws);
+                let kind: WordBoundKind = if nb == 98 {
+                    WordBoundKind.Boundary
+                } else if nb == 66 {
+                    WordBoundKind.NotBoundary
+                } else if nb == 60 {
+                    WordBoundKind.Start
+                } else {
+                    WordBoundKind.End
+                };
+                return pat_part(mut p, Part.WordBound { set: id, kind });
+            };
+        };
+        let item: ClassItem = pat_escape(mut p, u, true)?;
+        pat_symbol(mut p, item.set)
+    } else if b == 42 || b == 43 || b == 63 {
+        fail Refused { from, to: from + 1, why: "a repetition has nothing before it to repeat" }
+    } else if b == 123 {
+        fail Refused { from, to: from + 1, why: "a repetition bound has nothing before it to repeat" }
+    } else if b == PAT_END {
+        fail Refused { from, to: from, why: "the pattern ends where an atom belongs" }
+    } else {
+        let c: u64 = p.text.scalar_at(p.at).to_u64();
+        p.at = p.at + std.text.scalar_len(p.text.byte(p.at));
+        pat_note_scalar(mut p, c);
+        pat_note_nl(mut p, from, c);
+        let s: Set = pat_folded(mut p, pat_one(c), u);
+        pat_symbol(mut p, s)
+    }
+}
+
+/// One of the 14 strictly-ASCII POSIX bracket classes, or empty when `name` is unknown.
+priv fn pat_posix(name: str) -> Set {
+    if name == "digit" { return pat_ascii_digit() };
+    if name == "space" { return pat_ascii_space() };
+    if name == "word" { return pat_ascii_word() };
+    if name == "ascii" { return pat_single(0, 128) };
+    if name == "lower" { return pat_single(97, 123) };
+    if name == "upper" { return pat_single(65, 91) };
+    if name == "graph" { return pat_single(33, 127) };
+    if name == "print" { return pat_single(32, 127) };
+    let out: buf<Chars> = std.buf.new<Chars>();
+    if name == "alnum" {
+        out.push(Chars { lo: 48, hi: 58 }); out.push(Chars { lo: 65, hi: 91 }); out.push(Chars { lo: 97, hi: 123 });
+    } else if name == "alpha" {
+        out.push(Chars { lo: 65, hi: 91 }); out.push(Chars { lo: 97, hi: 123 });
+    } else if name == "blank" {
+        out.push(Chars { lo: 9, hi: 10 }); out.push(Chars { lo: 32, hi: 33 });
+    } else if name == "cntrl" {
+        out.push(Chars { lo: 0, hi: 32 }); out.push(Chars { lo: 127, hi: 128 });
+    } else if name == "punct" {
+        out.push(Chars { lo: 33, hi: 48 }); out.push(Chars { lo: 58, hi: 65 });
+        out.push(Chars { lo: 91, hi: 97 }); out.push(Chars { lo: 123, hi: 127 });
+    } else if name == "xdigit" {
+        out.push(Chars { lo: 48, hi: 58 }); out.push(Chars { lo: 65, hi: 71 }); out.push(Chars { lo: 97, hi: 103 });
+    };
+    Set { ranges: out }
+}
+
+/// PCRE2 UCP Unicode-aware POSIX bracket classes (`rg -P`), or empty when `name` is unknown.
+priv fn pat_posix_ucp(mut p: Parser, name: str, u: Unicode) -> Set {
+    if name == "alpha" { p.ascii_fast = false; return pat_general(mut p, "L", u) };
+    if name == "alnum" {
+        p.ascii_fast = false;
+        return pat_union(pat_general(mut p, "L", u), pat_general(mut p, "N", u))
+    };
+    if name == "ascii" { return pat_single(0, 128) };
+    if name == "blank" { p.ascii_fast = false; return pat_pcre_hspace(true) };
+    if name == "cntrl" { p.ascii_fast = false; return pat_general(mut p, "Cc", u) };
+    if name == "digit" { p.ascii_fast = false; return pat_digit(mut p, u) };
+    if name == "graph" { p.ascii_fast = false; return Set { ranges: regex.ucd.pcre_graph_ranges() } };
+    if name == "lower" { p.ascii_fast = false; return pat_general(mut p, "Ll", u) };
+    if name == "print" { p.ascii_fast = false; return Set { ranges: regex.ucd.pcre_print_ranges() } };
+    if name == "punct" {
+        p.ascii_fast = false;
+        return pat_union(pat_general(mut p, "P", u), pat_posix("punct"))
+    };
+    if name == "space" { p.ascii_fast = false; return pat_space(mut p, u) };
+    if name == "upper" { p.ascii_fast = false; return pat_general(mut p, "Lu", u) };
+    if name == "word" { p.ascii_fast = false; return pat_word(mut p, u) };
+    if name == "xdigit" { p.ascii_fast = false; return Set { ranges: regex.ucd.hex_digit_ranges() } };
+    pat_none()
+}
+
+/// If the cursor sits on `[:name:]` or `[:^name:]` inside `[...]`, parse it; otherwise return
+/// `None` so `pat_class_item` opens a nested character class.
+priv struct ClassItem { set: Set, is_scalar: bool }
+
+priv fn pat_try_posix(mut p: Parser, u: Unicode) -> std.Option<Set> fails { Refused } {
+    let start: u64 = p.at;
+    if start + 1 >= p.text.len || p.text.byte(start) != 91 || p.text.byte(start + 1) != 58 {
+        return std.Option.None {}
+    };
+    let j: u64 = start + 2;
+    let neg: bool = j < p.text.len && p.text.byte(j) == 94;
+    if neg { j = j + 1 };
+    let name_start: u64 = j;
+    while j < p.text.len {
+        let b: u8 = p.text.byte(j);
+        if b == 58 || b == 93 || b == 91 || b == 10 { break };
+        j = j + 1;
+    };
+    if j + 1 >= p.text.len || p.text.byte(j) != 58 || p.text.byte(j + 1) != 93 {
+        return std.Option.None {}
+    };
+    let name: str = p.text[name_start..j];
+    let base: Set = if p.pcre_mode && p.flags.unicode {
+        pat_posix_ucp(mut p, name, u)
+    } else {
+        pat_posix(name)
+    };
+    if base.ranges.len() == 0 {
+        fail Refused { from: start, to: j + 2, why: "unknown POSIX character class" }
+    };
+    p.at = j + 2;
+    if !p.flags.icase && name == "upper" { p.has_upper = true };
+    let folded: Set = pat_folded(mut p, base, u);
+    let res: Set = if neg {
+        if p.flags.unicode {
+            pat_complement(folded)
+        } else if pat_runtime_bytes(p) {
+            pat_byte_complement(folded)
+        } else {
+            pat_complement_to(folded, 128)
+        }
+    } else {
+        folded
+    };
+    std.Option.Some { value: res }
+}

@@ -66,6 +66,7 @@ pub struct Interp {
     pub hot: std::collections::HashMap<u64, Value>,
     pub hot_next: u64,
     pub wrap: bool,
+    pub scope_tasks: Vec<Vec<Value>>,
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +95,131 @@ impl Interp {
             hot: Default::default(),
             hot_next: 1,
             wrap: false,
+            scope_tasks: vec![],
+        }
+    }
+
+    /// An interpreter for a forked task: it sees copies of every frame, so closures keep working.
+    pub fn fork_child(&self) -> Interp {
+        Interp {
+            prog: self.prog.clone(),
+            frames: self.frames.clone(),
+            cur: self.cur,
+            cur_layer: self.cur_layer.clone(),
+            handlers: self.handlers.clone(),
+            args: self.args.clone(),
+            method_cache: Default::default(),
+            depth: self.depth,
+            ffi: self.ffi.clone(),
+            self_path: self.self_path.clone(),
+            hot: self.hot.clone(),
+            hot_next: self.hot_next,
+            wrap: self.wrap,
+            scope_tasks: vec![],
+        }
+    }
+
+    fn spawn_task(&mut self, body: &Node) -> R<Value> {
+        let cell = Rc::new(RefCell::new(NativeObj::Other("running".into(), Value::Unit)));
+        let task = Value::Native(cell.clone());
+        let child = self.fork_child();
+        // the body node lives in the program, which the child keeps alive
+        let body_ptr = body as *const Node;
+        let payload = crate::gil::Smuggle((child, cell, body_ptr));
+        crate::gil::TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let spawned = std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
+            crate::gil::acquire();
+            let p = payload;
+            let (mut child, cell, body_ptr) = p.0;
+            let body: &Node = unsafe { &*body_ptr };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child.eval(body)));
+            let out = match r {
+                Ok(Ok(v)) | Ok(Err(Ctrl::Return(v))) => Ok(v),
+                Ok(Err(Ctrl::Fail(e))) => Err(e),
+                Ok(Err(Ctrl::Exit(c))) => {
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                    std::process::exit(c);
+                }
+                Ok(Err(Ctrl::Trap(m))) => {
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    Err(Value::string(format!("\u{0}TRAP:{}", m)))
+                }
+                Ok(Err(_)) => Err(Value::string("\u{0}TRAP:loop control escaped a task".to_string())),
+                Err(_) => Err(Value::string("\u{0}TRAP:panic in task".to_string())),
+            };
+            *cell.borrow_mut() = NativeObj::Task(Some(out));
+            drop(cell);
+            drop(child);
+            crate::gil::TASKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            crate::gil::CV_NOTIFY();
+            crate::gil::release();
+        });
+        if spawned.is_err() {
+            crate::gil::TASKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return trap("cannot start a task thread");
+        }
+        if let Some(top) = self.scope_tasks.last_mut() {
+            top.push(task.clone());
+        }
+        Ok(task)
+    }
+
+    fn sync_view(&mut self, v: &crate::ir::ViewSync) -> R<()> {
+        let f = self.cur;
+        let cur = self.frames[f][v.view as usize].clone();
+        let changed = match (&cur, &self.frames[f][v.snap as usize]) {
+            (Value::Bytes(a), Value::Bytes(b)) | (Value::Str(a), Value::Str(b)) => !Rc::ptr_eq(a, b),
+            (Value::List(a), Value::List(b)) => !Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !changed {
+            return Ok(());
+        }
+        let off = self.frames[f][v.off as usize].as_int().unwrap_or(0) as usize;
+        self.frames[f][v.snap as usize] = cur.clone();
+        let r = self.modify_place(&v.place, |t| {
+            match (t, &cur) {
+                (Value::Bytes(d) | Value::Str(d), Value::Bytes(s) | Value::Str(s)) => {
+                    let d = Rc::make_mut(d);
+                    let n = s.len().min(d.len().saturating_sub(off));
+                    d[off..off + n].copy_from_slice(&s[..n]);
+                }
+                (Value::List(d), Value::Bytes(s)) => {
+                    let d = Rc::make_mut(d);
+                    for k in 0..s.len().min(d.len().saturating_sub(off)) {
+                        d[off + k] = Value::u8(s[k]);
+                    }
+                }
+                (Value::List(d), Value::List(s)) => {
+                    let d = Rc::make_mut(d);
+                    for k in 0..s.len().min(d.len().saturating_sub(off)) {
+                        d[off + k] = s[k].clone();
+                    }
+                }
+                (Value::Bytes(d), Value::List(s)) => {
+                    let d = Rc::make_mut(d);
+                    for k in 0..s.len().min(d.len().saturating_sub(off)) {
+                        d[off + k] = s[k].as_int().unwrap_or(0) as u8;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        match r {
+            Err(Ctrl::Trap(_)) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Wait until a task has finished.
+    pub fn await_task(&mut self, cell: &Rc<RefCell<NativeObj>>) {
+        loop {
+            if !matches!(&*cell.borrow(), NativeObj::Other(k, _) if k == "running") {
+                return;
+            }
+            crate::gil::wait(None);
         }
     }
 
@@ -886,6 +1012,7 @@ impl Interp {
                 }
             }
             Node::Not(x) => match self.eval(x)? {
+                Value::Simd(v) => Ok(crate::simd::not(&v)),
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 Value::Int(b, t) => Ok(Value::Int(t.wrap(!(int_val(b, t))), t)),
                 other => trap(format!("cannot apply ! to {} ({}) frame={:?}", other.kind_name(), self.debug_value(&other), self.frames[self.cur].iter().map(|v| self.debug_value(v).chars().take(40).collect::<String>()).collect::<Vec<_>>())),
@@ -1223,16 +1350,25 @@ impl Interp {
                 }
                 Ok(Value::CStr(Rc::new(out)))
             }
-            Node::Fork(b) => {
-                let r = match self.eval(b) {
-                    Ok(v) => Some(Ok(v)),
-                    Err(Ctrl::Fail(e)) => Some(Err(e)),
-                    Err(Ctrl::Return(v)) => Some(Ok(v)),
-                    Err(e) => return Err(e),
-                };
-                Ok(Value::Native(Rc::new(RefCell::new(NativeObj::Task(r)))))
+            Node::Fork(b) => self.spawn_task(b),
+            Node::ViewSync(inner, views) => {
+                let r = self.eval(inner);
+                for v in views.iter() {
+                    self.sync_view(v)?;
+                }
+                r
             }
-            Node::Scope(b) => self.eval(b),
+            Node::Scope(b) => {
+                self.scope_tasks.push(vec![]);
+                let r = self.eval(b);
+                let tasks = self.scope_tasks.pop().unwrap_or_default();
+                for t in tasks {
+                    if let Value::Native(c) = &t {
+                        self.await_task(c);
+                    }
+                }
+                r
+            }
             Node::Comprehension(v, pat, iter, cond) => {
                 let mut out = vec![];
                 let it = self.eval(iter)?;
@@ -2369,6 +2505,9 @@ pub fn int_result(v: i128, t: IntTy, wrap: bool) -> R<Value> {
 
 pub fn binop(prog: &Program, op: BinOp, a: &Value, b: &Value, wrap: bool) -> R<Value> {
     use BinOp::*;
+    if matches!(a, Value::Simd(_)) || matches!(b, Value::Simd(_)) {
+        return crate::simd::binop(op, a, b);
+    }
     match op {
         Eq => return Ok(Value::Bool(values_eq(prog, a, b))),
         Ne => return Ok(Value::Bool(!values_eq(prog, a, b))),

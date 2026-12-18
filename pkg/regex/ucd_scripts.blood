@@ -1,0 +1,452 @@
+/// Pinned Unicode 16.0.0 script (`Scripts.txt`) and binary property (`PropList.txt`,
+/// `DerivedCoreProperties.txt`, `DerivedGeneralCategory.txt`) tables for `regex`.
+///
+/// Reuses the exact 5-bit base-64 delta-varint encoding (`ucd_var_u`, `ucd_decode_ranges`) and
+/// `UCD_SPACE` constant from `pkg/regex/ucd.blood` with zero duplication of General Categories.
+/// Every table holds strictly sorted, maximally merged inclusive scalar ranges (`<= 0x10FFFF`,
+/// excluding surrogates `0xD800..=0xDFFF`).
+namespace regex.ucd;
+
+// ---------------------------------------------------------------------------
+// Unicode 16.0.0 script tables (`Scripts-16.0.0.txt`, 2024-04-30).
+// ---------------------------------------------------------------------------
+/// UCD 16.0.0 script `Latin` (39 ranges, 1487 scalars).
+priv const UCD_SC_LATIN: str = "b2P6Pp10F05M1U1aEh14Xq6f16q1535C1f2b2/7rB0D0GCn4160R0Hi1xw2VcvUf33c2211017LDqPk11813wYJ6Wa1P6Pfb251j118fWv1U65";
+/// UCD 16.0.0 script `Greek` (36 ranges, 518 scalars).
+priv const UCD_SC_GREEK: str = "qR3122310401012101J1+1EFgj64s1444u20aAL252f125271010101U2u11E1D251I2218h90+rc10WoLo2H0/cu1f2";
+/// UCD 16.0.0 script `Cyrillic` (10 ranges, 508 scalars).
+priv const UCD_SC_CYRILLIC: str = "aa1e42i5qW5Aa50m20hd4VacU/2oYL1aqy1Z1b10";
+/// UCD 16.0.0 script `Han` (22 ranges, 99030 scalars).
+priv const UCD_SC_HAN: str = "auBP1y2Cv6p1010P8E3eU/n6a2/pKaiMnB2j3iiT1C1oae1/wj1a1zb46Z62bu5Eqj7FnJcn2ZGcp1kW45/c4";
+/// UCD 16.0.0 script `Hiragana` (6 ranges, 381 scalars).
+priv const UCD_SC_HIRAGANA: str = "bcCv262bX/2+8I0T2nfG0";
+/// UCD 16.0.0 script `Katakana` (14 ranges, 321 scalars).
+priv const UCD_SC_KATAKANA: str = "bfCz222q7Fq6o11x2oat191m1scm13161110/82s10E3";
+/// UCD 16.0.0 script `Hangul` (14 ranges, 11739 scalars).
+priv const UCD_SC_HANGUL: str = "ai4/7or71b8Z2r3Ub2UbxTSdKdZACM4q1eZ9U35252522";
+/// UCD 16.0.0 script `Arabic` (59 ranges, 1373 scalars).
+priv const UCD_SC_ARABIC: str = "aq14151D121V19BP1l31b1q2p1q7U115k21SqsY1s3GkB2p22v170a1Fq341g4dX3Ud22x13ayx131Q1110201913101060401010121110201010101011102316131310191G52141Gu11";
+/// UCD 16.0.0 script `Hebrew` (9 ranges, 134 scalars).
+priv const UCD_SC_HEBREW: str = "rm1w18Q45ijZ1P1410111119";
+/// UCD 16.0.0 script `Devanagari` (5 ranges, 164 scalars).
+priv const UCD_SC_DEVANAGARI: str = "ai2q24E2PaXh1VaqS9";
+/// UCD 16.0.0 script `Thai` (2 ranges, 86 scalars).
+priv const UCD_SC_THAI: str = "bq3z15R";
+/// UCD 16.0.0 script `Armenian` (4 ranges, 96 scalars).
+priv const UCD_SC_ARMENIAN: str = "rj1f12r122dmZ14";
+/// UCD 16.0.0 script `Georgian` (10 ranges, 173 scalars).
+priv const UCD_SC_GEORGIAN: str = "af4f110502k113qY2k122ac4f11050";
+/// UCD 16.0.0 script `Bengali` (14 ranges, 96 scalars).
+priv const UCD_SC_BENGALI: str = "am2317212L1610332821238041142O";
+/// UCD 16.0.0 script `Tamil` (18 ranges, 123 scalars).
+priv const UCD_SC_TAMIL: str = "cY2115321331101131323B4432132060EKf+e2r1D0";
+/// UCD 16.0.0 script `Common` (174 ranges, 9053 scalars).
+priv const UCD_SC_COMMON: str = "0a2Q5Qo11E14N0V0bEg1542Ju30906010ZJ060E030a10Y40eG0b41zg10vC3c90pp12h21l6110ng10D073151220fOB2w21A3A1EHa1/1f112251Q1Gj124zKMAL/Sa8tJ2V1i3aGZ2sCK101OF743X2130W21t4Fa1f190q1/1Vq2p10y2h5ao6/1aiMb1g32f59u70a50lC0E1soK1q69Mc11I13t401VQ5QAA0n11a2616A4c824m138q2Ct1m1e7Qeno13YW3z76tDY4t3Y1v7Ag12Z13G817T4Y1v6JCJCw29Oh4u21g2112021231B10161a21327161R131410361tA2d92r1rd5d2m2Y1cMl14d3CE2E1E1e1An5y1P11Dl14871E5W4xU4G3C3w34+26B40FB4x1896h18T2B41+1tACD2C395x17E2A687s41f3habO0U/2";
+/// UCD 16.0.0 script `Inherited` (29 ranges, 657 scalars).
+priv const UCD_SC_INHERITED: str = "aOp3v81eEAQ0aN3Xk4UbG21C16406031g6/1mG1c6a1zz33l31flt1FGDpU0c70Wc40e+o1n12MaH2H726U3sWlOp7";
+
+// ---------------------------------------------------------------------------
+// Unicode 16.0.0 `Script_Extensions` tables (`ScriptExtensions-16.0.0.txt`, 2024-07-30).
+// PCRE2's bare `\p{Greek}` uses these sets (a script plus the common combining marks and
+// marks shared with other scripts); explicit `\p{Script=Greek}` keeps the plain `Script` set.
+// `Common` and `Inherited` list no extensions, so they reuse the `Scripts-16.0.0.txt` tables.
+// ---------------------------------------------------------------------------
+/// UCD 16.0.0 script `Latin` Script_Extensions (65 ranges, 1555 scalars).
+priv const UCD_SCX_LATIN: str = "b2P6Pp10C0205M1U1aE30A01210901064RE1110C0227111g10504Cv81kg11iZ10ea3f16q1535C1f2z107/7p90b20D0GCt20z1160R0Hi1xw2VxC0ihU7Qf33c2211017LDo90bGk11813wYJ6Wa1P6Pfb251j118fWv1U65";
+/// UCD 16.0.0 script `Greek` Script_Extensions (44 ranges, 531 scalars).
+priv const UCD_SCX_GREEK: str = "x50iI1201010A0o1020k172310401012101J1+1EFgj64s1444u22+9L252f125271010101U2u11E1D251I2218+20i60+rc10WoLo2H0/cu1f2";
+/// UCD 16.0.0 script `Cyrillic` Script_Extensions (18 ranges, 521 scalars).
+priv const UCD_SCX_CYRILLIC: str = "YL0d221010102050o7p9qW5Aa50m20/30h/3Vd20Y/T/2oYL1aqy1Z1b10";
+/// UCD 16.0.0 script `Han` Script_Extensions (42 ranges, 99338 scalars).
+priv const UCD_SCX_HAN: str = "x50ioBP1y2Cv6QF121C1C1C2068X50u4Fa1f190q1h1y1q1FBt10y2OA4a3U1/n6a2/pKay17ypKnB2j3lR1W84YdS1C1oXOH+w71on3/wj1a1zb46Z62bu5Eqj7FnJcn2ZGcp1kW45/c4";
+/// UCD 16.0.0 script `Hiragana` Script_Extensions (17 ranges, 433 scalars).
+priv const UCD_SCX_HIRAGANA: str = "baC2491CG510413v227W21ikt11W84A0n11bdm1+8I0T2nfG0";
+/// UCD 16.0.0 script `Katakana` Script_Extensions (22 ranges, 375 scalars).
+priv const UCD_SCX_KATAKANA: str = "fO0T0ZgB2491CG51041X233/2q7Fq6o11x2nxs11W8+1qcm13161110/82s10E3";
+/// UCD 16.0.0 script `Hangul` Script_Extensions (21 ranges, 11775 scalars).
+priv const UCD_SCX_HANGUL: str = "ai4/7bq72491CE260d60v1Z2r3Ub2UbxTSdKdZACM4q1js91W84W1U35252522";
+/// UCD 16.0.0 script `Arabic` Script_Extensions (55 ranges, 1421 scalars).
+priv const UCD_SCX_ARABIC: str = "aq141w61b1q2p1q7U115k21SpW50rp30oit1s3GYD2v170a1Fq341g4dVReX2Ud22x13ayx131Q1110201913101060401010121110201010101011102316131310191G52141Gu11";
+/// UCD 16.0.0 script `Hebrew` Script_Extensions (10 ranges, 136 scalars).
+priv const UCD_SCX_HEBREW: str = "hO1iKw18Q45ijZ1P1410111119";
+/// UCD 16.0.0 script `Devanagari` Script_Extensions (9 ranges, 221 scalars).
+priv const UCD_SCX_DEVANAGARI: str = "YL0ds1s22k1qW4g111wV0/zb19g5VaqS9";
+/// UCD 16.0.0 script `Thai` Script_Extensions (6 ranges, 90 scalars).
+priv const UCD_SCX_THAI: str = "YL0Q0l10n10pw2z15R";
+/// UCD 16.0.0 script `Armenian` Script_Extensions (5 ranges, 97 scalars).
+priv const UCD_SCX_ARMENIAN: str = "iO0iHf12r122dmZ14";
+/// UCD 16.0.0 script `Georgian` Script_Extensions (13 ranges, 178 scalars).
+priv const UCD_SCX_GEORGIAN: str = "x50rg10wy2f110502p1qY2k122WS0ff3f11050d80";
+/// UCD 16.0.0 script `Bengali` Script_Extensions (27 ranges, 114 scalars).
+priv const UCD_SCX_BENGALI: str = "YL0uu11H1Q317212L1610332821238041142Orw401021108080204022z/c10";
+/// UCD 16.0.0 script `Tamil` Script_Extensions (25 ranges, 133 scalars).
+priv const UCD_SCX_TAMIL: str = "rk21H1YG115321331101131323B4432132060EK/g40yad10nqQ010x11de3r1D0";
+
+priv const UCD_SCX_ALIASES: [ScriptAlias; 34] = [
+ScriptAlias { alias: "latin", table: UCD_SCX_LATIN }, ScriptAlias { alias: "latn", table: UCD_SCX_LATIN }, ScriptAlias { alias: "greek", table: UCD_SCX_GREEK }, ScriptAlias { alias: "grek", table: UCD_SCX_GREEK }, ScriptAlias { alias: "cyrillic", table: UCD_SCX_CYRILLIC }, ScriptAlias { alias: "cyrl", table: UCD_SCX_CYRILLIC }, ScriptAlias { alias: "han", table: UCD_SCX_HAN }, ScriptAlias { alias: "hani", table: UCD_SCX_HAN }, ScriptAlias { alias: "hiragana", table: UCD_SCX_HIRAGANA }, ScriptAlias { alias: "hira", table: UCD_SCX_HIRAGANA }, ScriptAlias { alias: "katakana", table: UCD_SCX_KATAKANA }, ScriptAlias { alias: "kana", table: UCD_SCX_KATAKANA }, ScriptAlias { alias: "hangul", table: UCD_SCX_HANGUL }, ScriptAlias { alias: "hang", table: UCD_SCX_HANGUL }, ScriptAlias { alias: "arabic", table: UCD_SCX_ARABIC }, ScriptAlias { alias: "arab", table: UCD_SCX_ARABIC }, ScriptAlias { alias: "hebrew", table: UCD_SCX_HEBREW }, ScriptAlias { alias: "hebr", table: UCD_SCX_HEBREW }, ScriptAlias { alias: "devanagari", table: UCD_SCX_DEVANAGARI }, ScriptAlias { alias: "deva", table: UCD_SCX_DEVANAGARI }, ScriptAlias { alias: "thai", table: UCD_SCX_THAI }, ScriptAlias { alias: "armenian", table: UCD_SCX_ARMENIAN }, ScriptAlias { alias: "armn", table: UCD_SCX_ARMENIAN }, ScriptAlias { alias: "georgian", table: UCD_SCX_GEORGIAN }, ScriptAlias { alias: "geor", table: UCD_SCX_GEORGIAN }, ScriptAlias { alias: "bengali", table: UCD_SCX_BENGALI }, ScriptAlias { alias: "beng", table: UCD_SCX_BENGALI }, ScriptAlias { alias: "tamil", table: UCD_SCX_TAMIL }, ScriptAlias { alias: "taml", table: UCD_SCX_TAMIL }, ScriptAlias { alias: "common", table: UCD_SC_COMMON }, ScriptAlias { alias: "zyyy", table: UCD_SC_COMMON }, ScriptAlias { alias: "inherited", table: UCD_SC_INHERITED }, ScriptAlias { alias: "zinh", table: UCD_SC_INHERITED }, ScriptAlias { alias: "qaai", table: UCD_SC_INHERITED },
+];
+
+// ---------------------------------------------------------------------------
+// Unicode 16.0.0 binary & UTS #18 scalar properties (`White_Space` reuses `UCD_SPACE`).
+// ---------------------------------------------------------------------------
+/// UCD 16.0.0 property `ASCII` (1 ranges, 128 scalars).
+priv const UCD_BP_ASCII: str = "0/3";
+/// UCD 16.0.0 property `ASCII_Hex_Digit` (3 ranges, 22 scalars).
+priv const UCD_BP_AHEX: str = "q1975Q5";
+/// UCD 16.0.0 property `Hex_Digit` (6 ranges, 44 scalars).
+priv const UCD_BP_HEX: str = "q1975Q5jv/1975Q5";
+/// UCD 16.0.0 property `Alphabetic` (757 ranges, 142759 scalars).
+priv const UCD_BP_ALPHABETIC: str = "b2P6Pp10A0405M1U1jE4BE47010w20TH1123106012101J1s21k48f51f1206i1h1D101111108Q43TA5x116Ef3174742A220Gp1De3Oa191405N2IJO7A5N15808j1AB366l21F124EDI17212L16103337212110804114C1A04215412L16111111444121407310H5B218121L16111438121130F3L34217212L161114372121914114D0G115321331101131323B4432123060i1C121M1F37121281122023S317121M1914371212816113D2CC121i1271212105374M5121H3N181026851017I1Dz15660t1110141N101I12241060E3a10/171d14I4F1d1d2w11024G/1A32f110502k11mA132610132i1132a1132610132E1y1132c2f1FGv2253lJ2G1P5k23A7JBKCJCC1211Ct12IE040d2y27k15f2AU1B48NT24Bl14Pw1R4+12Js10N1B2r1t11E17t1j123Al11AEw1M2Ad12A5k122j131511305/5Jb1Bv8252f125271010101U2u11610321633254C5216u30D0GCf3040291034601010131A235440Hi1nPt1wy1e76331Cf110502x170GM96161616161616161Vp10vE2P874244v2621z2135k11Z2HVq1FaG/n6a2muLd2n12m83FA1Ko1573q3h182g32c2211017LJ1a1Ot1Cd210m153012Aa15c1DS3s11BF0GFA41w19DIM3e21010O22F23B5252596161k11D6W3LdZACM4q1ei8nB2j3g16C45B1C141011111l3b1kBI/12v1i1Bu341g4e1P6PBy235252522d1B1P1I111E2Dc1W3f2u1l8S3q1p1VDT5k15T2d14714k1Z4Id14d14h18t1CA1E16111A1E16113t1Cw99LA7O51j118f25201l111302MAM9Ub2I11ALAPg2x161a231157121Sk1S3Sd171RRv1ALAIDHo3i2x1s1Ds1Dh1c1R305MW7j11131G2x103SA08Lk1Ho1KRM9f2l14Ay190DONs1H38c1309/11391A010d1H1b12063+1610131E197y1N317212L161114372121306056S910201f119102013113010m1b21213K2Ub22110y5v126P5c1+11030X1v120h2Q2DL6z5y1h3/1V72027111T112123Z272n1251011Rs129Hh250Ii2h6a1V81m11610r1T2L1Dj26111l13011121021O5111e1111310hAM9G1i132p30p2zSg3o3Hd6ms2a3Fpb1H5PWY35gIzv6o1rw1yH7UHo2HTIp1G3VK5IqDm1t6/1a4k24y17Ga2110C1Ex/58vg1j19hx8316111c9F0T220E38lCei2k35C387940bX5u21g2112021231B10161a21327161R131410361tA2O1O1U1O1U1O1U1O1U1O17uz1U65v661G2611145Z1b10q3m1A6G0bATIl1eFRe7T20pF613111E1e6X1d23030uf131Q1110201913101060401010121110201010101011102316131310191G52141GuJP6P6Pwt3/wj1a1zb46Z62bu5Eqj7FnJcn2ZGcp1kW45/c4";
+/// UCD 16.0.0 property `Lowercase` (675 ranges, 2569 scalars).
+priv const UCD_BP_LOWERCASE: str = "b3Pp10A040e1N1710101010101010101010101010101010101010101010101010101011101010101010101110101010101010101010101010101010101010101010102010122010203140203220201010201110203010212260202010101010101010111010101010101010112010301010101010101010101010101010101010101010101010101010101016202110401010101e21d171U4a30l10103023I0Rc11132101010101010101010101014102021t1p1101010101010101010101010101010101090101010101010101010101010101010101010101010101010101020101010101011101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010q1i1hW2k113yN5ce2810v3/5b2010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010181010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101885A78785A7878D2787878411603211832187A211z30D0GCn303130R04040218340b1F40lQPgW1p110311010104011173010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101011701040Cf11050tiU010101010101010101010101010101010101010101010J010101010101010101010101012f4010101010101210101010101010101010101010101010101010101010101010101010101019101020101010104010201210101010101010101010505010101010101010401020301010101010M21012vPk11D6p2aWJ6C4jb1Png1h1i4d1X4A1E1611dE0221j118fi1s1Z3LWz2VamLVWmPPQ61HQPQ310161AQPQPQPQPQPQPQPQPQRSO15QO15QO15QO15QO1510uz191J65f8Z1uf2b1";
+/// UCD 16.0.0 property `Uppercase` (656 ranges, 1978 scalars).
+priv const UCD_BP_UPPERCASE: str = "b2Pf3M16b101010101010101010101010101010101010101010101010101010102010101010101010201010101010101010101010101010101010101010101011101031101112231112311110101110201112101130702020201010101010101020101010101010101020201210101010101010101010101010101010101010101010101010101010107111201310101010b90103080601210111G18d10223010101010101010101010105020112s1q1010101010101010101010101010101010901010101010101010101010101010101010101010101010101010111010101010102010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010102f1jW2f11050sMv2te206k122aA01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010901010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010109785A78785B010101087i23C3C3C4B3g8040322220346010101323A150QFJ0sPPqz1p1q10122010101310208210101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010801040nkU010101010101010101010101010101010101010101010J010101010101010101010101010h4010101010101030101010101010101010101010101010101010101010101010101010101010A010111010101040102010301010101010101010101414101010101010101310113050101010O0lzLPfg1h1i4d1Y4A1E1611kx1s1Z4LWz2VamLVanPPQPQPQ01120212317QPQ1132716R113141036RPQPQPQPQPQPUOb1Ob1Ob1Ob1Ob10vj4b1oa2P6P6P";
+/// UCD 16.0.0 property `Any` (2 ranges, 1112064 scalars).
+priv const UCD_BP_ANY: str = "0//v1aa2//ha1";
+/// UCD 16.0.0 property `Assigned` (731 ranges, 292531 scalars).
+priv const UCD_BP_ASSIGNED: str = "0xR2546101J1mC1f12r1221w18Q45Bn81X12e3EW12q12E1R201A5U115m717212L1610332821238041142O2215412L16111111201441223073107GA218121L16111429121220F32B761217212L1611142821227241142HA115321331101131323B4432132060EK5C121M1F28121371122023297L121M19142812137161132912CC121s112154F2P121H3N181026304510176922Cz14Sf1110141N101M2410161923a1h21d14g11d11E1Cf1f610502yB132610132i1132a1132610132E1y1132c22V3P6v2252YK3y27L9N9JCC1211CZ229696P6y27k15f2AU1B4B403j124Bl14P6A3Z12a21S2A696D2Ur1m21f58X13E3Z15k12A8k15vG252f125271010101U2u11E1D251I22181e31B2Q1C3a1Fa1Fl44zKMALty12V1YA5m110502x171EN96161616161616161Z3c1P1y2Cv6Qp21v22g35k11Z21v29p11mtS3w19XAKx58n6211017LW1396x18f28B6t3BT3n21A4a11w19D292g3ORA5252596161X14Z3296dZACM4q1ea2nt62j3g16C45P141011111Y3GYD2v170a1j16s11I13441g4201Z5352525223616A42B1P1I111E2Dc1W3524m13x21C30p1n1c4S3q1FR4d19T5k15T1e14Dk1Z4296d14d14h18t1BB1E16111A1E16113t1Cw99LA7O51j118f25201l111302M1h288q1I115a13Q50a2x14J2r11157121S2249787/1a1g14B9v13S2Q5P73C6q2i2x1s1Ds17n1896f13S81q6U1j11221G2x1l18j1MPg1RKM9n24d19d2A02O796u11H8g19/21JBH1o1+1610131E1A6W1596317212L1611141921222060562634B910201f119102013191181TX214Uh289g5v12f1c1e2B96CJz1696JSQ2E4Mz5X1e3s2C72027111T112B99g272n12ARh28s2Di279w5b1E9681m11DAS3V2L1Dj26111l13011188965111e1111579w9O7G1i13Sv20Fr1DWSg3o314Bd6ms2c3Dvc1AWY35gIzv6z1gw1yH7U194q2196T25Af2A9161K5IqDz1g6W2f3k24y17Ga24B1Ex/58vg1j19hx8316111c9F0T220E38lCei2k35C387927YW3z76tDm2n12M9t3Y1v7Ag12b6Lf2W3JCJCw29Oh4u21g2112021231B10161a21327161R131410361tA2d92ZLF41Eqc1U65v661G2611145Z1b10q3m13D2941aAUHz150qEj1w6k140aF613111E1e62Fj1l24941rOd2m2Y1c631Q1110201913101060401010121110201010101011102316131310191G52141Gu11o8l14d3CE2E1E1e1An5y1SDl14871E5W4xU4G3C3w34+26B40FB4x1896h18T2B41+1tACD2C395x17E2A687s41f3ga1/wj1a1zb46Z62bu5Eqj7FnJcn2ZGcp1kW45/c4rcxL0U/2a4p7qq/1Z//12Z//1";
+
+/// UCD 16.0.0 property `Emoji` (151 ranges, 1438 scalars).
+priv const UCD_BP_EMOJI: str = "d106059p3040nY70C0y60M0W25F1pB1C0g50PA42h60h71A090W1314902021204020112030318250105BB1201110I021I5101131502141B15120511011K155132040202510201010603060A1F02040104210B1q1290E0E0uB1pE2J1t1040Wg10C0zI010klp30k60a51C1E029l2P11N0K028L1o5b12p321122s2221g81+1B51N7127C0232041D120819052C28220104060306v2q1f257233930113029d7B40X8o1191y5q3C3A3y1104F2B49";
+/// UCD 16.0.0 property `Emoji_Presentation` (81 ranges, 1219 scalars).
+priv const UCD_BP_EMOJI_PRES: str = "Wy81n633020jG1L1s1Bl10J0D081H1518050L0711040207041S0d10104210Z12O0E0XQ1t1040ofr30k60+5029l2P10O0K02412L1o5a1C81f21LCk144CG303g2101W52+1D31NI0Q1D0w2u2q1f260322333B178d7B40X8o1191y5q3C3A3y1104F2B49";
+/// UCD 16.0.0 property `Emoji_Modifier` (1 range, 5 scalars).
+priv const UCD_BP_EMOJI_MOD: str = "X/Y34";
+/// UCD 16.0.0 property `Emoji_Modifier_Base` (40 ranges, 134 scalars).
+priv const UCD_BP_EMOJI_BASE: str = "Zq90X60G3xdt30Y122022v312ALI3042127010O0j6140L041o5234t20G290B0/H02087609922y10Z111110H21Cf72k18";
+/// UCD 16.0.0 property `Emoji_Component` (10 ranges, 146 scalars).
+priv const UCD_BP_EMOJI_COMP: str = "d106059t+70v60ljx10w+Y1PXF4qn13mtbO/2";
+/// UCD 16.0.0 property `Extended_Pictographic` (78 ranges, 3537 scalars).
+priv const UCD_BP_EXT_PICT: str = "j5040nY70C0y60M0W25F1pB1C0/20g20PA42h60h71A090W13151B1r3Av32A1010603060A1F02040104210B4n1290E0E0uB1pE2J1t1040Wg10C0zI010glp3/7D2V0Y15C1E029Iy1REA0K028139rD5Z98j8q1/3u3Bv2k1C3y17A5i17Ur2Co1191yDa8ZV";
+
+/// PCRE2 UCP `[[:graph:]]` (741 ranges, 159776 scalars).
+priv const UCD_PCRE_GRAPH: str = "b1Z2c1wM2546101J1mC1f12r1221w18Q45BR1q71X12e3EW12q12E1R201A5b15m717212L1610332821238041142O2215412L16111111201441223073107GA218121L16111429121220F32B761217212L1611142821227241142HA115321331101131323B4432132060EK5C121M1F28121371121123297L121M19142812137152132912CC121s112154F2P121H3N181026304510176922Cz14Sf1110141N101M2410161923a1h21d14g11d11E1Cf1f610502yB132610132i1132a1132610132E1y1132c22V3P6v2252/J1R3y27L9N9JCC1211CZ229696D1A6y27k15f2AU1B4B403j124Bl14P6A3Z12a21S2A696D2n12BKm21f58X13E3Z15k12A8k15vG252f125271010101U2u11E1D251I2218CS241o114572Q1C3b1Ea1Fl44zKMALty12ZB5m110502x171EN96161616161616161Z3c1P1y2Cv6QF1+11v22g35k11Z21v29p11mtS3w19XAKx58Y6KX1396x18f28B6t3BT3n21A4a11w19D292g3ORA5252596161X14Z3296dZACM4q1ei8nB2j3g16C45P141011111jKa1j16s11I13441g4201Z5352525223616A42B1P1I111E2Dc1W3524m13x21C30p1n1c4S3q1FR4d19T5k15T1e14Dk1Z4296d14d14h18t1BB1E16111A1E16113t1Cw99LA7O51j118f25201l111302M1h288q1I115a13Q5Qg1x14J2r11157121S2249787/1a1g14B9v13S2Q5P73C6q2i2x1s1Ds17n1896f13S81q6U1j11221G588b1n18j1MPg1RKM9n24d19d2A02O796u11H8g19/21JBH1o1+1610131E1A6W1596317212L1611141921222060562634B910201f119102013191181TX214Uh289g5v12f1c1e2B96CJz1696JSQ2E4Mz5X1e3s2C72027111T112B99g272n12ARh28s2Di279w27y2b1E9681m11DAS3V2L1Dj26111l13011188965111e11115796l149w7O7G1i13Sv20Fr1DWSg3o314Bd6ms2c3Dvc1AWY35gIzv6z1gw1yH7U194q2196T25Af2A9161K5IqDz1g6W25O2Om1k24y17Ga24B69vg7j1Vb3s3Zp8316111c9F0T220E38lCei2k35C387927YW3Y73tD6MFGFn12M9t3Y1v7Ag12b6Lf2W3JCJCw29Oh4u21g2112021231B10161a21327161R131410361tA2d92ZLF41Eqc1U65v661G2611145Z1b10q3m13D2941aAUHz150qEj1w6k140a6U1L81a7613111E1e62Fj1l24941rOd2m2Y1c631Q1110201913101060401010121110201010101011102316131310191G52141Gu11o8l14d3CE2E1E1e1An5y1SDl14871E5W4yU3G3C3z66B40FB4x1896h18T2B41E8h1xA8D2C3A3y1104F2B497s41g3fa1/wj1a1Zi42nu52qj7FnJcn2ZGcp1kW45jj8hYsL0U/2a4p7";
+/// PCRE2 UCP `[[:print:]]` (736 ranges, 159794 scalars).
+priv const UCD_PCRE_PRINT: str = "a1+2b1xM2546101J1mC1f12r1221w18Q45BR1q71X12e3EW12q12E1R201A5b15m717212L1610332821238041142O2215412L16111111201441223073107GA218121L16111429121220F32B761217212L1611142821227241142HA115321331101131323B4432132060EK5C121M1F28121371121123297L121M19142812137152132912CC121s112154F2P121H3N181026304510176922Cz14Sf1110141N101M2410161923a1h21d14g11d11E1Cf1f610502yB132610132i1132a1132610132E1y1132c22V3P6v2252YK3y27L9N9JCC1211CZ229696P6y27k15f2AU1B4B403j124Bl14P6A3Z12a21S2A696D2n12BKm21f58X13E3Z15k12A8k15vG252f125271010101U2u11E1D251I22181h12W1572Q1C3b1Ea1Fl44zKMALty12ZB5m110502x171EN96161616161616161Z3c1P1y2Cv6Qp21v22g35k11Z21v29p11mtS3w19XAKx58Y6KX1396x18f28B6t3BT3n21A4a11w19D292g3ORA5252596161X14Z3296dZACM4q1ei8nB2j3g16C45P141011111jKa1j16s11I13441g4201Z5352525223616A42B1P1I111E2Dc1W3524m13x21C30p1n1c4S3q1FR4d19T5k15T1e14Dk1Z4296d14d14h18t1BB1E16111A1E16113t1Cw99LA7O51j118f25201l111302M1h288q1I115a13Q5Qg1x14J2r11157121S2249787/1a1g14B9v13S2Q5P73C6q2i2x1s1Ds17n1896f13S81q6U1j11221G588b1n18j1MPg1RKM9n24d19d2A02O796u11H8g19/21JBH1o1+1610131E1A6W1596317212L1611141921222060562634B910201f119102013191181TX214Uh289g5v12f1c1e2B96CJz1696JSQ2E4Mz5X1e3s2C72027111T112B99g272n12ARh28s2Di279w27y2b1E9681m11DAS3V2L1Dj26111l13011188965111e11115796l149w7O7G1i13Sv20Fr1DWSg3o314Bd6ms2c3Dvc1AWY35gIzv6z1gw1yH7U194q2196T25Af2A9161K5IqDz1g6W25O2Om1k24y17Ga24B69vg7j1Vb3s3Zp8316111c9F0T220E38lCei2k35C387927YW3Y73tD6MFGFn12M9t3Y1v7Ag12b6Lf2W3JCJCw29Oh4u21g2112021231B10161a21327161R131410361tA2d92ZLF41Eqc1U65v661G2611145Z1b10q3m13D2941aAUHz150qEj1w6k140a6U1L81a7613111E1e62Fj1l24941rOd2m2Y1c631Q1110201913101060401010121110201010101011102316131310191G52141Gu11o8l14d3CE2E1E1e1An5y1SDl14871E5W4yU3G3C3z66B40FB4x1896h18T2B41E8h1xA8D2C3A3y1104F2B497s41g3fa1/wj1a1Zi42nu52qj7FnJcn2ZGcp1kW45jj8hYsL0U/2a4p7";
+
+/// UAX #29 `Grapheme_Cluster_Break` tables for PCRE2 `\X`.
+priv const UCD_GCB_PREPEND: str = "aq15x60r10aC1q20ld10oXa20F0u71nG0nl1010y70j25YL0XD0";
+priv const UCD_GCB_CONTROL: str = "09111H/2a1D0ol10rp40Y/1021O6r1Fpux10q7BubDFadc13pg57fulOVa3/3q7pq3";
+priv const UCD_GCB_EXTEND: str = "aOp3t86h8m110111110i2Aq1KG0f36252113d10UQX2AW1890O3181214l12X18k1N1Vx1010474036A1T0W1010238090A1Q021z1041412230U130B1z10441140K1M510W1011138072A1U0X1010C090i1030x1012521371B1T0W102110321371B1S1z1110238090A1T0i2040221080r2026C7c3028B6j21R01010x1D14115A1d190g33151121P142G3D02160F0/L2sT3S2T1U1a2116802A90n1210v31c10w32419062X6120W10161010276920q1Ur13q1942g18C1a1325y10113014y1721y421C16406031g6/1mG0d6a1+/22n40a3VkH5j31uoT319a11q21q803040P150x41QHD0g17PA10m12q10232120e10d252121C080p10t1012215110k1180o702040qzJ0bNFGFoB1ZI0c70v44gu121153i1240f51ZH3b24Z91p23g2Ar13X30w1Ej1021A2r132170Z12e1417+10C1u18108320/22236020Z4037L1z111010C090E634d20251020124210E1v272210N0r202510201111l70236111R1v272011k301027f30102314d8811v70A340q432140a19i1523809522o1C11wC61510s2L261111W3530111610i213010XA1B1u1452N0fh506EigBB32ao24X16ya10/13r20B1lfJ1bt4n12M+G4358726U3u42XZ1w14r180E0M41Eqk161G261114e30a56xB0Z13YF3+71aN6n36qv24abdO/2a4p7";
+priv const UCD_GCB_SPACINGMARK: str = "di20x10228311s11X116121w10W12c20W128011v11Y106121s30113212u12Z13Z11W102011o10E1X115212v11m2166J1/10/30k41/10r5091P1m10rz107711WA3224115a71W1010L5r40z13a20U041/102210v1781l50L0lzc1120y21s1Fo40q10q114121p3121O0Z402150n71111110taP010/30n1241t30O1X10q1290E0Z2231m52V1X10132121L1v21F011h328130l3160111020o716320r328110n3011o3070f8290y74117010o428340u20T1+10xC0E0k307020v644110+A1C0q1181kpG2er3w1";
+
+/// Canonical names of all 32 registered scripts and binary properties.
+const regex.ucd.SCRIPT_NAMES: [str; 32] = [
+    "Latin", "Greek", "Cyrillic", "Han", "Hiragana", "Katakana",
+    "Hangul", "Arabic", "Hebrew", "Devanagari", "Thai", "Armenian",
+    "Georgian", "Bengali", "Tamil", "Common", "Inherited", "ASCII",
+    "ASCII_Hex_Digit", "Hex_Digit", "White_Space", "Alphabetic", "Lowercase", "Uppercase",
+    "Any", "Assigned", "Emoji", "Emoji_Presentation", "Emoji_Modifier",
+    "Emoji_Modifier_Base", "Emoji_Component", "Extended_Pictographic",
+];
+
+/// Normalized UAX #44 LM3 alias paired with its delta-varint `const str` table.
+priv struct ScriptAlias { alias: str, table: str }
+
+priv const UCD_SCRIPT_ALIASES: [ScriptAlias; 34] = [
+    ScriptAlias { alias: "latin", table: UCD_SC_LATIN }, ScriptAlias { alias: "latn", table: UCD_SC_LATIN },
+    ScriptAlias { alias: "greek", table: UCD_SC_GREEK }, ScriptAlias { alias: "grek", table: UCD_SC_GREEK },
+    ScriptAlias { alias: "cyrillic", table: UCD_SC_CYRILLIC }, ScriptAlias { alias: "cyrl", table: UCD_SC_CYRILLIC },
+    ScriptAlias { alias: "han", table: UCD_SC_HAN }, ScriptAlias { alias: "hani", table: UCD_SC_HAN },
+    ScriptAlias { alias: "hiragana", table: UCD_SC_HIRAGANA }, ScriptAlias { alias: "hira", table: UCD_SC_HIRAGANA },
+    ScriptAlias { alias: "katakana", table: UCD_SC_KATAKANA }, ScriptAlias { alias: "kana", table: UCD_SC_KATAKANA },
+    ScriptAlias { alias: "hangul", table: UCD_SC_HANGUL }, ScriptAlias { alias: "hang", table: UCD_SC_HANGUL },
+    ScriptAlias { alias: "arabic", table: UCD_SC_ARABIC }, ScriptAlias { alias: "arab", table: UCD_SC_ARABIC },
+    ScriptAlias { alias: "hebrew", table: UCD_SC_HEBREW }, ScriptAlias { alias: "hebr", table: UCD_SC_HEBREW },
+    ScriptAlias { alias: "devanagari", table: UCD_SC_DEVANAGARI }, ScriptAlias { alias: "deva", table: UCD_SC_DEVANAGARI },
+    ScriptAlias { alias: "thai", table: UCD_SC_THAI }, ScriptAlias { alias: "armenian", table: UCD_SC_ARMENIAN },
+    ScriptAlias { alias: "armn", table: UCD_SC_ARMENIAN }, ScriptAlias { alias: "georgian", table: UCD_SC_GEORGIAN },
+    ScriptAlias { alias: "geor", table: UCD_SC_GEORGIAN }, ScriptAlias { alias: "bengali", table: UCD_SC_BENGALI },
+    ScriptAlias { alias: "beng", table: UCD_SC_BENGALI }, ScriptAlias { alias: "tamil", table: UCD_SC_TAMIL },
+    ScriptAlias { alias: "taml", table: UCD_SC_TAMIL }, ScriptAlias { alias: "common", table: UCD_SC_COMMON },
+    ScriptAlias { alias: "zyyy", table: UCD_SC_COMMON }, ScriptAlias { alias: "inherited", table: UCD_SC_INHERITED },
+    ScriptAlias { alias: "zinh", table: UCD_SC_INHERITED }, ScriptAlias { alias: "qaai", table: UCD_SC_INHERITED },
+];
+
+priv const UCD_BINARY_ALIASES: [ScriptAlias; 27] = [
+    ScriptAlias { alias: "ascii", table: UCD_BP_ASCII }, ScriptAlias { alias: "asciihexdigit", table: UCD_BP_AHEX },
+    ScriptAlias { alias: "ahex", table: UCD_BP_AHEX }, ScriptAlias { alias: "hexdigit", table: UCD_BP_HEX },
+    ScriptAlias { alias: "hex", table: UCD_BP_HEX }, ScriptAlias { alias: "whitespace", table: UCD_SPACE },
+    ScriptAlias { alias: "wspace", table: UCD_SPACE }, ScriptAlias { alias: "space", table: UCD_SPACE },
+    ScriptAlias { alias: "alphabetic", table: UCD_BP_ALPHABETIC }, ScriptAlias { alias: "alpha", table: UCD_BP_ALPHABETIC },
+    ScriptAlias { alias: "lowercase", table: UCD_BP_LOWERCASE }, ScriptAlias { alias: "lower", table: UCD_BP_LOWERCASE },
+    ScriptAlias { alias: "uppercase", table: UCD_BP_UPPERCASE }, ScriptAlias { alias: "upper", table: UCD_BP_UPPERCASE },
+    ScriptAlias { alias: "any", table: UCD_BP_ANY }, ScriptAlias { alias: "assigned", table: UCD_BP_ASSIGNED },
+    ScriptAlias { alias: "emoji", table: UCD_BP_EMOJI },
+    ScriptAlias { alias: "emojipresentation", table: UCD_BP_EMOJI_PRES },
+    ScriptAlias { alias: "epres", table: UCD_BP_EMOJI_PRES },
+    ScriptAlias { alias: "emojimodifier", table: UCD_BP_EMOJI_MOD },
+    ScriptAlias { alias: "emod", table: UCD_BP_EMOJI_MOD },
+    ScriptAlias { alias: "emojimodifierbase", table: UCD_BP_EMOJI_BASE },
+    ScriptAlias { alias: "ebase", table: UCD_BP_EMOJI_BASE },
+    ScriptAlias { alias: "emojicomponent", table: UCD_BP_EMOJI_COMP },
+    ScriptAlias { alias: "ecomp", table: UCD_BP_EMOJI_COMP },
+    ScriptAlias { alias: "extendedpictographic", table: UCD_BP_EXT_PICT },
+    ScriptAlias { alias: "extpict", table: UCD_BP_EXT_PICT },
+];
+
+/// Whether ASCII byte `b` is ignored by UAX #44 LM3 loose property-name matching (`_`, `-`, ` `).
+@inline
+priv fn ucd_sc_skip(b: u8) -> bool {
+    b == 95u8 || b == 45u8 || b == 32u8
+}
+
+/// ASCII lowercase folding for one byte; non-ASCII bytes are returned unchanged.
+@inline
+priv fn ucd_sc_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Normalize a Unicode property name per UAX #44 LM3: fold ASCII uppercase to lowercase and drop
+/// `_`, `-`, and ASCII space (` `). Non-ASCII UTF-8 scalars are preserved verbatim.
+fn regex.ucd.normalize_prop_name(raw: str) -> str {
+    let out: str = "";
+    let at: u64 = 0;
+    while at < raw.len {
+        let b: u8 = raw.byte(at);
+        if b < 128u8 {
+            if !ucd_sc_skip(b) { out.push_byte(ucd_sc_lower(b)) };
+            at = at + 1;
+        } else {
+            let step: u64 = std.text.scalar_len(b);
+            let end: u64 = if at + step <= raw.len { at + step } else { raw.len };
+            out.push(raw[at..end]);
+            at = end;
+        };
+    };
+    out
+}
+
+/// Zero-allocation comparison of `raw[start..end]` (under LM3 normalization) against already-normalized `norm`.
+priv fn ucd_sc_eq_norm(raw: str, start: u64, end: u64, norm: str) -> bool {
+    let i: u64 = start;
+    let j: u64 = 0;
+    while i < end {
+        let b: u8 = raw.byte(i);
+        i = i + 1;
+        if ucd_sc_skip(b) { continue };
+        if j >= norm.len || ucd_sc_lower(b) != norm.byte(j) { return false };
+        j = j + 1;
+    };
+    j == norm.len
+}
+
+/// First `=` or `:` byte offset in `raw`, or `raw.len` when absent.
+priv fn ucd_sc_sep(raw: str) -> u64 {
+    for i: u64 in 0..raw.len {
+        let b: u8 = raw.byte(i);
+        if b == 61u8 || b == 58u8 { return i };
+    };
+    raw.len
+}
+
+priv fn ucd_sc_find_script(raw: str, start: u64, end: u64) -> Option<str> {
+    for i: u64 in 0..UCD_SCRIPT_ALIASES.len {
+        if ucd_sc_eq_norm(raw, start, end, UCD_SCRIPT_ALIASES[i].alias) {
+            return Option.Some { value: UCD_SCRIPT_ALIASES[i].table };
+        };
+    };
+    Option.None
+}
+
+priv fn ucd_sc_find_binary(raw: str, start: u64, end: u64) -> Option<str> {
+    for i: u64 in 0..UCD_BINARY_ALIASES.len {
+        if ucd_sc_eq_norm(raw, start, end, UCD_BINARY_ALIASES[i].alias) {
+            return Option.Some { value: UCD_BINARY_ALIASES[i].table };
+        };
+    };
+    Option.None
+}
+
+/// Resolve a raw property name (with optional `sc=` / `Script=` or `sc:` / `Script:` prefix) to
+/// its encoded `const str` table without allocating. Prefixed queries match only `Script` values.
+priv fn ucd_sc_resolve(raw: str) -> Option<str> {
+    let sep: u64 = ucd_sc_sep(raw);
+    if sep < raw.len {
+        if !ucd_sc_eq_norm(raw, 0, sep, "sc") && !ucd_sc_eq_norm(raw, 0, sep, "script") {
+            return Option.None;
+        };
+        return ucd_sc_find_script(raw, sep + 1, raw.len);
+    };
+    match ucd_sc_find_script(raw, 0, raw.len) {
+        Option.Some { value } => Option.Some { value },
+        Option.None {} => ucd_sc_find_binary(raw, 0, raw.len),
+    }
+}
+
+/// Decode a delta-varint table into flat packed inclusive `[lo0, hi0, lo1, hi1, ...]` `u32` ranges.
+@overflow(wrap)
+priv fn ucd_sc_decode_u32(s: str) -> buf<u32> {
+    let out: buf<u32> = std.buf.new<u32>();
+    let at: u64 = 0;
+    let prev: u64 = 0;
+    while at < s.len {
+        let gap: u64 = ucd_var_u(s, mut at);
+        let span: u64 = ucd_var_u(s, mut at);
+        let lo: u64 = prev + gap;
+        let hi: u64 = lo + span;
+        out.push(lo.to_u32());
+        out.push(hi.to_u32());
+        prev = hi + 1;
+    };
+    out
+}
+
+/// Zero-allocation scalar membership check against an encoded delta-varint table `s`.
+@overflow(wrap)
+priv fn ucd_sc_contains(s: str, c: u32) -> bool {
+    let target: u64 = c.to_u64();
+    let at: u64 = 0;
+    let prev: u64 = 0;
+    while at < s.len {
+        let gap: u64 = ucd_var_u(s, mut at);
+        let span: u64 = ucd_var_u(s, mut at);
+        let lo: u64 = prev + gap;
+        if target < lo { return false };
+        let hi: u64 = lo + span;
+        if target <= hi { return true };
+        prev = hi + 1;
+    };
+    false
+}
+
+/// Zero-allocation lookup of the 5-bit varint `const str` table for an already-normalized script
+/// or binary property name/alias (see `normalize_prop_name`). `const`/BIR-VM compatible.
+fn regex.ucd.script_table(norm_name: str) -> Option<str> {
+    for i: u64 in 0..UCD_SCRIPT_ALIASES.len {
+        if norm_name == UCD_SCRIPT_ALIASES[i].alias {
+            return Option.Some { value: UCD_SCRIPT_ALIASES[i].table };
+        };
+    };
+    for i: u64 in 0..UCD_BINARY_ALIASES.len {
+        if norm_name == UCD_BINARY_ALIASES[i].alias {
+            return Option.Some { value: UCD_BINARY_ALIASES[i].table };
+        };
+    };
+    Option.None
+}
+
+/// Flat packed inclusive `[lo0, hi0, lo1, hi1, ...]` Unicode 16.0.0 scalar ranges for an
+/// already-normalized script or binary property name/alias, or `None` when unknown.
+///
+/// Returns owned `buf<u32>` because `[u32]` in Blood 2 (`blood-s50`) is a borrowed view bound to
+/// a parameter (`from { .. }`); call `script_table` or `in_script` for zero-allocation lookup.
+fn regex.ucd.script_ranges(norm_name: str) -> Option<buf<u32>> {
+    match regex.ucd.script_table(norm_name) {
+        Option.Some { value } => Option.Some { value: ucd_sc_decode_u32(value) },
+        Option.None {} => Option.None,
+    }
+}
+
+/// Half-open `[lo, hi)` `regex.Chars` ranges for an already-normalized script or binary property
+/// name/alias, matching `general_ranges`/`word_ranges`/`digit_ranges`/`space_ranges`.
+fn regex.ucd.script_chars(norm_name: str) -> Option<buf<regex.Chars>> {
+    match regex.ucd.script_table(norm_name) {
+        Option.Some { value } => Option.Some { value: ucd_decode_ranges(value) },
+        Option.None {} => Option.None,
+    }
+}
+
+/// Flat packed inclusive `[lo0, hi0, ...]` `u32` ranges for a raw property name (case, `_`, `-`,
+/// and space insensitive), stripping an optional `sc=` / `Script=` (or `sc:` / `Script:`) prefix.
+/// Prefixed queries resolve only `Script` values (e.g. `sc=ASCII` returns `None`).
+fn regex.ucd.lookup_script(raw_name: str) -> Option<buf<u32>> {
+    match ucd_sc_resolve(raw_name) {
+        Option.Some { value } => Option.Some { value: ucd_sc_decode_u32(value) },
+        Option.None {} => Option.None,
+    }
+}
+
+/// Half-open `[lo, hi)` `regex.Chars` ranges for a raw property name (with optional `sc=` /
+/// `Script=` prefix), ready for `regex_parse` character-set wiring.
+fn regex.ucd.lookup_script_chars(raw_name: str) -> Option<buf<regex.Chars>> {
+    match ucd_sc_resolve(raw_name) {
+        Option.Some { value } => Option.Some { value: ucd_decode_ranges(value) },
+        Option.None {} => Option.None,
+    }
+}
+
+/// Whether `raw_name` names a built-in script or binary property (handles `sc=` / `Script=`).
+/// Pure and zero-allocation.
+fn regex.ucd.has_script(raw_name: str) -> bool {
+    ucd_sc_resolve(raw_name) is Option.Some { .. }
+}
+
+priv fn ucd_sc_find_scx(raw: str, start: u64, end: u64) -> Option<str> {
+    for i: u64 in 0..UCD_SCX_ALIASES.len {
+        if ucd_sc_eq_norm(raw, start, end, UCD_SCX_ALIASES[i].alias) {
+            return Option.Some { value: UCD_SCX_ALIASES[i].table };
+        };
+    };
+    Option.None
+}
+
+/// Resolve a raw property name to its `Script_Extensions` table: a bare script name or an
+/// explicit `scx=` / `Script_Extensions=` prefix. `sc=` / `Script=` and binary properties
+/// deliberately return `None` so the caller keeps the plain `Script` set.
+priv fn ucd_scx_resolve(raw: str) -> Option<str> {
+    let sep: u64 = ucd_sc_sep(raw);
+    if sep < raw.len {
+        if !ucd_sc_eq_norm(raw, 0, sep, "scx") && !ucd_sc_eq_norm(raw, 0, sep, "scriptextensions") {
+            return Option.None {};
+        };
+        return ucd_sc_find_scx(raw, sep + 1, raw.len);
+    };
+    ucd_sc_find_scx(raw, 0, raw.len)
+}
+
+/// Half-open `[lo, hi)` `regex.Chars` ranges for a raw `Script_Extensions` name (bare script or
+/// `scx=` / `Script_Extensions=`), ready for `regex_parse`'s PCRE2 script handling.
+fn regex.ucd.lookup_script_ext_chars(raw_name: str) -> Option<buf<regex.Chars>> {
+    match ucd_scx_resolve(raw_name) {
+        Option.Some { value } => Option.Some { value: ucd_decode_ranges(value) },
+        Option.None {} => Option.None,
+    }
+}
+
+/// Whether `raw_name` names a script with a `Script_Extensions` set. Pure and zero-allocation.
+fn regex.ucd.has_script_ext(raw_name: str) -> bool {
+    ucd_scx_resolve(raw_name) is Option.Some { .. }
+}
+
+/// Whether Unicode scalar `c` belongs to the script or binary property `raw_name` (`false` when
+/// `raw_name` is unknown or `c` is a surrogate / past `0x10FFFF`). Pure and zero-allocation.
+fn regex.ucd.in_script(raw_name: str, c: u32) -> bool {
+    match ucd_sc_resolve(raw_name) {
+        Option.Some { value } => ucd_sc_contains(value, c),
+        Option.None {} => false,
+    }
+}
+
+/// Half-open sorted ranges for UCD `Hex_Digit` (used by PCRE2 UCP `[[:xdigit:]]`).
+fn regex.ucd.hex_digit_ranges() -> buf<regex.Chars> { ucd_decode_ranges(UCD_BP_HEX) }
+
+/// Half-open sorted ranges for PCRE2 UCP `[[:graph:]]`.
+fn regex.ucd.pcre_graph_ranges() -> buf<regex.Chars> { ucd_decode_ranges(UCD_PCRE_GRAPH) }
+
+/// Half-open sorted ranges for PCRE2 UCP `[[:print:]]`.
+fn regex.ucd.pcre_print_ranges() -> buf<regex.Chars> { ucd_decode_ranges(UCD_PCRE_PRINT) }
+
+/// UAX #29 `Grapheme_Cluster_Break` classification (`0`=Other, `1`=CR, `2`=LF, `3`=Control,
+/// `4`=ZWJ, `5`=RI, `6`=Extend, `7`=SpacingMark, `8`=Prepend, `9`=L, `10`=V, `11`=T,
+/// `12`=LV, `13`=LVT, `14`=ExtPict).
+fn regex.ucd.gcb_kind(c: u32) -> u8 {
+    if c == 13u32 { return 1u8 };
+    if c == 10u32 { return 2u8 };
+    if c < 32u32 || c == 127u32 { return 3u8 };
+    if c < 128u32 { return 0u8 };
+    if c == 0x200Du32 { return 4u8 };
+    if c >= 0x1F1E6u32 && c <= 0x1F1FFu32 { return 5u8 };
+    if (c >= 0x1100u32 && c <= 0x115Fu32) || (c >= 0xA960u32 && c <= 0xA97Cu32) { return 9u8 };
+    if (c >= 0x1160u32 && c <= 0x11A7u32) || (c >= 0xD7B0u32 && c <= 0xD7C6u32) { return 10u8 };
+    if (c >= 0x11A8u32 && c <= 0x11FFu32) || (c >= 0xD7CBu32 && c <= 0xD7FBu32) { return 11u8 };
+    if c >= 0xAC00u32 && c <= 0xD7A3u32 {
+        return if ((c - 0xAC00u32) % 28u32) == 0u32 { 12u8 } else { 13u8 };
+    };
+    if ucd_sc_contains(UCD_GCB_EXTEND, c) { return 6u8 };
+    if ucd_sc_contains(UCD_GCB_SPACINGMARK, c) { return 7u8 };
+    if ucd_sc_contains(UCD_GCB_CONTROL, c) { return 3u8 };
+    if ucd_sc_contains(UCD_GCB_PREPEND, c) { return 8u8 };
+    if ucd_sc_contains(UCD_BP_EXT_PICT, c) { return 14u8 };
+    0u8
+}

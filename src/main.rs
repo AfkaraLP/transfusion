@@ -2,6 +2,7 @@ mod ast;
 mod codec;
 mod compile;
 mod ffi;
+mod gil;
 mod interp;
 mod ir;
 mod json;
@@ -11,6 +12,7 @@ mod parser;
 mod prelude;
 mod program;
 mod stdlib;
+mod simd;
 mod sys;
 mod value;
 
@@ -153,9 +155,52 @@ fn load_deps(prog: &mut Program) -> Result<(), String> {
             }
         }
         i += 1;
+        if i == prog.packages.len() {
+            // packages from the store that sources name without declaring them
+            let store = exe_dir().join("pkg");
+            let names: Vec<String> = std::fs::read_dir(&store)
+                .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+                .unwrap_or_default();
+            let mut added = false;
+            for n in names {
+                if prog.packages.iter().any(|p| p.name == n) || !store.join(&n).join("package.blood").exists() {
+                    continue;
+                }
+                let needle = format!("{}.", n);
+                let used = prog.packages.iter().any(|p| {
+                    p.files.iter().any(|f| {
+                        std::fs::read_to_string(f).map(|t| mentions(&t, &needle)).unwrap_or(false)
+                    })
+                });
+                if used {
+                    prog.load_package(&store.join(&n))?;
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
     }
     prog.finish();
     Ok(())
+}
+
+/// Whether `text` uses `needle` (like "cli.") as a qualified name outside comments.
+fn mentions(text: &str, needle: &str) -> bool {
+    for line in text.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        let mut from = 0;
+        while let Some(p) = code[from..].find(needle) {
+            let at = from + p;
+            let prev = code[..at].chars().last();
+            if !prev.map(|c| c.is_alphanumeric() || c == '_' || c == '.').unwrap_or(false) {
+                return true;
+            }
+            from = at + needle.len();
+        }
+    }
+    false
 }
 
 fn exe_dir() -> PathBuf {
@@ -251,7 +296,7 @@ fn cmd_test(root: &Path, filter: Option<String>, files: Vec<String>) -> i32 {
     let files: Vec<PathBuf> = files.iter().filter_map(|f| std::fs::canonicalize(f).ok()).collect();
     let (mut passed, mut failed) = (0, 0);
     for (ti, t) in prog.tests.iter().enumerate() {
-        if t.package == "std" {
+        if t.package == "std" || !std::path::Path::new(&*t.file).starts_with(root) {
             continue;
         }
         if let Some(k) = &filter {
@@ -274,6 +319,10 @@ fn cmd_test(root: &Path, filter: Option<String>, files: Vec<String>) -> i32 {
         let seeds: Vec<Vec<Value>> = if cf.params.is_empty() { vec![vec![]] } else { (0..3u64).map(|s| cf.params.iter().map(|_| Value::u64(s)).collect()).collect() };
         let mut ok = true;
         let mut msg = String::new();
+        let t0 = std::time::Instant::now();
+        if verbose {
+            eprintln!("RUN {}", t.name);
+        }
         for args in seeds {
             let mut frame = vec![Value::Unit; cf.nslots as usize];
             for ((slot, _, ty), a) in cf.params.iter().zip(args) {
@@ -300,7 +349,7 @@ fn cmd_test(root: &Path, filter: Option<String>, files: Vec<String>) -> i32 {
         if ok {
             passed += 1;
             if verbose {
-                println!("PASS {} ({})", t.name, t.file);
+                println!("PASS {} ({}) {:.2}s", t.name, t.file, t0.elapsed().as_secs_f64());
             }
         } else {
             failed += 1;
@@ -423,6 +472,7 @@ fn cmd_build(root: &Path, entry: &str, out: &str) -> i32 {
 }
 
 fn main_inner() -> i32 {
+    gil::acquire();
     if let Some(b) = read_own_bundle() {
         let mut prog = Program::new();
         for (pkg, path, src) in &b.files {

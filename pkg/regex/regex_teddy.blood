@@ -1,0 +1,1398 @@
+/// Multi-literal SIMD prefilter (`SlimTeddy` 2..8 buckets + `FatTeddy` 9..64 buckets) using
+/// portable `std.simd.u8x32` / `std.simd.u8x16` nybble-mask `swizzle` lookups (`vpshufb` on
+/// x86-64, `tbl` on ARM64, exact in the BIR VM) with zero `unsafe`.
+///
+/// Publicly reusable (`Teddy` / `MultiLiteral`) for standalone multi-literal search (e.g. `bgrep`)
+/// and wired automatically into `Matcher` and `Pike` whenever a regex has `2..=64` non-empty
+/// leading literals.
+namespace regex;
+
+priv const TEDDY_MIN_LITERALS: u64 = 2;
+priv const TEDDY_MAX_LITERALS: u64 = 64;
+priv const TEDDY_MAX_AST_LIT_LEN: u64 = 64;
+priv const TEDDY_MAX_REPEAT_UNROLL: u64 = 8;
+
+/// Tie-breaking semantics when multiple literals match at the same earliest start offset.
+copy enum MatchKind {
+    /// Return the matching pattern with the smallest 0-based index (standard NFA / `bgrep` / `Pike`).
+    LeftmostFirst,
+    /// Return the longest matching pattern, breaking ties by smallest 0-based index (`Matcher`).
+    LeftmostLongest,
+}
+
+/// One multi-literal match: 0-based `pattern` index plus half-open byte span `[lo, hi)`.
+copy struct MultiMatch {
+    pattern: u64,
+    lo: u64,
+    hi: u64,
+}
+
+/// Nybble-mask `std.simd.u8x32.swizzle` / `u8x16.swizzle` lookup tables stored directly inside
+/// `Teddy` (borrowed in place on every scan call with zero enum-payload copy):
+/// - 8-bucket Slim (`2..=8` literals): bank A (`lo0a..hi2a`, `c0..c2`, `two_byte`, `has_c2`).
+/// - 16-bucket dual-bank Fat (`9..=64` literals): bank A (`0..7`) + bank B (`8..15`) across
+///   columns `c0..c3` (`lo0a..hi3b`, `two_byte`, `has_c2`, `inline_c2`, `has_c3`).
+priv copy struct TeddyTables {
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    c3: u64,
+    two_byte: bool,
+    has_c2: bool,
+    inline_c2: bool,
+    has_c3: bool,
+    lo0a: [u8; 32], hi0a: [u8; 32],
+    lo1a: [u8; 32], hi1a: [u8; 32],
+    lo2a: [u8; 32], hi2a: [u8; 32],
+    lo0b: [u8; 32], hi0b: [u8; 32],
+    lo1b: [u8; 32], hi1b: [u8; 32],
+    lo2b: [u8; 32], hi2b: [u8; 32],
+    lo3a: [u8; 32], hi3a: [u8; 32],
+    lo3b: [u8; 32], hi3b: [u8; 32],
+}
+
+/// Compiled portable SIMD multi-literal matcher (`2..=64` non-empty byte literals).
+/// Uses 8-bucket Slim tables for `2..=8` literals and 16-bucket dual-bank Fat tables for `9..=64`
+/// literals, backed by a flat byte slab and first-byte CSR verification table.
+struct Teddy {
+    priv tbl: TeddyTables,
+    priv fat: bool,
+    priv fold: bool,
+    priv count: u64,
+    priv min_len: u64,
+    priv blob: buf<u8>,
+    priv off: buf<u32>,
+    priv len: buf<u32>,
+    priv first_off: [u32; 257],
+    priv first_idx: buf<u32>,
+    priv first_mask: [u8; 256],
+}
+
+/// Alias for callers that prefer the `MultiLiteral` name (e.g. `bgrep`).
+fn multi_literal(needles: [str], ascii_case_insensitive: bool) -> Option<Teddy> { Teddy.from_strs(needles, ascii_case_insensitive) }
+
+@inline
+priv fn teddy_unfold_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+@inline
+priv fn teddy_add_byte(mut lo: [u8; 32], mut hi: [u8; 32], raw: u8, bit: u8, fold: bool) {
+    let b0: u8 = if fold { std.text.ascii_lower(raw) } else { raw };
+    let l0: u64 = (b0 & 15u8).to_u64();
+    let h0: u64 = (b0 >> 4u8).to_u64();
+    lo[l0] = lo[l0] | bit;
+    lo[l0 + 16] = lo[l0 + 16] | bit;
+    hi[h0] = hi[h0] | bit;
+    hi[h0 + 16] = hi[h0 + 16] | bit;
+    if fold {
+        let b1: u8 = teddy_unfold_byte(b0);
+        if b1 != b0 {
+            let l1: u64 = (b1 & 15u8).to_u64();
+            let h1: u64 = (b1 >> 4u8).to_u64();
+            lo[l1] = lo[l1] | bit;
+            lo[l1 + 16] = lo[l1 + 16] | bit;
+            hi[h1] = hi[h1] | bit;
+            hi[h1 + 16] = hi[h1 + 16] | bit;
+        };
+    };
+}
+
+priv fn teddy_col_weights(lo: [u8; 32], hi: [u8; 32]) -> [u64; 8] {
+    let w: [u64; 8] = [0; 8];
+    for x: u64 in 0..256 {
+        let m: u8 = lo[x & 15] & hi[x >> 4];
+        if m != 0u8 {
+            let f: u64 = BYTE_FREQ[x].to_u64();
+            for b: u64 in 0..8 {
+                if (m & (1u64 << b).to_u8()) != 0u8 {
+                    w[b] = w[b] + f;
+                };
+            };
+        };
+    };
+    w
+}
+
+@inline
+priv fn teddy_fat_bucket(blob: [u8], off: u64, idx: u64, count: u64, c0: u64, c1: u64) -> u64 {
+    if count <= 16 { return idx & 15 };
+    let x0: u64 = blob[off + c0].to_u64();
+    let x1: u64 = blob[off + c1].to_u64();
+    ((x0 * 31) ^ (x1 * 17) ^ (x0 >> 3)) & 15
+}
+
+@inline
+priv fn teddy_fat_add_byte(
+    mut loa: [u8; 32], mut hia: [u8; 32],
+    mut lob: [u8; 32], mut hib: [u8; 32],
+    raw: u8, bucket: u64, fold: bool,
+) {
+    if bucket < 8 {
+        teddy_add_byte(mut loa, mut hia, raw, (1u64 << bucket).to_u8(), fold);
+    } else {
+        teddy_add_byte(mut lob, mut hib, raw, (1u64 << (bucket - 8)).to_u8(), fold);
+    };
+}
+
+priv fn build_slim_teddy(blob: [u8], off: [u32], count: u64, min_len: u64, fold: bool) -> TeddyTables {
+    if min_len == 1 {
+        let lo0: [u8; 32] = [0u8; 32];
+        let hi0: [u8; 32] = [0u8; 32];
+        for i: u64 in 0..count {
+            let bit: u8 = (1u64 << (i & 7)).to_u8();
+            teddy_add_byte(mut lo0, mut hi0, blob[off[i].to_u64()], bit, fold);
+        };
+        return TeddyTables {
+            c0: 0, c1: 0, c2: 0, c3: 0,
+            two_byte: false, has_c2: false, inline_c2: false, has_c3: false,
+            lo0a: lo0, hi0a: hi0,
+            lo1a: [0u8; 32], hi1a: [0u8; 32], lo2a: [0u8; 32], hi2a: [0u8; 32],
+            lo0b: [0u8; 32], hi0b: [0u8; 32], lo1b: [0u8; 32], hi1b: [0u8; 32],
+            lo2b: [0u8; 32], hi2b: [0u8; 32], lo3a: [0u8; 32], hi3a: [0u8; 32],
+            lo3b: [0u8; 32], hi3b: [0u8; 32],
+        };
+    };
+
+    let cap: u64 = if min_len < 8 { min_len } else { 8 };
+    let best_c0: u64 = 0;
+    let best_c1: u64 = 1;
+    let best_score: u64 = std.u64.MAX;
+    let best_lo0: [u8; 32] = [0u8; 32];
+    let best_hi0: [u8; 32] = [0u8; 32];
+    let best_lo1: [u8; 32] = [0u8; 32];
+    let best_hi1: [u8; 32] = [0u8; 32];
+    let best_w0: [u64; 8] = [0; 8];
+    let best_w1: [u64; 8] = [0; 8];
+
+    for c0: u64 in 0..cap {
+        for c1: u64 in (c0 + 1)..cap {
+            let lo0: [u8; 32] = [0u8; 32];
+            let hi0: [u8; 32] = [0u8; 32];
+            let lo1: [u8; 32] = [0u8; 32];
+            let hi1: [u8; 32] = [0u8; 32];
+            for i: u64 in 0..count {
+                let base: u64 = off[i].to_u64();
+                let bit: u8 = (1u64 << (i & 7)).to_u8();
+                teddy_add_byte(mut lo0, mut hi0, blob[base + c0], bit, fold);
+                teddy_add_byte(mut lo1, mut hi1, blob[base + c1], bit, fold);
+            };
+            let w0: [u64; 8] = teddy_col_weights(lo0, hi0);
+            let w1: [u64; 8] = teddy_col_weights(lo1, hi1);
+            let score: u64 = 0;
+            for b: u64 in 0..8 { score = score + w0[b] * w1[b] };
+            if score < best_score {
+                best_score = score;
+                best_c0 = c0;
+                best_c1 = c1;
+                best_lo0 = lo0;
+                best_hi0 = hi0;
+                best_lo1 = lo1;
+                best_hi1 = hi1;
+                best_w0 = w0;
+                best_w1 = w1;
+            };
+        };
+    };
+
+    let has_c2: bool = false;
+    let best_c2: u64 = 0;
+    let best_lo2: [u8; 32] = [0u8; 32];
+    let best_hi2: [u8; 32] = [0u8; 32];
+    if cap >= 3 && best_score > 250_000 {
+        let best_s3: u64 = std.u64.MAX;
+        for c2: u64 in 0..cap {
+            if c2 == best_c0 || c2 == best_c1 { continue };
+            let lo2: [u8; 32] = [0u8; 32];
+            let hi2: [u8; 32] = [0u8; 32];
+            for i: u64 in 0..count {
+                let base: u64 = off[i].to_u64();
+                let bit: u8 = (1u64 << (i & 7)).to_u8();
+                teddy_add_byte(mut lo2, mut hi2, blob[base + c2], bit, fold);
+            };
+            let w2: [u64; 8] = teddy_col_weights(lo2, hi2);
+            let s3: u64 = 0;
+            for b: u64 in 0..8 { s3 = s3 + ((best_w0[b] * best_w1[b]) / 64 + 1) * w2[b] };
+            if s3 < best_s3 {
+                best_s3 = s3;
+                has_c2 = true;
+                best_c2 = c2;
+                best_lo2 = lo2;
+                best_hi2 = hi2;
+            };
+        };
+    };
+
+    let sum0: u64 = 0;
+    let sum1: u64 = 0;
+    for b: u64 in 0..8 {
+        sum0 = sum0 + best_w0[b];
+        sum1 = sum1 + best_w1[b];
+    };
+    if sum1 < sum0 {
+        let tc: u64 = best_c0; best_c0 = best_c1; best_c1 = tc;
+        let tlo: [u8; 32] = best_lo0; best_lo0 = best_lo1; best_lo1 = tlo;
+        let thi: [u8; 32] = best_hi0; best_hi0 = best_hi1; best_hi1 = thi;
+    };
+
+    TeddyTables {
+        c0: best_c0, c1: best_c1, c2: best_c2, c3: 0,
+        two_byte: true, has_c2, inline_c2: false, has_c3: false,
+        lo0a: best_lo0, hi0a: best_hi0,
+        lo1a: best_lo1, hi1a: best_hi1,
+        lo2a: best_lo2, hi2a: best_hi2,
+        lo0b: [0u8; 32], hi0b: [0u8; 32], lo1b: [0u8; 32], hi1b: [0u8; 32],
+        lo2b: [0u8; 32], hi2b: [0u8; 32], lo3a: [0u8; 32], hi3a: [0u8; 32],
+        lo3b: [0u8; 32], hi3b: [0u8; 32],
+    }
+}
+
+priv fn build_fat_teddy(blob: [u8], off: [u32], count: u64, min_len: u64, fold: bool) -> TeddyTables {
+    if min_len == 1 {
+        let lo0a: [u8; 32] = [0u8; 32]; let hi0a: [u8; 32] = [0u8; 32];
+        let lo0b: [u8; 32] = [0u8; 32]; let hi0b: [u8; 32] = [0u8; 32];
+        for i: u64 in 0..count {
+            let bk: u64 = i & 15;
+            teddy_fat_add_byte(mut lo0a, mut hi0a, mut lo0b, mut hi0b, blob[off[i].to_u64()], bk, fold);
+        };
+        return TeddyTables {
+            c0: 0, c1: 0, c2: 0, c3: 0,
+            two_byte: false, has_c2: false, inline_c2: false, has_c3: false,
+            lo0a, hi0a, lo0b, hi0b,
+            lo1a: [0u8; 32], hi1a: [0u8; 32], lo1b: [0u8; 32], hi1b: [0u8; 32],
+            lo2a: [0u8; 32], hi2a: [0u8; 32], lo2b: [0u8; 32], hi2b: [0u8; 32],
+            lo3a: [0u8; 32], hi3a: [0u8; 32], lo3b: [0u8; 32], hi3b: [0u8; 32],
+        };
+    };
+
+    let cap: u64 = if min_len < 8 { min_len } else { 8 };
+    let bc0: u64 = 0; let bc1: u64 = 1;
+    let best_score: u64 = std.u64.MAX;
+    let b_lo0a: [u8; 32] = [0u8; 32]; let b_hi0a: [u8; 32] = [0u8; 32];
+    let b_lo0b: [u8; 32] = [0u8; 32]; let b_hi0b: [u8; 32] = [0u8; 32];
+    let b_lo1a: [u8; 32] = [0u8; 32]; let b_hi1a: [u8; 32] = [0u8; 32];
+    let b_lo1b: [u8; 32] = [0u8; 32]; let b_hi1b: [u8; 32] = [0u8; 32];
+    let bw0a: [u64; 8] = [0; 8]; let bw0b: [u64; 8] = [0; 8];
+    let bw1a: [u64; 8] = [0; 8]; let bw1b: [u64; 8] = [0; 8];
+
+    for c0: u64 in 0..cap {
+        for c1: u64 in (c0 + 1)..cap {
+            let lo0a: [u8; 32] = [0u8; 32]; let hi0a: [u8; 32] = [0u8; 32];
+            let lo0b: [u8; 32] = [0u8; 32]; let hi0b: [u8; 32] = [0u8; 32];
+            let lo1a: [u8; 32] = [0u8; 32]; let hi1a: [u8; 32] = [0u8; 32];
+            let lo1b: [u8; 32] = [0u8; 32]; let hi1b: [u8; 32] = [0u8; 32];
+            for i: u64 in 0..count {
+                let base: u64 = off[i].to_u64();
+                let bk: u64 = teddy_fat_bucket(blob, base, i, count, c0, c1);
+                teddy_fat_add_byte(mut lo0a, mut hi0a, mut lo0b, mut hi0b, blob[base + c0], bk, fold);
+                teddy_fat_add_byte(mut lo1a, mut hi1a, mut lo1b, mut hi1b, blob[base + c1], bk, fold);
+            };
+            let w0a: [u64; 8] = teddy_col_weights(lo0a, hi0a);
+            let w0b: [u64; 8] = teddy_col_weights(lo0b, hi0b);
+            let w1a: [u64; 8] = teddy_col_weights(lo1a, hi1a);
+            let w1b: [u64; 8] = teddy_col_weights(lo1b, hi1b);
+            let sc: u64 = 0;
+            for b: u64 in 0..8 { sc = sc + w0a[b] * w1a[b] + w0b[b] * w1b[b] };
+            if sc < best_score {
+                best_score = sc; bc0 = c0; bc1 = c1;
+                b_lo0a = lo0a; b_hi0a = hi0a; b_lo0b = lo0b; b_hi0b = hi0b;
+                b_lo1a = lo1a; b_hi1a = hi1a; b_lo1b = lo1b; b_hi1b = hi1b;
+                bw0a = w0a; bw0b = w0b; bw1a = w1a; bw1b = w1b;
+            };
+        };
+    };
+
+    let has_c2: bool = false; let bc2: u64 = 0;
+    let b_lo2a: [u8; 32] = [0u8; 32]; let b_hi2a: [u8; 32] = [0u8; 32];
+    let b_lo2b: [u8; 32] = [0u8; 32]; let b_hi2b: [u8; 32] = [0u8; 32];
+    let bw2a: [u64; 8] = [0; 8]; let bw2b: [u64; 8] = [0; 8];
+    if cap >= 3 {
+        let best_s3: u64 = std.u64.MAX;
+        for c2: u64 in 0..cap {
+            if c2 == bc0 || c2 == bc1 { continue };
+            let lo2a: [u8; 32] = [0u8; 32]; let hi2a: [u8; 32] = [0u8; 32];
+            let lo2b: [u8; 32] = [0u8; 32]; let hi2b: [u8; 32] = [0u8; 32];
+            for i: u64 in 0..count {
+                let base: u64 = off[i].to_u64();
+                let bk: u64 = teddy_fat_bucket(blob, base, i, count, bc0, bc1);
+                teddy_fat_add_byte(mut lo2a, mut hi2a, mut lo2b, mut hi2b, blob[base + c2], bk, fold);
+            };
+            let w2a: [u64; 8] = teddy_col_weights(lo2a, hi2a);
+            let w2b: [u64; 8] = teddy_col_weights(lo2b, hi2b);
+            let s3: u64 = 0;
+            for b: u64 in 0..8 {
+                s3 = s3 + ((bw0a[b] * bw1a[b]) / 64 + 1) * w2a[b] + ((bw0b[b] * bw1b[b]) / 64 + 1) * w2b[b];
+            };
+            if s3 < best_s3 {
+                best_s3 = s3; has_c2 = true; bc2 = c2;
+                b_lo2a = lo2a; b_hi2a = hi2a; b_lo2b = lo2b; b_hi2b = hi2b;
+                bw2a = w2a; bw2b = w2b;
+            };
+        };
+    };
+
+    let has_c3: bool = false; let bc3: u64 = 0;
+    let b_lo3a: [u8; 32] = [0u8; 32]; let b_hi3a: [u8; 32] = [0u8; 32];
+    let b_lo3b: [u8; 32] = [0u8; 32]; let b_hi3b: [u8; 32] = [0u8; 32];
+    if has_c2 && cap >= 4 && count >= 24 {
+        let best_s4: u64 = std.u64.MAX;
+        for c3: u64 in 0..cap {
+            if c3 == bc0 || c3 == bc1 || c3 == bc2 { continue };
+            let lo3a: [u8; 32] = [0u8; 32]; let hi3a: [u8; 32] = [0u8; 32];
+            let lo3b: [u8; 32] = [0u8; 32]; let hi3b: [u8; 32] = [0u8; 32];
+            for i: u64 in 0..count {
+                let base: u64 = off[i].to_u64();
+                let bk: u64 = teddy_fat_bucket(blob, base, i, count, bc0, bc1);
+                teddy_fat_add_byte(mut lo3a, mut hi3a, mut lo3b, mut hi3b, blob[base + c3], bk, fold);
+            };
+            let w3a: [u64; 8] = teddy_col_weights(lo3a, hi3a);
+            let w3b: [u64; 8] = teddy_col_weights(lo3b, hi3b);
+            let s4: u64 = 0;
+            for b: u64 in 0..8 {
+                let pa: u64 = ((bw0a[b] * bw1a[b]) / 256 + 1) * (bw2a[b] / 4 + 1);
+                let pb: u64 = ((bw0b[b] * bw1b[b]) / 256 + 1) * (bw2b[b] / 4 + 1);
+                s4 = s4 + pa * w3a[b] + pb * w3b[b];
+            };
+            if s4 < best_s4 {
+                best_s4 = s4; has_c3 = true; bc3 = c3;
+                b_lo3a = lo3a; b_hi3a = hi3a; b_lo3b = lo3b; b_hi3b = hi3b;
+            };
+        };
+    };
+
+    let inline_c2: bool = has_c2 && (count >= 24 || best_score > 600_000);
+    TeddyTables {
+        c0: bc0, c1: bc1, c2: bc2, c3: bc3,
+        two_byte: true, has_c2, inline_c2, has_c3,
+        lo0a: b_lo0a, hi0a: b_hi0a, lo0b: b_lo0b, hi0b: b_hi0b,
+        lo1a: b_lo1a, hi1a: b_hi1a, lo1b: b_lo1b, hi1b: b_hi1b,
+        lo2a: b_lo2a, hi2a: b_hi2a, lo2b: b_lo2b, hi2b: b_hi2b,
+        lo3a: b_lo3a, hi3a: b_hi3a, lo3b: b_lo3b, hi3b: b_hi3b,
+    }
+}
+
+priv fn teddy_build_flat(
+    count: u64, min_len: u64, fold: bool,
+    move blob: buf<u8>, move off: buf<u32>, move len: buf<u32>,
+) -> Option<Teddy> {
+    if count < TEDDY_MIN_LITERALS || count > TEDDY_MAX_LITERALS || min_len == 0 {
+        return Option.None {};
+    };
+    let counts: [u32; 256] = [0u32; 256];
+    let first_mask: [u8; 256] = [0u8; 256];
+    let total: u64 = 0;
+    let bs: [u8] = blob.slice(0, blob.len());
+    let os: [u32] = off.slice(0, off.len());
+    for i: u64 in 0..count {
+        let b0: u8 = bs[os[i].to_u64()];
+        let u0: u64 = b0.to_u64();
+        counts[u0] = counts[u0] + 1u32;
+        first_mask[u0] = 1u8;
+        total = total + 1;
+        if fold {
+            let b1: u8 = teddy_unfold_byte(b0);
+            if b1 != b0 {
+                let u1: u64 = b1.to_u64();
+                counts[u1] = counts[u1] + 1u32;
+                first_mask[u1] = 1u8;
+                total = total + 1;
+            };
+        };
+    };
+    let first_off: [u32; 257] = [0u32; 257];
+    let cur: [u32; 256] = [0u32; 256];
+    let sum: u32 = 0u32;
+    for b: u64 in 0..256 {
+        first_off[b] = sum;
+        cur[b] = sum;
+        sum = sum + counts[b];
+    };
+    first_off[256] = sum;
+    let first_idx: buf<u32> = std.buf.filled<u32>(total, 0u32);
+    for i: u64 in 0..count {
+        let b0: u8 = bs[os[i].to_u64()];
+        let u0: u64 = b0.to_u64();
+        let p0: u64 = cur[u0].to_u64();
+        first_idx.set(p0, i.to_u32());
+        cur[u0] = cur[u0] + 1u32;
+        if fold {
+            let b1: u8 = teddy_unfold_byte(b0);
+            if b1 != b0 {
+                let u1: u64 = b1.to_u64();
+                let p1: u64 = cur[u1].to_u64();
+                first_idx.set(p1, i.to_u32());
+                cur[u1] = cur[u1] + 1u32;
+            };
+        };
+    };
+    let fat: bool = count > 8;
+    let tbl: TeddyTables = if !fat {
+        build_slim_teddy(bs, os, count, min_len, fold)
+    } else {
+        build_fat_teddy(bs, os, count, min_len, fold)
+    };
+    Option.Some {
+        value: Teddy {
+            tbl, fat, fold, count, min_len,
+            blob: move blob, off: move off, len: move len,
+            first_off, first_idx: move first_idx, first_mask,
+        },
+    }
+}
+
+/// Build a `Teddy` multi-literal matcher from `2..=64` non-empty UTF-8 strings.
+/// Returns `None` if `needles.len` is outside `2..=64` or any needle is empty.
+fn Teddy.from_strs(needles: [str], ascii_case_insensitive: bool) -> Option<Teddy> {
+    let n: u64 = needles.len;
+    if n < TEDDY_MIN_LITERALS || n > TEDDY_MAX_LITERALS { return Option.None {} };
+    let blob: buf<u8> = std.buf.new<u8>();
+    let off: buf<u32> = std.buf.new<u32>();
+    let len: buf<u32> = std.buf.new<u32>();
+    let min_len: u64 = std.u64.MAX;
+    for i: u64 in 0..n {
+        let s: [u8] = needles[i];
+        if s.len == 0 { return Option.None {} };
+        if s.len < min_len { min_len = s.len };
+        off.push(blob.len().to_u32());
+        len.push(s.len.to_u32());
+        for k: u64 in 0..s.len {
+            blob.push(if ascii_case_insensitive { std.text.ascii_lower(s[k]) } else { s[k] });
+        };
+    };
+    teddy_build_flat(n, min_len, ascii_case_insensitive, move blob, move off, move len)
+}
+
+/// Build a `Teddy` multi-literal matcher from `2..=64` non-empty raw byte buffers (`0x00..0xFF`).
+fn Teddy.from_bytes(needles: [std.bytes.Bytes], ascii_case_insensitive: bool) -> Option<Teddy> {
+    let n: u64 = needles.len;
+    if n < TEDDY_MIN_LITERALS || n > TEDDY_MAX_LITERALS { return Option.None {} };
+    let blob: buf<u8> = std.buf.new<u8>();
+    let off: buf<u32> = std.buf.new<u32>();
+    let len: buf<u32> = std.buf.new<u32>();
+    let min_len: u64 = std.u64.MAX;
+    for i: u64 in 0..n {
+        let s: [u8] = needles[i].view_of();
+        if s.len == 0 { return Option.None {} };
+        if s.len < min_len { min_len = s.len };
+        off.push(blob.len().to_u32());
+        len.push(s.len.to_u32());
+        for k: u64 in 0..s.len {
+            blob.push(if ascii_case_insensitive { std.text.ascii_lower(s[k]) } else { s[k] });
+        };
+    };
+    teddy_build_flat(n, min_len, ascii_case_insensitive, move blob, move off, move len)
+}
+
+/// Build a `Teddy` multi-literal matcher from `2..=64` non-empty byte vectors (matches `bgrep`).
+fn Teddy.from_vecs(needles: std.Vec<std.Vec<u8>>, ascii_case_insensitive: bool) -> Option<Teddy> {
+    let n: u64 = needles.len();
+    if n < TEDDY_MIN_LITERALS || n > TEDDY_MAX_LITERALS { return Option.None {} };
+    let blob: buf<u8> = std.buf.new<u8>();
+    let off: buf<u32> = std.buf.new<u32>();
+    let len: buf<u32> = std.buf.new<u32>();
+    let min_len: u64 = std.u64.MAX;
+    for i: u64 in 0..n {
+        let s: [u8] = needles[i].view_of();
+        if s.len == 0 { return Option.None {} };
+        if s.len < min_len { min_len = s.len };
+        off.push(blob.len().to_u32());
+        len.push(s.len.to_u32());
+        for k: u64 in 0..s.len {
+            blob.push(if ascii_case_insensitive { std.text.ascii_lower(s[k]) } else { s[k] });
+        };
+    };
+    teddy_build_flat(n, min_len, ascii_case_insensitive, move blob, move off, move len)
+}
+
+/// Number of literals stored in `t` (`2..=64`).
+fn Teddy.len(t: Teddy) -> u64 { t.count }
+
+/// Minimum literal byte length (`>= 1`).
+fn Teddy.min_len(t: Teddy) -> u64 { t.min_len }
+
+/// Whether `t` uses 16-bucket dual-bank `FatTeddy` (`true` for `9..=64` literals) vs `SlimTeddy`.
+fn Teddy.is_fat(t: Teddy) -> bool { t.fat }
+
+/// Whether `t` matches ASCII letters case-insensitively.
+fn Teddy.is_folded(t: Teddy) -> bool { t.fold }
+
+@inline
+@overflow(wrap)
+priv fn teddy_eq_at(data: [u8], at: u64, blob: [u8], off: u64, nlen: u64, fold: bool) -> bool
+    requires at <= data.len && data.len - at >= nlen && off <= blob.len && blob.len - off >= nlen
+{
+    let k: u64 = 1;
+    if !fold {
+        while k + 8 <= nlen {
+            if std.bytes.load_u64_le(data, at + k) != std.bytes.load_u64_le(blob, off + k) {
+                return false;
+            };
+            k = k + 8;
+        };
+        while k < nlen {
+            if data[at + k] != blob[off + k] { return false };
+            k = k + 1;
+        };
+        true
+    } else {
+        while k < nlen {
+            if std.text.ascii_lower(data[at + k]) != blob[off + k] { return false };
+            k = k + 1;
+        };
+        true
+    }
+}
+
+@overflow(wrap)
+priv fn teddy_verify_at(t: Teddy, data: [u8], at: u64, longest: bool) -> Option<MultiMatch>
+    requires at < data.len
+{
+    let b0: u64 = data[at].to_u64();
+    let lo_i: u64 = t.first_off[b0].to_u64();
+    let hi_i: u64 = t.first_off[b0 + 1].to_u64();
+    if lo_i >= hi_i { return Option.None {} };
+    let blob: [u8] = t.blob.slice(0, t.blob.len());
+    let offs: [u32] = t.off.slice(0, t.off.len());
+    let lens: [u32] = t.len.slice(0, t.len.len());
+    let idxs: [u32] = t.first_idx.slice(0, t.first_idx.len());
+    let rem: u64 = data.len - at;
+    if !longest {
+        let j: u64 = lo_i;
+        while j < hi_i {
+            let pat: u64 = idxs[j].to_u64();
+            let nlen: u64 = lens[pat].to_u64();
+            if nlen <= rem && teddy_eq_at(data, at, blob, offs[pat].to_u64(), nlen, t.fold) {
+                return Option.Some { value: MultiMatch { pattern: pat, lo: at, hi: at + nlen } };
+            };
+            j = j + 1;
+        };
+        Option.None {}
+    } else {
+        let found: bool = false;
+        let best_pat: u64 = 0;
+        let best_len: u64 = 0;
+        let j: u64 = lo_i;
+        while j < hi_i {
+            let pat: u64 = idxs[j].to_u64();
+            let nlen: u64 = lens[pat].to_u64();
+            if nlen <= rem && (!found || nlen > best_len) && teddy_eq_at(data, at, blob, offs[pat].to_u64(), nlen, t.fold) {
+                found = true;
+                best_pat = pat;
+                best_len = nlen;
+            };
+            j = j + 1;
+        };
+        if found { Option.Some { value: MultiMatch { pattern: best_pat, lo: at, hi: at + best_len } } }
+        else { Option.None {} }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn teddy_drain_mask(t: Teddy, data: [u8], base: u64, mask_in: u64, longest: bool) -> Option<MultiMatch> { let mask: u64 = mask_in;
+    while mask != 0 {
+        let cand: u64 = base + mask.trailing_zeros();
+        if cand < data.len && t.first_mask[data[cand].to_u64()] != 0u8 {
+            match teddy_verify_at(t, data, cand, longest) {
+                Option.Some { value: mm } => return Option.Some { value: mm },
+                Option.None {} => (),
+            };
+        };
+        mask = mask.clear_lowest();
+    };
+    Option.None {}
+}
+
+@overflow(wrap)
+priv fn teddy_scan_scalar(t: Teddy, data: [u8], from: u64, stop: u64, longest: bool) -> Option<MultiMatch>
+    requires from <= stop && stop <= data.len
+{
+    let p: u64 = from;
+    while p < stop {
+        if t.first_mask[data[p].to_u64()] != 0u8 {
+            match teddy_verify_at(t, data, p, longest) {
+                Option.Some { value: mm } => return Option.Some { value: mm },
+                Option.None {} => (),
+            };
+        };
+        p = p + 1;
+    };
+    Option.None {}
+}
+
+@inline
+priv fn lo16(a: [u8; 32]) -> simd<u8, 16> {
+    std.simd.u8x16.load(a, 0)
+}
+
+@overflow(wrap)
+priv fn slim_scan1(t: Teddy, data: [u8], from: u64, longest: bool) -> Option<MultiMatch>
+    requires from <= data.len
+{
+    let lo0: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo0a);
+    let hi0: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi0a);
+    let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8);
+    let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8);
+    let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+    let at: u64 = from;
+    while data.len - at >= 64 {
+        let va: simd<u8, 32> = std.simd.u8x32.load(data, at);
+        let vb: simd<u8, 32> = std.simd.u8x32.load(data, at + 32);
+        let ma: simd<u8, 32> = lo0.swizzle(va & m0f) & hi0.swizzle(va >> sh4);
+        let mb: simd<u8, 32> = lo0.swizzle(vb & m0f) & hi0.swizzle(vb >> sh4);
+        if ((ma | mb) != zero).bitmask() != 0u32 {
+            let mask64: u64 = (ma != zero).bitmask().to_u64() | ((mb != zero).bitmask().to_u64() << 32);
+            match teddy_drain_mask(t, data, at, mask64, longest) {
+                Option.Some { value: mm } => return Option.Some { value: mm },
+                Option.None {} => (),
+            };
+        };
+        at = at + 64;
+    };
+    if data.len - at >= 32 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(data, at);
+        let m: simd<u8, 32> = lo0.swizzle(v & m0f) & hi0.swizzle(v >> sh4);
+        let pm: u64 = (m != zero).bitmask().to_u64();
+        if pm != 0 {
+            match teddy_drain_mask(t, data, at, pm, longest) {
+                Option.Some { value: mm } => return Option.Some { value: mm },
+                Option.None {} => (),
+            };
+        };
+        at = at + 32;
+    };
+    if data.len - at >= 16 {
+        let lo16_0: simd<u8, 16> = lo16(t.tbl.lo0a);
+        let hi16_0: simd<u8, 16> = lo16(t.tbl.hi0a);
+        let m0f16: simd<u8, 16> = std.simd.u8x16.splat(15u8);
+        let sh4_16: simd<u8, 16> = std.simd.u8x16.splat(4u8);
+        let z16: simd<u8, 16> = std.simd.u8x16.splat(0u8);
+        let v: simd<u8, 16> = std.simd.u8x16.load(data, at);
+        let m: simd<u8, 16> = lo16_0.swizzle(v & m0f16) & hi16_0.swizzle(v >> sh4_16);
+        let pm: u64 = (m != z16).bitmask().to_u64();
+        if pm != 0 {
+            match teddy_drain_mask(t, data, at, pm, longest) {
+                Option.Some { value: mm } => return Option.Some { value: mm },
+                Option.None {} => (),
+            };
+        };
+        at = at + 16;
+    };
+    teddy_scan_scalar(t, data, at, data.len, longest)
+}
+
+@overflow(wrap)
+priv fn verify_slim_chunk64(
+    t: Teddy, data: [u8], base: u64,
+    ma_in: simd<u8, 32>, mb_in: simd<u8, 32>, longest: bool,
+) -> Option<MultiMatch> {
+    let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8);
+    let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8);
+    let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+    let ma: simd<u8, 32> = ma_in;
+    let mb: simd<u8, 32> = mb_in;
+    if t.tbl.has_c2 {
+        let lo2: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo2a);
+        let hi2: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi2a);
+        let v2a: simd<u8, 32> = std.simd.u8x32.load(data, base + t.tbl.c2);
+        let v2b: simd<u8, 32> = std.simd.u8x32.load(data, base + t.tbl.c2 + 32);
+        ma = ma & lo2.swizzle(v2a & m0f) & hi2.swizzle(v2a >> sh4);
+        mb = mb & lo2.swizzle(v2b & m0f) & hi2.swizzle(v2b >> sh4);
+    };
+    let mask64: u64 = (ma != zero).bitmask().to_u64() | ((mb != zero).bitmask().to_u64() << 32);
+    if mask64 == 0 { return Option.None {} };
+    teddy_drain_mask(t, data, base, mask64, longest)
+}
+
+@overflow(wrap)
+priv fn slim_scan2(t: Teddy, data: [u8], from: u64, longest: bool) -> Option<MultiMatch>
+    requires from <= data.len
+{
+    if data.len < t.min_len || from > data.len - t.min_len { return Option.None {} };
+    let starts: u64 = data.len - from - t.min_len + 1;
+    let a: [u8] = data[from + t.tbl.c0..from + t.tbl.c0 + starts];
+    let b: [u8] = data[from + t.tbl.c1..from + t.tbl.c1 + starts];
+    let at: u64 = 0;
+    if a.len == starts && b.len == starts && starts >= 32 {
+        let lo0: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo0a);
+        let hi0: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi0a);
+        let lo1: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo1a);
+        let hi1: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi1a);
+        let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8);
+        let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8);
+        let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+        if starts >= 64 {
+            let limit64: u64 = starts - 64;
+            while at <= limit64 {
+                let v0a: simd<u8, 32> = std.simd.u8x32.load(a, at);
+                let v1a: simd<u8, 32> = std.simd.u8x32.load(b, at);
+                let ma: simd<u8, 32> = (lo0.swizzle(v0a & m0f) & hi0.swizzle(v0a >> sh4))
+                    & (lo1.swizzle(v1a & m0f) & hi1.swizzle(v1a >> sh4));
+
+                let v0b: simd<u8, 32> = std.simd.u8x32.load(a, at + 32);
+                let v1b: simd<u8, 32> = std.simd.u8x32.load(b, at + 32);
+                let mb: simd<u8, 32> = (lo0.swizzle(v0b & m0f) & hi0.swizzle(v0b >> sh4))
+                    & (lo1.swizzle(v1b & m0f) & hi1.swizzle(v1b >> sh4));
+
+                if ((ma | mb) != zero).bitmask() != 0u32 {
+                    match verify_slim_chunk64(t, data, from + at, ma, mb, longest) {
+                        Option.Some { value: mm } => return Option.Some { value: mm },
+                        Option.None {} => (),
+                    };
+                };
+                at = at + 64;
+            };
+        };
+        if starts - at >= 32 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(a, at);
+            let v1: simd<u8, 32> = std.simd.u8x32.load(b, at);
+            let m: simd<u8, 32> = (lo0.swizzle(v0 & m0f) & hi0.swizzle(v0 >> sh4))
+                & (lo1.swizzle(v1 & m0f) & hi1.swizzle(v1 >> sh4));
+            if (m != zero).bitmask() != 0u32 {
+                if t.tbl.has_c2 {
+                    let lo2: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo2a);
+                    let hi2: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi2a);
+                    let v2: simd<u8, 32> = std.simd.u8x32.load(data, from + at + t.tbl.c2);
+                    m = m & lo2.swizzle(v2 & m0f) & hi2.swizzle(v2 >> sh4);
+                };
+                let pm: u64 = (m != zero).bitmask().to_u64();
+                if pm != 0 {
+                    match teddy_drain_mask(t, data, from + at, pm, longest) {
+                        Option.Some { value: mm } => return Option.Some { value: mm },
+                        Option.None {} => (),
+                    };
+                };
+            };
+            at = at + 32;
+        };
+    };
+    if a.len == starts && b.len == starts && starts - at >= 16 {
+        let lo0: simd<u8, 16> = lo16(t.tbl.lo0a);
+        let hi0: simd<u8, 16> = lo16(t.tbl.hi0a);
+        let lo1: simd<u8, 16> = lo16(t.tbl.lo1a);
+        let hi1: simd<u8, 16> = lo16(t.tbl.hi1a);
+        let m0f: simd<u8, 16> = std.simd.u8x16.splat(15u8);
+        let sh4: simd<u8, 16> = std.simd.u8x16.splat(4u8);
+        let z16: simd<u8, 16> = std.simd.u8x16.splat(0u8);
+        let v0: simd<u8, 16> = std.simd.u8x16.load(a, at);
+        let v1: simd<u8, 16> = std.simd.u8x16.load(b, at);
+        let m: simd<u8, 16> = (lo0.swizzle(v0 & m0f) & hi0.swizzle(v0 >> sh4))
+            & (lo1.swizzle(v1 & m0f) & hi1.swizzle(v1 >> sh4));
+        if (m != z16).bitmask() != 0u32 {
+            if t.tbl.has_c2 {
+                let lo2: simd<u8, 16> = lo16(t.tbl.lo2a);
+                let hi2: simd<u8, 16> = lo16(t.tbl.hi2a);
+                let v2: simd<u8, 16> = std.simd.u8x16.load(data, from + at + t.tbl.c2);
+                m = m & lo2.swizzle(v2 & m0f) & hi2.swizzle(v2 >> sh4);
+            };
+            let pm: u64 = (m != z16).bitmask().to_u64();
+            if pm != 0 {
+                match teddy_drain_mask(t, data, from + at, pm, longest) {
+                    Option.Some { value: mm } => return Option.Some { value: mm },
+                    Option.None {} => (),
+                };
+            };
+        };
+        at = at + 16;
+    };
+    teddy_scan_scalar(t, data, from + at, from + starts, longest)
+}
+
+@overflow(wrap)
+priv fn fat_scan1(t: Teddy, data: [u8], from: u64, longest: bool) -> Option<MultiMatch>
+    requires from <= data.len
+{
+    let lo0a: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo0a);
+    let hi0a: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi0a);
+    let lo0b: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo0b);
+    let hi0b: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi0b);
+    let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8);
+    let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8);
+    let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+    let at: u64 = from;
+    while data.len - at >= 32 {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(data, at);
+        let l0: simd<u8, 32> = v0 & m0f;
+        let h0: simd<u8, 32> = v0 >> sh4;
+        let ma: simd<u8, 32> = lo0a.swizzle(l0) & hi0a.swizzle(h0);
+        let mb: simd<u8, 32> = lo0b.swizzle(l0) & hi0b.swizzle(h0);
+        let pm: u64 = ((ma | mb) != zero).bitmask().to_u64();
+        if pm != 0 {
+            match teddy_drain_mask(t, data, at, pm, longest) {
+                Option.Some { value: mm } => return Option.Some { value: mm },
+                Option.None {} => (),
+            };
+        };
+        at = at + 32;
+    };
+    if data.len - at >= 16 {
+        let lo0a16: simd<u8, 16> = lo16(t.tbl.lo0a);
+        let hi0a16: simd<u8, 16> = lo16(t.tbl.hi0a);
+        let lo0b16: simd<u8, 16> = lo16(t.tbl.lo0b);
+        let hi0b16: simd<u8, 16> = lo16(t.tbl.hi0b);
+        let m0f16: simd<u8, 16> = std.simd.u8x16.splat(15u8);
+        let sh4_16: simd<u8, 16> = std.simd.u8x16.splat(4u8);
+        let z16: simd<u8, 16> = std.simd.u8x16.splat(0u8);
+        let v0: simd<u8, 16> = std.simd.u8x16.load(data, at);
+        let l0: simd<u8, 16> = v0 & m0f16;
+        let h0: simd<u8, 16> = v0 >> sh4_16;
+        let ma: simd<u8, 16> = lo0a16.swizzle(l0) & hi0a16.swizzle(h0);
+        let mb: simd<u8, 16> = lo0b16.swizzle(l0) & hi0b16.swizzle(h0);
+        let pm: u64 = ((ma | mb) != z16).bitmask().to_u64();
+        if pm != 0 {
+            match teddy_drain_mask(t, data, at, pm, longest) {
+                Option.Some { value: mm } => return Option.Some { value: mm },
+                Option.None {} => (),
+            };
+        };
+        at = at + 16;
+    };
+    teddy_scan_scalar(t, data, at, data.len, longest)
+}
+
+@overflow(wrap)
+priv fn verify_fat_chunk32(
+    t: Teddy, data: [u8], base: u64,
+    ma_in: simd<u8, 32>, mb_in: simd<u8, 32>, longest: bool,
+) -> Option<MultiMatch> {
+    let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8);
+    let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8);
+    let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+    let ma: simd<u8, 32> = ma_in;
+    let mb: simd<u8, 32> = mb_in;
+    if t.tbl.has_c2 && !t.tbl.inline_c2 {
+        let v2: simd<u8, 32> = std.simd.u8x32.load(data, base + t.tbl.c2);
+        let l2: simd<u8, 32> = v2 & m0f;
+        let h2: simd<u8, 32> = v2 >> sh4;
+        ma = ma & std.simd.u8x32.from_array(t.tbl.lo2a).swizzle(l2) & std.simd.u8x32.from_array(t.tbl.hi2a).swizzle(h2);
+        mb = mb & std.simd.u8x32.from_array(t.tbl.lo2b).swizzle(l2) & std.simd.u8x32.from_array(t.tbl.hi2b).swizzle(h2);
+        if ((ma | mb) != zero).bitmask() == 0u32 { return Option.None {} };
+    };
+    if t.tbl.has_c3 {
+        let v3: simd<u8, 32> = std.simd.u8x32.load(data, base + t.tbl.c3);
+        let l3: simd<u8, 32> = v3 & m0f;
+        let h3: simd<u8, 32> = v3 >> sh4;
+        ma = ma & std.simd.u8x32.from_array(t.tbl.lo3a).swizzle(l3) & std.simd.u8x32.from_array(t.tbl.hi3a).swizzle(h3);
+        mb = mb & std.simd.u8x32.from_array(t.tbl.lo3b).swizzle(l3) & std.simd.u8x32.from_array(t.tbl.hi3b).swizzle(h3);
+    };
+    let pm: u64 = ((ma | mb) != zero).bitmask().to_u64();
+    if pm == 0 { return Option.None {} };
+    teddy_drain_mask(t, data, base, pm, longest)
+}
+
+@overflow(wrap)
+priv fn fat_scan2(t: Teddy, data: [u8], from: u64, longest: bool) -> Option<MultiMatch>
+    requires from <= data.len
+{
+    if data.len < t.min_len || from > data.len - t.min_len { return Option.None {} };
+    let starts: u64 = data.len - from - t.min_len + 1;
+    let a: [u8] = data[from + t.tbl.c0..from + t.tbl.c0 + starts];
+    let b: [u8] = data[from + t.tbl.c1..from + t.tbl.c1 + starts];
+    let at: u64 = 0;
+    if a.len == starts && b.len == starts && starts >= 32 {
+        let lim32: u64 = starts - 32;
+        let lo0a: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo0a);
+        let hi0a: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi0a);
+        let lo0b: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo0b);
+        let hi0b: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi0b);
+        let lo1a: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo1a);
+        let hi1a: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi1a);
+        let lo1b: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo1b);
+        let hi1b: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi1b);
+        let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8);
+        let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8);
+        let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+        if t.tbl.inline_c2 {
+            let c: [u8] = data[from + t.tbl.c2..from + t.tbl.c2 + starts];
+            let lo2a: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo2a);
+            let hi2a: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi2a);
+            let lo2b: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.lo2b);
+            let hi2b: simd<u8, 32> = std.simd.u8x32.from_array(t.tbl.hi2b);
+            if c.len == starts {
+                while at <= lim32 {
+                    let v0: simd<u8, 32> = std.simd.u8x32.load(a, at);
+                    let v1: simd<u8, 32> = std.simd.u8x32.load(b, at);
+                    let v2: simd<u8, 32> = std.simd.u8x32.load(c, at);
+                    let l0: simd<u8, 32> = v0 & m0f; let h0: simd<u8, 32> = v0 >> sh4;
+                    let l1: simd<u8, 32> = v1 & m0f; let h1: simd<u8, 32> = v1 >> sh4;
+                    let l2: simd<u8, 32> = v2 & m0f; let h2: simd<u8, 32> = v2 >> sh4;
+                    let ma: simd<u8, 32> = (lo0a.swizzle(l0) & hi0a.swizzle(h0))
+                        & (lo1a.swizzle(l1) & hi1a.swizzle(h1))
+                        & (lo2a.swizzle(l2) & hi2a.swizzle(h2));
+                    let mb: simd<u8, 32> = (lo0b.swizzle(l0) & hi0b.swizzle(h0))
+                        & (lo1b.swizzle(l1) & hi1b.swizzle(h1))
+                        & (lo2b.swizzle(l2) & hi2b.swizzle(h2));
+                    if ((ma | mb) != zero).bitmask() != 0u32 {
+                        match verify_fat_chunk32(t, data, from + at, ma, mb, longest) {
+                            Option.Some { value: mm } => return Option.Some { value: mm },
+                            Option.None {} => (),
+                        };
+                    };
+                    at = at + 32;
+                };
+            };
+        } else {
+            while at <= lim32 {
+                let v0: simd<u8, 32> = std.simd.u8x32.load(a, at);
+                let v1: simd<u8, 32> = std.simd.u8x32.load(b, at);
+                let l0: simd<u8, 32> = v0 & m0f; let h0: simd<u8, 32> = v0 >> sh4;
+                let l1: simd<u8, 32> = v1 & m0f; let h1: simd<u8, 32> = v1 >> sh4;
+                let ma: simd<u8, 32> = (lo0a.swizzle(l0) & hi0a.swizzle(h0))
+                    & (lo1a.swizzle(l1) & hi1a.swizzle(h1));
+                let mb: simd<u8, 32> = (lo0b.swizzle(l0) & hi0b.swizzle(h0))
+                    & (lo1b.swizzle(l1) & hi1b.swizzle(h1));
+                if ((ma | mb) != zero).bitmask() != 0u32 {
+                    match verify_fat_chunk32(t, data, from + at, ma, mb, longest) {
+                        Option.Some { value: mm } => return Option.Some { value: mm },
+                        Option.None {} => (),
+                    };
+                };
+                at = at + 32;
+            };
+        };
+    };
+    if a.len == starts && b.len == starts && starts - at >= 16 {
+        let m0f: simd<u8, 16> = std.simd.u8x16.splat(15u8);
+        let sh4: simd<u8, 16> = std.simd.u8x16.splat(4u8);
+        let z16: simd<u8, 16> = std.simd.u8x16.splat(0u8);
+        let v0: simd<u8, 16> = std.simd.u8x16.load(a, at);
+        let v1: simd<u8, 16> = std.simd.u8x16.load(b, at);
+        let l0: simd<u8, 16> = v0 & m0f; let h0: simd<u8, 16> = v0 >> sh4;
+        let l1: simd<u8, 16> = v1 & m0f; let h1: simd<u8, 16> = v1 >> sh4;
+        let ma: simd<u8, 16> = (lo16(t.tbl.lo0a).swizzle(l0) & lo16(t.tbl.hi0a).swizzle(h0))
+            & (lo16(t.tbl.lo1a).swizzle(l1) & lo16(t.tbl.hi1a).swizzle(h1));
+        let mb: simd<u8, 16> = (lo16(t.tbl.lo0b).swizzle(l0) & lo16(t.tbl.hi0b).swizzle(h0))
+            & (lo16(t.tbl.lo1b).swizzle(l1) & lo16(t.tbl.hi1b).swizzle(h1));
+        if ((ma | mb) != z16).bitmask() != 0u32 {
+            if t.tbl.has_c2 {
+                let v2: simd<u8, 16> = std.simd.u8x16.load(data, from + at + t.tbl.c2);
+                let l2: simd<u8, 16> = v2 & m0f; let h2: simd<u8, 16> = v2 >> sh4;
+                ma = ma & lo16(t.tbl.lo2a).swizzle(l2) & lo16(t.tbl.hi2a).swizzle(h2);
+                mb = mb & lo16(t.tbl.lo2b).swizzle(l2) & lo16(t.tbl.hi2b).swizzle(h2);
+            };
+            if t.tbl.has_c3 && ((ma | mb) != z16).bitmask() != 0u32 {
+                let v3: simd<u8, 16> = std.simd.u8x16.load(data, from + at + t.tbl.c3);
+                let l3: simd<u8, 16> = v3 & m0f; let h3: simd<u8, 16> = v3 >> sh4;
+                ma = ma & lo16(t.tbl.lo3a).swizzle(l3) & lo16(t.tbl.hi3a).swizzle(h3);
+                mb = mb & lo16(t.tbl.lo3b).swizzle(l3) & lo16(t.tbl.hi3b).swizzle(h3);
+            };
+            let pm: u64 = ((ma | mb) != z16).bitmask().to_u64();
+            if pm != 0 {
+                match teddy_drain_mask(t, data, from + at, pm, longest) {
+                    Option.Some { value: mm } => return Option.Some { value: mm },
+                    Option.None {} => (),
+                };
+            };
+        };
+        at = at + 16;
+    };
+    teddy_scan_scalar(t, data, from + at, from + starts, longest)
+}
+
+@inline
+priv fn teddy_scan(t: Teddy, data: [u8], from: u64, longest: bool) -> Option<MultiMatch> {
+    if from >= data.len || data.len - from < t.min_len { return Option.None {} };
+    if !t.fat {
+        if t.tbl.two_byte { slim_scan2(t, data, from, longest) } else { slim_scan1(t, data, from, longest) }
+    } else {
+        if t.tbl.two_byte { fat_scan2(t, data, from, longest) } else { fat_scan1(t, data, from, longest) }
+    }
+}
+
+/// Whether any literal in `t` equals the entire `haystack`.
+@overflow(wrap)
+fn Teddy.matches_whole(t: Teddy, haystack: [u8]) -> bool {
+    if haystack.len < t.min_len { return false };
+    let b0: u64 = haystack[0].to_u64();
+    let lo_i: u64 = t.first_off[b0].to_u64();
+    let hi_i: u64 = t.first_off[b0 + 1].to_u64();
+    if lo_i >= hi_i { return false };
+    let blob: [u8] = t.blob.slice(0, t.blob.len());
+    let offs: [u32] = t.off.slice(0, t.off.len());
+    let lens: [u32] = t.len.slice(0, t.len.len());
+    let idxs: [u32] = t.first_idx.slice(0, t.first_idx.len());
+    let j: u64 = lo_i;
+    while j < hi_i {
+        let pat: u64 = idxs[j].to_u64();
+        let nlen: u64 = lens[pat].to_u64();
+        if nlen == haystack.len && teddy_eq_at(haystack, 0, blob, offs[pat].to_u64(), nlen, t.fold) {
+            return true;
+        };
+        j = j + 1;
+    };
+    false
+}
+
+/// Whether any literal in `t` appears anywhere in `haystack`.
+fn Teddy.is_match(t: Teddy, haystack: [u8]) -> bool {
+    teddy_scan(t, haystack, 0, false) is Option.Some
+}
+
+/// Earliest leftmost-first match in `haystack`.
+fn Teddy.find(t: Teddy, haystack: [u8]) -> Option<MultiMatch> {
+    teddy_scan(t, haystack, 0, false)
+}
+
+/// Earliest leftmost-first match in `haystack` starting at or after byte `from`.
+fn Teddy.find_at(t: Teddy, haystack: [u8], from: u64) -> Option<MultiMatch> {
+    teddy_scan(t, haystack, from, false)
+}
+
+/// Earliest leftmost-longest match in `haystack` starting at or after byte `from`.
+fn Teddy.find_longest_at(t: Teddy, haystack: [u8], from: u64) -> Option<MultiMatch> {
+    teddy_scan(t, haystack, from, true)
+}
+
+/// Earliest match in `haystack` starting at or after byte `from` using `kind` tie-breaking.
+fn Teddy.find_with_kind(t: Teddy, haystack: [u8], from: u64, kind: MatchKind) -> Option<MultiMatch> {
+    let longest: bool = kind is MatchKind.LeftmostLongest;
+    teddy_scan(t, haystack, from, longest)
+}
+
+/// Earliest byte offset `>= from` in `haystack` where any literal in `t` starts, or `haystack.len`.
+fn Teddy.find_candidate_at(t: Teddy, haystack: [u8], from: u64) -> u64 {
+    match teddy_scan(t, haystack, from, false) {
+        Option.Some { value: mm } => mm.lo,
+        Option.None {} => haystack.len,
+    }
+}
+
+/// Every non-overlapping leftmost-first match of `t` in `haystack`, in order.
+fn Teddy.find_all(t: Teddy, haystack: [u8]) -> std.Vec<MultiMatch> {
+    let out: std.Vec<MultiMatch> = std.Vec.new();
+    let at: u64 = 0;
+    while at < haystack.len {
+        match teddy_scan(t, haystack, at, false) {
+            Option.Some { value: mm } => {
+                out.push(mm);
+                at = mm.hi;
+            },
+            Option.None {} => break,
+        };
+    };
+    out
+}
+
+/// Every non-overlapping leftmost-longest match of `t` in `haystack`, in order.
+fn Teddy.find_all_longest(t: Teddy, haystack: [u8]) -> std.Vec<MultiMatch> {
+    let out: std.Vec<MultiMatch> = std.Vec.new();
+    let at: u64 = 0;
+    while at < haystack.len {
+        match teddy_scan(t, haystack, at, true) {
+            Option.Some { value: mm } => {
+                out.push(mm);
+                at = mm.hi;
+            },
+            Option.None {} => break,
+        };
+    };
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Regex AST multi-literal prefix extractor -> Teddy prefilter
+// ---------------------------------------------------------------------------
+
+priv struct TeddyExtract {
+    teddy: Option<Teddy>,
+    full: bool,
+}
+
+priv struct TeddyLit {
+    bytes: buf<u8>,
+    stopped: bool,
+    extra: bool,
+    any_fold: bool,
+    any_exact_alpha: bool,
+}
+
+priv struct TeddyAcc {
+    lits: buf<TeddyLit>,
+    aborted: bool,
+}
+
+priv copy struct ExactAtom {
+    kind: u8, // 0 = non-literal, 1 = exact scalar, 2 = exact ASCII fold pair
+    scalar: u64,
+}
+
+/// Classify a `Set` as an exact single Unicode scalar (`kind == 1`), an exact ASCII case-fold
+/// letter pair `{A, a}` (`kind == 2`, `scalar` = lowercase `a..z`), or non-literal (`0`).
+priv fn teddy_exact_atom(s: Set) -> ExactAtom {
+    let n: u64 = s.ranges.len();
+    if n == 1 {
+        let r: Chars = s.ranges.get(0);
+        if r.hi == r.lo + 1 && r.lo < PAT_SCALARS && (r.lo < 55296 || r.lo >= 57344) {
+            return ExactAtom { kind: 1u8, scalar: r.lo };
+        };
+    } else if n == 2 {
+        let r0: Chars = s.ranges.get(0);
+        let r1: Chars = s.ranges.get(1);
+        if r0.hi == r0.lo + 1 && r1.hi == r1.lo + 1 && r0.lo >= 65 && r0.lo <= 90 && r1.lo == r0.lo + 32 {
+            return ExactAtom { kind: 2u8, scalar: r1.lo };
+        };
+    };
+    ExactAtom { kind: 0u8, scalar: 0 }
+}
+
+priv fn teddy_lit_clone(src: TeddyLit) -> TeddyLit {
+    let b: buf<u8> = std.buf.new<u8>();
+    for i: u64 in 0..src.bytes.len() { b.push(src.bytes.get(i)) };
+    TeddyLit {
+        bytes: move b,
+        stopped: src.stopped,
+        extra: src.extra,
+        any_fold: src.any_fold,
+        any_exact_alpha: src.any_exact_alpha,
+    }
+}
+
+priv fn teddy_mark_extra(mut acc: TeddyAcc, stop: bool) {
+    let n: u64 = acc.lits.len();
+    for i: u64 in 0..n {
+        let lit: TeddyLit = teddy_lit_clone(acc.lits.get(i));
+        lit.extra = true;
+        if stop { lit.stopped = true };
+        acc.lits.set(i, move lit);
+    };
+}
+
+priv fn teddy_all_stopped(acc: TeddyAcc) -> bool {
+    for i: u64 in 0..acc.lits.len() {
+        if !acc.lits.get(i).stopped { return false };
+    };
+    true
+}
+
+priv fn teddy_walk(parts: buf<Part>, sets: buf<Set>, id: u64, mut acc: TeddyAcc, depth: u64) {
+    if acc.aborted { return };
+    if depth > PAT_DEPTH {
+        teddy_mark_extra(mut acc, true);
+        return;
+    };
+    match parts.get(id) {
+        Part.Nothing => (),
+        Part.AtStart => teddy_mark_extra(mut acc, false),
+        Part.AtEnd => teddy_mark_extra(mut acc, false),
+        Part.LineStart => teddy_mark_extra(mut acc, false),
+        Part.LineEnd => teddy_mark_extra(mut acc, false),
+        Part.Not { set: _ } => teddy_mark_extra(mut acc, false),
+        Part.WordBound { set: _, kind: _ } => teddy_mark_extra(mut acc, false),
+        Part.Capture { body, .. } => teddy_walk(parts, sets, body, mut acc, depth + 1),
+        Part.Sym { set } => {
+            let s: Set = sets.get(set);
+            if s.ranges.len() == 0 {
+                acc.aborted = true;
+                return;
+            };
+            let atom: ExactAtom = teddy_exact_atom(s);
+            if atom.kind == 0u8 {
+                teddy_mark_extra(mut acc, true);
+                return;
+            };
+            if atom.kind == 1u8 {
+                let enc: str = std.text.from_scalar(atom.scalar.to_u32());
+                let eb: [u8] = enc;
+                let is_alpha: bool = (atom.scalar >= 65 && atom.scalar <= 90) || (atom.scalar >= 97 && atom.scalar <= 122);
+                let n: u64 = acc.lits.len();
+                for i: u64 in 0..n {
+                    let lit: TeddyLit = teddy_lit_clone(acc.lits.get(i));
+                    if !lit.stopped {
+                        if lit.bytes.len() + eb.len <= TEDDY_MAX_AST_LIT_LEN {
+                            for k: u64 in 0..eb.len { lit.bytes.push(eb[k]) };
+                            if is_alpha { lit.any_exact_alpha = true };
+                        } else {
+                            lit.stopped = true;
+                            lit.extra = true;
+                        };
+                    } else {
+                        lit.extra = true;
+                    };
+                    acc.lits.set(i, move lit);
+                };
+            } else {
+                let b_low: u8 = atom.scalar.to_u8();
+                let n: u64 = acc.lits.len();
+                for i: u64 in 0..n {
+                    let lit: TeddyLit = teddy_lit_clone(acc.lits.get(i));
+                    if !lit.stopped {
+                        if lit.bytes.len() + 1 <= TEDDY_MAX_AST_LIT_LEN {
+                            lit.bytes.push(b_low);
+                            lit.any_fold = true;
+                        } else {
+                            lit.stopped = true;
+                            lit.extra = true;
+                        };
+                    } else {
+                        lit.extra = true;
+                    };
+                    acc.lits.set(i, move lit);
+                };
+            };
+        },
+        Part.Series { kids } => {
+            for k: u64 in 0..kids.len() {
+                if teddy_all_stopped(acc) {
+                    if pf_bounds(parts, sets, kids.get(k), depth + 1).dead {
+                        acc.aborted = true;
+                        return;
+                    };
+                    teddy_mark_extra(mut acc, true);
+                } else {
+                    teddy_walk(parts, sets, kids.get(k), mut acc, depth + 1);
+                    if acc.aborted { return };
+                };
+            };
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return };
+            if kids.len() == 1 {
+                teddy_walk(parts, sets, kids.get(0), mut acc, depth + 1);
+                return;
+            };
+            if teddy_all_stopped(acc) {
+                if pf_bounds(parts, sets, id, depth).dead {
+                    acc.aborted = true;
+                    return;
+                };
+                teddy_mark_extra(mut acc, true);
+                return;
+            };
+            let next_lits: buf<TeddyLit> = std.buf.new<TeddyLit>();
+            let cur_n: u64 = acc.lits.len();
+            for i: u64 in 0..cur_n {
+                let orig: TeddyLit = teddy_lit_clone(acc.lits.get(i));
+                if orig.stopped {
+                    let kept: TeddyLit = move orig;
+                    kept.extra = true;
+                    next_lits.push(move kept);
+                    if next_lits.len() > TEDDY_MAX_LITERALS {
+                        acc.aborted = true;
+                        return;
+                    };
+                } else {
+                    for k: u64 in 0..kids.len() {
+                        let sub: TeddyAcc = TeddyAcc {
+                            lits: std.buf.one<TeddyLit>(teddy_lit_clone(orig)),
+                            aborted: false,
+                        };
+                        teddy_walk(parts, sets, kids.get(k), mut sub, depth + 1);
+                        if sub.aborted {
+                            acc.aborted = true;
+                            return;
+                        };
+                        for j: u64 in 0..sub.lits.len() {
+                            next_lits.push(teddy_lit_clone(sub.lits.get(j)));
+                            if next_lits.len() > TEDDY_MAX_LITERALS {
+                                acc.aborted = true;
+                                return;
+                            };
+                        };
+                    };
+                };
+            };
+            acc.lits = move next_lits;
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            if pf_bounds(parts, sets, id, depth).dead {
+                acc.aborted = true;
+                return;
+            };
+            if max == 0 { return };
+            if min == 0 {
+                teddy_mark_extra(mut acc, true);
+                return;
+            };
+            let take: u64 = if min <= TEDDY_MAX_REPEAT_UNROLL { min } else { TEDDY_MAX_REPEAT_UNROLL };
+            for _r: u64 in 0..take {
+                if teddy_all_stopped(acc) { break };
+                teddy_walk(parts, sets, body, mut acc, depth + 1);
+                if acc.aborted { return };
+            };
+            if max > min || min > take {
+                teddy_mark_extra(mut acc, true);
+            };
+        },
+    };
+}
+
+priv fn teddy_same_bytes(a: [u8], b: [u8], fold: bool) -> bool {
+    if a.len != b.len { return false };
+    for i: u64 in 0..a.len {
+        let ba: u8 = if fold { std.text.ascii_lower(a[i]) } else { a[i] };
+        let bb: u8 = if fold { std.text.ascii_lower(b[i]) } else { b[i] };
+        if ba != bb { return false };
+    };
+    true
+}
+
+/// Extract a sound `2..=64` non-empty multi-literal `Teddy` prefilter from `parsed`, setting
+/// `full = true` when those literals spell the exact entire pattern with no anchors or extra tail.
+priv fn extract_teddy(parsed: Parsed, wrap_word: bool) -> TeddyExtract {
+    if parsed.anchored { return TeddyExtract { teddy: Option.None {}, full: false } };
+    let seed: TeddyLit = TeddyLit {
+        bytes: std.buf.new<u8>(),
+        stopped: false,
+        extra: false,
+        any_fold: false,
+        any_exact_alpha: false,
+    };
+    let acc: TeddyAcc = TeddyAcc {
+        lits: std.buf.one<TeddyLit>(move seed),
+        aborted: false,
+    };
+    teddy_walk(parsed.parts, parsed.sets, parsed.root, mut acc, 0);
+    let raw_n: u64 = acc.lits.len();
+    if acc.aborted || raw_n < TEDDY_MIN_LITERALS || raw_n > TEDDY_MAX_LITERALS {
+        return TeddyExtract { teddy: Option.None {}, full: false };
+    };
+    let any_extra: bool = false;
+    let any_fold: bool = false;
+    let any_exact_alpha: bool = false;
+    for i: u64 in 0..raw_n {
+        let lit: TeddyLit = acc.lits.get(i);
+        if lit.bytes.len() == 0 {
+            return TeddyExtract { teddy: Option.None {}, full: false };
+        };
+        if lit.extra { any_extra = true };
+        if lit.any_fold { any_fold = true };
+        if lit.any_exact_alpha { any_exact_alpha = true };
+    };
+    let fold: bool = any_fold;
+    let fold_exact: bool = !any_fold || !any_exact_alpha;
+    let blob: buf<u8> = std.buf.new<u8>();
+    let off: buf<u32> = std.buf.new<u32>();
+    let len: buf<u32> = std.buf.new<u32>();
+    let uniq: u64 = 0;
+    let min_len: u64 = std.u64.MAX;
+    for i: u64 in 0..raw_n {
+        let lb: buf<u8> = acc.lits.get(i).bytes;
+        let ls: [u8] = lb.slice(0, lb.len());
+        let dup: bool = false;
+        let cur_blob: [u8] = blob.slice(0, blob.len());
+        for j: u64 in 0..uniq {
+            let jo: u64 = off.get(j).to_u64();
+            let jl: u64 = len.get(j).to_u64();
+            if teddy_same_bytes(cur_blob[jo..jo + jl], ls, fold) {
+                dup = true;
+                break;
+            };
+        };
+        if dup { continue };
+        if ls.len < min_len { min_len = ls.len };
+        off.push(blob.len().to_u32());
+        len.push(ls.len.to_u32());
+        for k: u64 in 0..ls.len {
+            blob.push(if fold { std.text.ascii_lower(ls[k]) } else { ls[k] });
+        };
+        uniq = uniq + 1;
+    };
+    if uniq < TEDDY_MIN_LITERALS || uniq > TEDDY_MAX_LITERALS {
+        return TeddyExtract { teddy: Option.None {}, full: false };
+    };
+    let can_full: bool = !any_extra && fold_exact && !wrap_word && !parsed.anchored && !parsed.mixed_anchor && !parsed.has_multiline;
+    match teddy_build_flat(uniq, min_len, fold, move blob, move off, move len) {
+        Option.Some { value: td } => TeddyExtract { teddy: Option.Some { value: move td }, full: can_full },
+        Option.None {} => TeddyExtract { teddy: Option.None {}, full: false },
+    }
+}

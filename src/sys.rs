@@ -627,7 +627,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     nat!(v, "svc:std.sys.Clock.now", |it, a, t| Ok(Value::u64(mono_ns())));
     nat!(v, "svc:std.sys.Time.now", |it, a, t| Ok(it.mk_struct("std.time.Timestamp", vec![("ns", Value::i64(wall_ns()))])));
     nat!(v, "svc:std.sys.Sleep.sleep", |it, a, t| {
-        std::thread::sleep(std::time::Duration::from_nanos(u(a, 0)?));
+        crate::gil::sleep(std::time::Duration::from_nanos(u(a, 0)?));
         Ok(Value::Unit)
     });
     nat!(v, "svc:std.sys.Random.bytes", |it, a, t| {
@@ -660,7 +660,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     nat!(v, "std.time.nanos", |it, a, t| Ok(it.mk_struct("std.time.Duration", vec![("ns", Value::i64(int(a, 0)? as i64))])));
     nat!(v, "std.time.sleep", |it, a, t| {
         let ns = it.sfield(arg(a, 0), "ns").as_int().unwrap_or(0).max(0) as u64;
-        std::thread::sleep(std::time::Duration::from_nanos(ns));
+        crate::gil::sleep(std::time::Duration::from_nanos(ns));
         Ok(Value::Unit)
     });
     nat!(v, "std.time.format_rfc3339", |it, a, t| {
@@ -1799,17 +1799,20 @@ fn with_shared(it: &mut Interp, a: &mut Vec<Value>) -> R<Value> {
 }
 
 pub fn task_join(it: &mut Interp, t: &Value) -> R<Value> {
-    let _ = it;
-    match t {
-        Value::Native(n) => match &mut *n.borrow_mut() {
-            NativeObj::Task(r) => match r.take() {
-                Some(Ok(v)) => Ok(Value::Enum(Rc::new(EnumObj { ty: RESULT_ID, var: 0, fields: vec![v] }))),
-                Some(Err(e)) => Ok(Value::Enum(Rc::new(EnumObj { ty: RESULT_ID, var: 1, fields: vec![e] }))),
-                None => trap("task joined twice"),
-            },
-            _ => trap("join on non-task"),
-        },
-        _ => trap("join on non-task"),
+    let cell = match t {
+        Value::Native(n) => n.clone(),
+        _ => return trap("join on non-task"),
+    };
+    it.await_task(&cell);
+    let r = match &mut *cell.borrow_mut() {
+        NativeObj::Task(r) => r.take(),
+        _ => return trap("join on non-task"),
+    };
+    match r {
+        Some(Ok(v)) => Ok(Value::Enum(Rc::new(EnumObj { ty: RESULT_ID, var: 0, fields: vec![v] }))),
+        Some(Err(Value::Str(m))) if m.starts_with(b"\0TRAP:") => trap(String::from_utf8_lossy(&m[6..]).into_owned()),
+        Some(Err(e)) => Ok(Value::Enum(Rc::new(EnumObj { ty: RESULT_ID, var: 1, fields: vec![e] }))),
+        None => trap("task joined twice"),
     }
 }
 
@@ -1945,18 +1948,20 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
                 }
                 q.push_back(x);
             }
+            crate::gil::notify();
             Ok(Value::Enum(Rc::new(EnumObj { ty: RESULT_ID, var: 0, fields: vec![Value::Unit] })))
         }
-        ("channel", "recv") => {
+        ("channel", "recv") => loop {
             let r = if let NativeObj::Channel(q, closed) = &mut *cell.borrow_mut() { (q.pop_front(), *closed) } else { (None, true) };
             match r {
-                (Some(v), _) => Ok(v),
+                (Some(v), _) => return Ok(v),
+                (None, false) if crate::gil::wait(None) => continue,
                 (None, _) => {
                     let e = it.mk_struct("std.sync.ChannelClosed", vec![]);
-                    fail(e)
+                    return fail(e);
                 }
             }
-        }
+        },
         ("channel", "try_recv") => {
             let r = if let NativeObj::Channel(q, _) = &mut *cell.borrow_mut() { q.pop_front() } else { None };
             match r {
@@ -1971,6 +1976,7 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
             if let NativeObj::Channel(_, closed) = &mut *cell.borrow_mut() {
                 *closed = true;
             }
+            crate::gil::notify();
             Ok(Value::Unit)
         }
         ("channel", "sink") | ("channel", "clone") => Ok(recv.clone()),
@@ -1998,14 +2004,30 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
             if let NativeObj::Other(_, v) = &mut *cell.borrow_mut() {
                 *v = Value::Bool(true);
             }
+            crate::gil::notify();
             Ok(Value::Unit)
         }
-        ("flag", "wait_timeout") => {
-            let set = matches!(&*cell.borrow(), NativeObj::Other(_, Value::Bool(true)));
-            if !set {
-                std::thread::sleep(std::time::Duration::from_nanos(u(a, 0)?.min(50_000_000)));
+        ("flag", "wait_timeout") | ("flag", "wait") => {
+            let ns = if name == "wait" { u64::MAX } else { u(a, 0)? };
+            let end = std::time::Instant::now().checked_add(std::time::Duration::from_nanos(ns));
+            loop {
+                if matches!(&*cell.borrow(), NativeObj::Other(_, Value::Bool(true))) {
+                    return Ok(Value::Bool(true));
+                }
+                let left = match end {
+                    Some(e) => {
+                        let now = std::time::Instant::now();
+                        if now >= e {
+                            return Ok(Value::Bool(false));
+                        }
+                        Some(e - now)
+                    }
+                    None => None,
+                };
+                if !crate::gil::wait(left) {
+                    return Ok(Value::Bool(false));
+                }
             }
-            Ok(Value::Bool(set))
         }
         ("flag", "is_set") => Ok(Value::Bool(matches!(&*cell.borrow(), NativeObj::Other(_, Value::Bool(true))))),
         ("flag", "close") => Ok(Value::Unit),

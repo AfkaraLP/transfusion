@@ -1,0 +1,4 @@
+/// `cli`: command lines parsed into structs that `@derive(cli.Command)`.
+Package {
+    name: "cli"
+}

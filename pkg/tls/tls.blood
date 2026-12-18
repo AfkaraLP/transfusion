@@ -1,0 +1,49 @@
+namespace tls;
+
+/// The hash under an HMAC.
+copy enum tls.HashAlg { Sha256, Sha384, Sha512 }
+
+/// An AEAD input that does not carry a valid tag.
+struct tls.BadTag {}
+
+/// A TLS failure, such as a refused handshake or a certificate that does not verify.
+struct tls.Error { message: str }
+
+/// Root certificates a connection trusts.
+struct tls.TrustStore {
+    pem: Vec<u8> = [],
+    system: bool = false,
+}
+
+/// The trust store with no roots, for plain-text requests.
+fn tls.TrustStore.new() -> tls.TrustStore { tls.TrustStore { pem: [], system: false } }
+
+/// The operating system's roots.
+fn tls.TrustStore.system() -> tls.TrustStore fails { tls.Error } { tls.TrustStore { pem: [], system: true } }
+
+/// Roots from a PEM bundle.
+fn tls.TrustStore.from_pem(pem: [u8]) -> tls.TrustStore fails { tls.Error } {
+    let text = std.bytes.to_str_view(pem)
+    if !text.contains("-----BEGIN CERTIFICATE-----") { fail tls.Error { message: "no certificates in the bundle" } }
+    tls.TrustStore { pem: pem.to_vec(), system: false }
+}
+
+/// AES-GCM for the record layer.
+service tls.Aes {
+    fn available() -> bool;
+}
+
+/// AES-GCM done natively.
+layer tls.NativeAes: tls.Aes {
+    fn available() -> bool { true }
+}
+
+/// `out[0 .. digest length)` = HMAC(alg, key, message).
+fn tls.hmac_into(alg: tls.HashAlg, key: [u8], message: [u8], mut out: [u8]) {
+    let mac: Vec<u8> = tls.hmac(alg, key, message)
+    let i: u64 = 0
+    while i < mac.len() && i < out.len {
+        out[i] = mac[i]
+        i += 1
+    }
+}
