@@ -31,7 +31,9 @@ Environment:
 - `BLOOD_NATIVE=a.so:b.so` loads C libraries for `extern` functions (`run`,
   `test`); `build` embeds them in the executable.
 - `BLOOD_PKG_PATH=dir:dir` adds package stores.
-- `BLOOD_VERBOSE=1` prints each test's name; `BLOOD_TIME=1` prints startup timings.
+- `BLOOD_VERBOSE=1` prints each test's name; `BLOOD_TEST_SKIP=a|b` leaves out tests whose
+  names contain a or b; `BLOOD_TIME=1` prints startup timings; `BLOOD_PROF=1` prints the
+  Blood call stack every 50 ms.
 - `BLOOD_WASM_ABI=FILE` writes the exported wasm signatures, for test harnesses.
 
 ## The projects
@@ -56,7 +58,8 @@ leading address parameter. The runtime exports `memory`, `blood_alloc`,
 `blood_free`, `__blood_last_trap_ptr` and `__wasm_call_ctors`, and the module
 has no imports.
 
-Float functions are ports of the std library's own algorithms
-(`src/wasm_math.blood`), so results match the real compiler's output exactly.
-Two cases differ by up to an ulp: f32 `sin`/`cos` of arguments of 10,000 or more
-and f64 ones of 2^26 or more (Payne–Hanek reduction), and `pow`.
+Float functions are ports of the algorithms in the shipped modules
+(`src/wasm_math.blood`), so results match the real compiler's output exactly:
+every export of both hex modules agrees bit for bit with the shipped one on
+random inputs. One path is not ported: f64 `sin`/`cos` of arguments of
+2^26 (about 67 million) or more use fdlibm's reduction, which can differ in the last bit.

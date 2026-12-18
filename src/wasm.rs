@@ -4362,6 +4362,36 @@ impl<'w> Fx<'w> {
                 }
                 Ok(t)
             }
+            "leading_zeros" | "trailing_zeros" | "count_ones" => {
+                push(self, 0)?;
+                let k = match m {
+                    "leading_zeros" => 0,
+                    "trailing_zeros" => 1,
+                    _ => 2,
+                };
+                let bits = int_bits(&t);
+                if vt == I64 {
+                    self.op(0x79 + k);
+                    self.op(0xa7);
+                } else {
+                    if bits < 32 {
+                        // a narrow value sits zero-extended (or sign-extended) in an i32
+                        self.i32c(((1u64 << bits) - 1) as i32);
+                        self.op(0x71);
+                        if k == 1 {
+                            // no trailing zeros past the width
+                            self.i32c(1 << bits);
+                            self.op(0x72);
+                        }
+                    }
+                    self.op(0x67 + k);
+                    if k == 0 && bits < 32 {
+                        self.i32c(32 - bits as i32);
+                        self.op(0x6b);
+                    }
+                }
+                Ok(Ty::Int(IntTy::U32))
+            }
             "abs" => {
                 push(self, 0)?;
                 let a = self.local(vt);

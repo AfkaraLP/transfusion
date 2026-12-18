@@ -166,85 +166,176 @@ fn is_odd(y: f64) -> bool {
     h.trunc() != h
 }
 
+/// The high 26 bits of a double's significand: the upper half of a Dekker split.
+fn hi27(v: f64) -> f64 {
+    std.f64.from_bits(v.to_bits() & 0xfffffffff8000000u64)
+}
+
+/// The std's pow, as the real compiler emits it: log2(x) in double-double through the atanh series,
+/// times y, then exp2.
+@overflow(wrap)
 fn pow(x: f64, y: f64) -> f64 {
-    if y == 0.0 || x == 1.0 {
+    if x == 1.0 {
         return 1.0
     }
-    if x != x || y != y {
-        return x + y
+    if x == std.f64.from_bits(0x7ff0000000000000u64) {
+        return if y > 0.0 { std.f64.from_bits(0x7ff0000000000000u64) } else { 0.0 }
     }
-    if x == 0.0 {
-        let odd = is_odd(y)
-        if y < 0.0 {
-            if odd {
-                return 1.0 / x
-            }
-            return std.f64.INFINITY
+    let inf = std.f64.from_bits(0x7ff0000000000000u64)
+    let l15 = y.abs()
+    if l15 == inf {
+        return if (y > 0.0) != (x > 1.0) { 0.0 } else { inf }
+    }
+    let mut l0 = x
+    let mut l1 = y
+    let l17 = x.to_bits() < 4503599627370496u64
+    let b = (if l17 { x * 18014398509481984.0 } else { x }).to_bits()
+    l0 = std.f64.from_bits((b & 4503599627370495u64) | 4607182418800017408u64)
+    let l18 = l0 > 1.4142135623730951
+    let ex: i64 = (if l18 { -1022i64 } else { -1023i64 }) + ((b >> 52u64) & 2047u64).to_i64()
+    let l14 = ex.to_f64() - (if l17 { 54.0 } else { 0.0 })
+    let mut l6 = (if l18 { l0 * 0.5 } else { l0 }) + -1.0
+    let mut l3 = l6 + 2.0
+    let mut l7 = l6 / l3
+    l0 = l7 * l7
+    let mut l2 = l0 * (l0 * (l0 * (l0 * (l0 * (l0 * (l0 * (l0 * (l0 * (l0 * 0.030303030303030304 + 0.03225806451612903) + 0.034482758620689655) + 0.037037037037037035) + 0.04) + 0.043478260869565216) + 0.047619047619047616) + 0.05263157894736842) + 0.058823529411764705) + 0.06666666666666667) + 0.07692307692307693
+    let mut l8 = l0 * l2
+    let mut l9 = hi27(l7)
+    let l12 = l7 - l9
+    let mut l10 = l12 * l9
+    let mut l5 = l3 * l7
+    let t0 = (l12 * l12) + (l10 + (l10 + ((l9 * l9) - l0)))
+    l10 = hi27(l3)
+    let mut l13 = l3 - l10
+    let t1 = (l6 - l5) - ((l13 * l12) + ((l12 * l10) + ((l13 * l9) + ((l10 * l9) - l5))))
+    let t2 = l6
+    l6 = l3 + -2.0
+    l13 = (t1 - (l7 * ((t2 - l6) + ((l6 - l3) + 2.0)))) / l3
+    l10 = t0 + ((l7 + l7) * l13)
+    l3 = hi27(l0)
+    l6 = l0 - l3
+    let t3 = (l0 * 0.0) + (l10 * l2)
+    let t4 = l2
+    l2 = hi27(l2)
+    l5 = t4 - l2
+    let mut l4 = t3 + ((l6 * l5) + ((l5 * l3) + ((l6 * l2) + ((l3 * l2) - l8))))
+    // the series' remaining terms, each a double-double constant
+    let mut k = 0
+    let mut l11 = 0.0
+    while k < 5 {
+        let c = if k == 0 { 0.09090909090909091 } else if k == 1 { 0.1111111111111111 } else if k == 2 { 0.14285714285714285 } else if k == 3 { 0.2 } else { 0.3333333333333333 }
+        let cl = if k == 0 { -2.523234146875356e-18 } else if k == 1 { 6.1679056923619804e-18 } else if k == 2 { 7.93016446160826e-18 } else if k == 3 { -1.1102230246251566e-17 } else { 1.850371707708594e-17 }
+        l2 = l8 + l4
+        l5 = l2 + c
+        l11 = l5 + -c
+        let t5 = l4
+        l4 = l2 - l8
+        l4 = ((l2 - l11) + ((l11 - l5) + c)) + (((t5 - l4) + (l8 - (l2 - l4))) + cl)
+        l2 = l5 + l4
+        l8 = l0 * l2
+        if k < 4 {
+            let t6 = l4
+            l4 = l2 - l5
+            let t7 = (l10 * l2) + (l0 * ((t6 - l4) + (l5 + (l4 - l2))))
+            let t8 = l2
+            l2 = hi27(l2)
+            l5 = t8 - l2
+            l4 = t7 + ((l6 * l5) + ((l5 * l3) + ((l6 * l2) + ((l3 * l2) - l8))))
         }
-        if odd {
-            return x
-        }
+        k = k + 1
+    }
+    let t22 = l0
+    l0 = l2 - l5
+    let t23 = (l10 * l2) + (t22 * ((l4 - l0) + (l5 + (l0 - l2))))
+    l0 = hi27(l2)
+    l10 = l2 - l0
+    l6 = t23 + ((l6 * l10) + ((l6 * l0) + (((l3 * l0) - l8) + (l10 * l3))))
+    l0 = l8 + l6
+    l3 = l0 + 1.0
+    l10 = l3 + -1.0
+    let t24 = l6
+    l6 = l0 - l8
+    l10 = ((l0 - l10) + ((l10 - l3) + 1.0)) + (((t24 - l6) + (l8 - (l0 - l6))) + 0.0)
+    l0 = l3 + l10
+    l6 = l7 * l0
+    let t25 = l7
+    l7 = l0 - l3
+    let t26 = (l13 * l0) + (t25 * ((l10 - l7) + (l3 + (l7 - l0))))
+    let t27 = l0
+    l0 = hi27(l0)
+    l3 = t27 - l0
+    l7 = t26 + ((l12 * l3) + ((l12 * l0) + (((l9 * l0) - l6) + (l3 * l9))))
+    l0 = l6 + l7
+    l3 = l0 + l0
+    l9 = l3 * 1.4426950408889634
+    let t28 = l7
+    l7 = l0 - l6
+    l0 = (t28 - l7) + (l6 - (l0 - l7))
+    let t29 = (l3 * 2.0355273740931033e-17) + ((l0 + l0) * 1.4426950408889634)
+    l0 = hi27(l3)
+    l3 = l3 - l0
+    l3 = t29 + ((l3 * 1.92596298909109e-8) + ((l3 * 1.4426950216293335) + ((l0 * 1.92596298909109e-8) + ((l0 * 1.4426950216293335) - l9))))
+    l0 = l9 + l3
+    l7 = l14 + l0
+    l6 = l7 - l14
+    let t30 = l3
+    l3 = l0 - l9
+    l9 = ((l0 - l6) + (l14 + (l6 - l7))) + (((t30 - l3) + (l9 - (l0 - l3))) + 0.0)
+    l0 = l7 + l9
+    if l15 > 36893488147419103232.0 {
+        return if (l0 > 0.0) != (l1 > 0.0) { 0.0 } else { inf }
+    }
+    l6 = l1 * l0
+    if l6 > 1025.0 {
+        return inf
+    }
+    if l6 < -1077.0 {
         return 0.0
     }
-    if !y.is_finite() {
-        let ax = x.abs()
-        if ax == 1.0 {
-            return 1.0
-        }
-        if (ax > 1.0) == (y > 0.0) {
-            return std.f64.INFINITY
-        }
+    let t31 = l9
+    l9 = l0 - l7
+    let t32 = (l0 * 0.0) + (l1 * ((t31 - l9) + (l7 + (l9 - l0))))
+    let t33 = l1
+    l1 = hi27(l1)
+    l7 = t33 - l1
+    let t34 = l0
+    l0 = hi27(l0)
+    l9 = t34 - l0
+    l1 = t32 + ((l7 * l9) + ((l7 * l0) + (((l1 * l0) - l6) + (l9 * l1))))
+    l0 = l6 + l1
+    let mut l16: i64 = (l0 + (if l0 < 0.0 { -0.5 } else { 0.5 })).to_i64()
+    if l16 > 1024i64 {
+        return inf
+    }
+    if l16 < -1076i64 {
         return 0.0
     }
-    if !x.is_finite() {
-        if x > 0.0 {
-            if y > 0.0 {
-                return x
-            }
-            return 0.0
-        }
-        let r = if y > 0.0 { std.f64.INFINITY } else { 0.0 }
-        if is_odd(y) {
-            return -r
-        }
-        return r
+    let t35 = l1
+    l1 = l0 - l6
+    l1 = (t35 - l1) + (l6 - (l0 - l1))
+    let t36 = l1
+    l1 = l0 - l16.to_f64()
+    l0 = t36 + l1
+    l3 = l0 - l1
+    l1 = (t36 - l3) + (l1 - (l0 - l3))
+    if l16 == 1024i64 && (l0 + l1) >= 0.0 {
+        return inf
     }
-    let mut neg = false
-    if x < 0.0 {
-        if !is_int(y) {
-            return (x - x) / (x - x)
-        }
-        neg = is_odd(y)
-    }
-    let ax = x.abs()
-    // small integer powers exactly by squaring
-    if is_int(y) && y.abs() <= 64.0 {
-        let mut n = y.abs().to_i32()
-        let mut b = ax
-        let mut r = 1.0
-        while n > 0 {
-            if (n & 1) == 1 {
-                r = r * b
-            }
-            b = b * b
-            n = n >> 1
-        }
-        if y < 0.0 {
-            r = 1.0 / r
-        }
-        if neg {
-            return -r
-        }
-        return r
-    }
-    // log in two parts for a more exact product
-    let l = ln(ax)
-    let yl = y * l
-    let r = exp(yl)
-    if neg {
-        return -r
-    }
-    r
+    l3 = l0 * 0.6931471805599453
+    let t38 = (l0 * 2.3190468138462996e-17) + (l1 * 0.6931471805599453)
+    let t39 = l0
+    l0 = hi27(l0)
+    l1 = t39 - l0
+    l6 = t38 + ((l1 * 1.299650687069942e-8) + ((l1 * 0.6931471675634384) + ((l0 * 1.299650687069942e-8) + ((l0 * 0.6931471675634384) - l3))))
+    l0 = l3 + l6
+    l1 = l0 * l0
+    l7 = l1 * l1
+    l1 = ((l0 + 1.0) + (l1 * (((l0 * 0.16666666666666666) + 0.5) + (l1 * ((l0 * 0.008333333333333333) + 0.041666666666666664))))) + (l7 * ((l1 * (((l0 * 0.0001984126984126984) + 0.001388888888888889) + (l1 * ((l0 * 0.0000027557319223985893) + 0.0000248015873015873)))) + ((l1 * l7) * (((l0 * 2.505210838544172e-8) + 2.755731922398589e-7) + (l1 * ((l0 * 1.6059043836821616e-10) + 2.08767569878681e-9))))))
+    let t40 = l1
+    l1 = l0 - l3
+    let t42 = l16
+    l16 = if l16 < -1022i64 { -1022i64 } else if l16 == 1024i64 { 1023i64 } else { l16 }
+    ((t40 + (t40 * ((l6 - l1) + (l3 - (l0 - l1))))) * std.f64.from_bits((((t42 - l16) << 52i64) + 4607182418800017408i64).to_u64())) * std.f64.from_bits(((l16 << 52i64) + 4607182418800017408i64).to_u64())
 }
 
 
@@ -626,7 +717,14 @@ fn sinf(x0: f32) -> f32 {
         }
         return -kcosf(z)
     }
-    sin(x.to_f64()).to_f32()
+    if (x.to_bits() & 0x7fffffffu32) >= 0x7f800000u32 {
+        return x - x
+    }
+    let mut q: u32 = 0u32
+    let f = reducef_large(x.to_bits(), mut q)
+    let z = f * f
+    let v = if q == 0u32 { ksinf(f, z) } else if q == 1u32 { kcosf(z) } else if q == 2u32 { -ksinf(f, z) } else { -kcosf(z) }
+    if x < 0.0 { -v } else { v }
 }
 
 fn cosf(x0: f32) -> f32 {
@@ -647,7 +745,75 @@ fn cosf(x0: f32) -> f32 {
         }
         return ksinf(r, z)
     }
-    cos(x.to_f64()).to_f32()
+    if (x.to_bits() & 0x7fffffffu32) >= 0x7f800000u32 {
+        return x - x
+    }
+    let mut q: u32 = 0u32
+    let f = reducef_large(x.to_bits(), mut q)
+    let z = f * f
+    if q == 0u32 { kcosf(z) } else if q == 1u32 { -ksinf(f, z) } else if q == 2u32 { -kcosf(z) } else { ksinf(f, z) }
+}
+
+/// The radians of a quarter-turn fraction held in 64 fixed-point bits (top bit set).
+fn quarter_f32(t: u64) -> f32 {
+    let a = (t >> 52u64).to_f32()
+    let b = ((t >> 40u64) & 4095u64).to_f32()
+    let c = ((t >> 28u64) & 4095u64).to_f32()
+    let d = ((t >> 16u64) & 4095u64).to_f32()
+    a * 0.0003834962844848633 + ((b * 9.362702257931232e-8 + a * -1.0873009159695357e-9) + (((c * 2.2858159809402423e-11 + a * -2.1255219806448622e-13) + (d * 5.5806054222173884e-15 + b * -2.6545432518787493e-13)) + ((a * 1.519238294195313e-17 + b * -5.1892626480587456e-17) + c * -6.480818486032103e-17)))
+}
+
+/// 64 bits of the product starting `s` bits up; words past what the exponent needs read as zero.
+@overflow(wrap)
+fn pio2_window(w: [u32; 7], s: u32, ax: u32, base: u32) -> u64 {
+    if ax < base {
+        return 0u64
+    }
+    let k = s >> 5u32
+    let sh = s & 31u32
+    let a = w[k]
+    let b: u64 = if ax >= base + 0x10000000u32 { w[k + 1u32].to_u64() } else { 0u64 }
+    let c: u64 = if ax >= base + 0x20000000u32 { w[k + 2u32].to_u64() } else { 0u64 }
+    if sh == 0u32 {
+        return a.to_u64() | (b << 32u64)
+    }
+    (a >> sh).to_u64() | (b << (32u32 - sh).to_u64()) | (c << (64u32 - sh).to_u64())
+}
+
+/// Payne-Hanek reduction of a large finite f32 by pi/2 (|x| >= 10000): the remainder in radians
+/// and, in `q`, the quadrant. The sign of x is ignored.
+@overflow(wrap)
+fn reducef_large(ix: u32, mut q: u32) -> f32 {
+    let m = ((ix & 0x7fffffu32) | 0x800000u32).to_u64()
+    let lo = 0xffffffffu64
+    let mut p = m * 1011060801u64
+    let w0 = (p & lo).to_u32()
+    p = m * 3680671129u64 + (p >> 32u64)
+    let w1 = (p & lo).to_u32()
+    p = m * 4113882560u64 + (p >> 32u64)
+    let w2 = (p & lo).to_u32()
+    p = m * 4230436817u64 + (p >> 32u64)
+    let w3 = (p & lo).to_u32()
+    p = m * 1313084713u64 + (p >> 32u64)
+    let w4 = (p & lo).to_u32()
+    p = m * 2734261102u64 + (p >> 32u64)
+    let w: [u32; 7] = [w0, w1, w2, w3, w4, (p & lo).to_u32(), (p >> 32u64).to_u32()]
+    let ax = ix & 0x7fffffffu32
+    let e = ax >> 23u32
+    let r = pio2_window(w, 278u32 - e, ax, 0x1b800000u32)
+    let qq = (pio2_window(w, 342u32 - e, ax, 0x3b800000u32) & lo).to_u32()
+    if (r >> 63u64) != 0u64 {
+        q = (qq + 1u32) & 3u32
+        let t = 0u64 - r
+        let lz = t.leading_zeros()
+        return quarter_f32(t << lz.to_u64()) * std.f32.from_bits((lz << 23u32) ^ 0xbf800000u32)
+    }
+    q = qq & 3u32
+    if r == 0u64 {
+        return 0.0
+    }
+    let lz = r.leading_zeros()
+    quarter_f32(r << lz.to_u64()) * std.f32.from_bits((lz << 23u32) ^ 0x3f800000u32)
 }
 
 fn expf(x: f32) -> f32 {
