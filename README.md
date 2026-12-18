@@ -41,7 +41,7 @@ Environment:
 | Project | How | Status |
 |---|---|---|
 | thermite (`thermite/blood`) | `blood test` | all 219 tests pass |
-| psychoscript (`psychoscript/blood`) | `blood test` | see below |
+| psychoscript (`psychoscript/blood`) | `blood test` | 213 of 214 tests pass. `sync_dev #406` passes but takes about 47 minutes: it compiles a JS module with 65,535 locals and its duplicate-name check is quadratic. `ps.run_direct runs process.exec in true parallel` fails its 380 ms wall-clock bound, because fork workers share one interpreter lock and each spends about 200 ms building a JS runtime |
 | bpack | `blood test`; `blood build assembly.main -o bpack` | 6/6 tests; builds and runs real images |
 | casket | `blood test` | passes |
 | thorn | `recipes/thorn.sh` builds `bin/thorn`; `tests/all.sh` | offline suite passes except the three tests that need clang and the maintainer's static native libraries (library, upgrade, cache-trust) |
