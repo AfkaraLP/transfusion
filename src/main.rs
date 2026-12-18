@@ -7,6 +7,7 @@ mod interp;
 mod ir;
 mod json;
 mod lexer;
+mod net;
 mod methods;
 mod parser;
 mod prelude;

@@ -1,0 +1,4 @@
+/// `xml`: a streaming XML scanner and entity decoding.
+Package {
+    name: "xml"
+}

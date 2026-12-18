@@ -641,7 +641,17 @@ pub fn natives() -> Vec<(&'static str, NativeFn)> {
     // system
     crate::sys::register(&mut v);
     crate::simd::register(&mut v);
+    crate::net::register(&mut v);
     nat!(v, "cli.parse_as", |it, a, t| cli_parse_as(it, a, t));
+    nat!(v, "zip.inflate_raw", |it, a, t| {
+        let mut out = vec![];
+        match crate::codec::inflate(&bs(a, 0)?, &mut out, u(a, 1)?) {
+            Ok(_) if out.len() as u64 <= u(a, 1)? => Ok(Value::bytes(out)),
+            Ok(_) => fail(it.mk_variant("zip.Error", "SizeMismatch", vec![])),
+            Err("Truncated") => fail(it.mk_variant("zip.Error", "Truncated", vec![])),
+            Err(_) => fail(it.mk_variant("zip.Error", "Corrupt", vec![])),
+        }
+    });
     nat!(v, "tls.hmac", |it, a, t| {
         let alg = match it.variant_name(arg(a, 0)) {
             Some("Sha384") => 384,

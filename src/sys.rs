@@ -257,7 +257,7 @@ fn path_file_name(p: &str) -> Option<String> {
     }
 }
 
-fn mono_ns() -> u64 {
+pub fn mono_ns() -> u64 {
     unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
         libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
@@ -1926,6 +1926,9 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
             }
         }
     };
+    if kind == "channel" && std::env::var_os("BLOOD_TRACE_CHAN").is_some() {
+        eprintln!("[{:?}] chan {:p} {} (in {})", std::thread::current().id(), Rc::as_ptr(&cell), name, it.stack.last().map(|f| it.prog.fns[*f as usize].name.clone()).unwrap_or_default());
+    }
     match (kind, name) {
         ("task", "join") | ("task", "join_ok") => {
             let r = task_join(it, recv)?;
@@ -1951,7 +1954,11 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
             crate::gil::notify();
             Ok(Value::Enum(Rc::new(EnumObj { ty: RESULT_ID, var: 0, fields: vec![Value::Unit] })))
         }
-        ("channel", "recv") => loop {
+        ("channel", "recv") => {
+          let since = std::time::Instant::now();
+          let mut told = false;
+          loop {
+            it.trace_wait("channel recv", since, &mut told);
             let r = if let NativeObj::Channel(q, closed) = &mut *cell.borrow_mut() { (q.pop_front(), *closed) } else { (None, true) };
             match r {
                 (Some(v), _) => return Ok(v),
@@ -1961,7 +1968,8 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
                     return fail(e);
                 }
             }
-        },
+          }
+        }
         ("channel", "try_recv") => {
             let r = if let NativeObj::Channel(q, _) = &mut *cell.borrow_mut() { q.pop_front() } else { None };
             match r {

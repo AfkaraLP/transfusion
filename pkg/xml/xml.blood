@@ -1,0 +1,229 @@
+namespace xml;
+
+/// Why the input is not well-formed XML, and where.
+struct xml.Error { at: u64, why: str }
+
+copy enum xml.Kind { Text, StartTag, EndTag, EmptyTag, Pi, Comment, CData, Doctype }
+
+/// One token: byte offsets into the pushed text. Text is raw, with its entity references intact.
+copy struct xml.Token {
+    kind: xml.Kind,
+    start: u64,
+    end: u64,
+    name_start: u64 = 0,
+    name_end: u64 = 0,
+    attr_count: u64 = 0,
+}
+
+enum xml.Step {
+    Token(xml.Token),
+    NeedMore,
+    Eof,
+}
+
+copy struct xml.Options {
+    max_attributes: u64 = 256,
+    max_depth: u64 = 1024,
+}
+
+struct xml.Scanner {
+    opts: xml.Options,
+    buf: Vec<u8> = [],
+    pos: u64 = 0,
+    done: bool = false,
+}
+
+fn xml.Scanner.new() -> xml.Scanner { xml.Scanner { opts: xml.Options {} } }
+fn xml.Scanner.with_options(opts: xml.Options) -> xml.Scanner { xml.Scanner { opts } }
+fn xml.Scanner.push(mut s: xml.Scanner, text: str) { s.buf.push_bytes(text) }
+fn xml.Scanner.finish(mut s: xml.Scanner) { s.done = true }
+
+priv fn xml_is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+priv fn xml_is_name(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-' || c == '.' || c >= 128u8
+}
+
+/// Where `pat` next starts at or after `from`.
+priv fn xml_find(b: [u8], from: u64, pat: str) -> Option<u64> {
+    let p: [u8] = pat.as_bytes()
+    let i: u64 = from
+    while i + p.len <= b.len {
+        let k: u64 = 0
+        while k < p.len && b[i + k] == p[k] { k += 1 }
+        if k == p.len { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn xml.Scanner.next(mut s: xml.Scanner) -> xml.Step fails { xml.Error } {
+    let b: [u8] = s.buf.view_of()
+    let n: u64 = b.len
+    let at: u64 = s.pos
+    if at >= n {
+        if s.done { return .Eof }
+        return .NeedMore
+    }
+    if b[at] != '<' {
+        let end: u64 = at
+        while end < n && b[end] != '<' { end += 1 }
+        if end == n && !s.done { return .NeedMore }
+        s.pos = end
+        return .Token(xml.Token { kind: .Text, start: at, end })
+    }
+    // markup
+    if at + 1 >= n {
+        if s.done { fail xml.Error { at, why: "unexpected end of input" } }
+        return .NeedMore
+    }
+    let c: u8 = b[at + 1]
+    if c == '?' {
+        let close = xml_find(b, at + 2, "?>") ?? { if s.done { fail xml.Error { at, why: "unterminated processing instruction" } }; return .NeedMore }
+        let ns: u64 = at + 2
+        let ne: u64 = ns
+        while ne < close && xml_is_name(b[ne]) { ne += 1 }
+        if ne == ns { fail xml.Error { at, why: "processing instruction without a target" } }
+        s.pos = close + 2
+        return .Token(xml.Token { kind: .Pi, start: at, end: close + 2, name_start: ns, name_end: ne })
+    }
+    if c == '!' {
+        if at + 4 <= n && b[at + 2] == '-' && b[at + 3] == '-' {
+            let close = xml_find(b, at + 4, "-->") ?? { if s.done { fail xml.Error { at, why: "unterminated comment" } }; return .NeedMore }
+            s.pos = close + 3
+            return .Token(xml.Token { kind: .Comment, start: at + 4, end: close })
+        }
+        if xml_find(b, at, "<![CDATA[") is .Some(p) && p == at {
+            let close = xml_find(b, at + 9, "]]>") ?? { if s.done { fail xml.Error { at, why: "unterminated CDATA section" } }; return .NeedMore }
+            s.pos = close + 3
+            return .Token(xml.Token { kind: .CData, start: at + 9, end: close })
+        }
+        let close = xml_find(b, at + 2, ">") ?? { if s.done { fail xml.Error { at, why: "unterminated declaration" } }; return .NeedMore }
+        s.pos = close + 1
+        return .Token(xml.Token { kind: .Doctype, start: at, end: close + 1 })
+    }
+    let close = xml_find(b, at + 1, ">") ?? { if s.done { fail xml.Error { at, why: "unterminated tag" } }; return .NeedMore }
+    if c == '/' {
+        let ns: u64 = at + 2
+        let ne: u64 = ns
+        while ne < close && xml_is_name(b[ne]) { ne += 1 }
+        if ne == ns { fail xml.Error { at, why: "end tag without a name" } }
+        let k: u64 = ne
+        while k < close && xml_is_space(b[k]) { k += 1 }
+        if k != close { fail xml.Error { at, why: "malformed end tag" } }
+        s.pos = close + 1
+        return .Token(xml.Token { kind: .EndTag, start: at, end: close + 1, name_start: ns, name_end: ne })
+    }
+    let ns: u64 = at + 1
+    let ne: u64 = ns
+    while ne < close && xml_is_name(b[ne]) { ne += 1 }
+    if ne == ns { fail xml.Error { at, why: "tag without a name" } }
+    // attributes; a '>' inside a quoted value does not end the tag
+    let i: u64 = ne
+    let attrs: u64 = 0
+    let empty = false
+    loop {
+        while i < n && xml_is_space(b[i]) { i += 1 }
+        if i >= n {
+            if s.done { fail xml.Error { at, why: "unterminated tag" } }
+            return .NeedMore
+        }
+        if b[i] == '>' { break }
+        if b[i] == '/' {
+            if i + 1 < n && b[i + 1] == '>' { empty = true; i += 1; break }
+            fail xml.Error { at: i, why: "malformed tag" }
+        }
+        let an: u64 = i
+        while i < n && xml_is_name(b[i]) { i += 1 }
+        if i == an { fail xml.Error { at: i, why: "malformed attribute" } }
+        while i < n && xml_is_space(b[i]) { i += 1 }
+        if i >= n || b[i] != '=' { fail xml.Error { at: i, why: "attribute without a value" } }
+        i += 1
+        while i < n && xml_is_space(b[i]) { i += 1 }
+        if i >= n || !(b[i] == '"' || b[i] == '\'') { fail xml.Error { at: i, why: "unquoted attribute value" } }
+        let q: u8 = b[i]
+        i += 1
+        while i < n && b[i] != q {
+            if b[i] == '<' { fail xml.Error { at: i, why: "'<' in an attribute value" } }
+            i += 1
+        }
+        if i >= n {
+            if s.done { fail xml.Error { at, why: "unterminated attribute value" } }
+            return .NeedMore
+        }
+        i += 1
+        attrs += 1
+        if attrs > s.opts.max_attributes { fail xml.Error { at, why: "too many attributes" } }
+    }
+    s.pos = i + 1
+    let kind: xml.Kind = if empty { xml.Kind.EmptyTag } else { xml.Kind.StartTag }
+    .Token(xml.Token { kind, start: at, end: i + 1, name_start: ns, name_end: ne, attr_count: attrs })
+}
+
+priv fn xml_push_char(mut out: Vec<u8>, c: u64) {
+    if c < 128 {
+        out.push(c.to_u8())
+    } else if c < 2048 {
+        out.push((192 | (c >> 6)).to_u8())
+        out.push((128 | (c & 63)).to_u8())
+    } else if c < 65536 {
+        out.push((224 | (c >> 12)).to_u8())
+        out.push((128 | ((c >> 6) & 63)).to_u8())
+        out.push((128 | (c & 63)).to_u8())
+    } else {
+        out.push((240 | (c >> 18)).to_u8())
+        out.push((128 | ((c >> 12) & 63)).to_u8())
+        out.push((128 | ((c >> 6) & 63)).to_u8())
+        out.push((128 | (c & 63)).to_u8())
+    }
+}
+
+priv fn xml_entity(name: [u8]) -> Option<u64> {
+    if name.eq("amp") { return .Some(38) }
+    if name.eq("lt") { return .Some(60) }
+    if name.eq("gt") { return .Some(62) }
+    if name.eq("quot") { return .Some(34) }
+    if name.eq("apos") { return .Some(39) }
+    if name.len >= 2 && name[0] == '#' {
+        let v: u64 = 0
+        let hex = name[1] == 'x' || name[1] == 'X'
+        let i: u64 = if hex { 2 } else { 1 }
+        if i >= name.len { return .None }
+        while i < name.len {
+            let c: u8 = name[i]
+            let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+                else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+                else if hex && c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+                else { return .None }
+            v = v * (if hex { 16 } else { 10 }) + d
+            if v > 1114111 { return .None }
+            i += 1
+        }
+        if v == 0 || (v >= 55296 && v <= 57343) { return .None }
+        return .Some(v)
+    }
+    .None
+}
+
+/// Character data with its predefined and numeric entity references decoded. Unknown references stay as written.
+fn xml.decode(text: str) -> str {
+    let b: [u8] = text.as_bytes()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '&' {
+            let j: u64 = i + 1
+            while j < b.len && j - i <= 12 && b[j] != ';' && b[j] != '&' { j += 1 }
+            if j < b.len && b[j] == ';' {
+                if xml_entity(b[(i + 1)..j]) is .Some(c) {
+                    xml_push_char(mut out, c)
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

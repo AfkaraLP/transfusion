@@ -67,6 +67,11 @@ pub struct Interp {
     pub hot_next: u64,
     pub wrap: bool,
     pub scope_tasks: Vec<Vec<Value>>,
+    pub stack: Vec<u32>,
+}
+
+thread_local! {
+    static TRACE_CALLS: bool = std::env::var_os("BLOOD_TRACE_CALLS").is_some();
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +101,20 @@ impl Interp {
             hot_next: 1,
             wrap: false,
             scope_tasks: vec![],
+            stack: vec![],
+        }
+    }
+
+    /// The Blood functions being run, innermost last.
+    pub fn stack_text(&self) -> String {
+        self.stack.iter().rev().take(25).map(|f| format!("  at {}", self.prog.fns[*f as usize].name)).collect::<Vec<_>>().join("\n")
+    }
+
+    /// For BLOOD_TRACE_WAIT: report a wait that has gone on too long, once.
+    pub fn trace_wait(&self, what: &str, since: std::time::Instant, told: &mut bool) {
+        if !*told && since.elapsed().as_secs() >= 5 && std::env::var_os("BLOOD_TRACE_WAIT").is_some() {
+            *told = true;
+            eprintln!("[{:?}] blocked in {} for 5s\n{}", std::thread::current().id(), what, self.stack_text());
         }
     }
 
@@ -116,6 +135,7 @@ impl Interp {
             hot_next: self.hot_next,
             wrap: self.wrap,
             scope_tasks: vec![],
+            stack: self.stack.clone(),
         }
     }
 
@@ -143,6 +163,7 @@ impl Interp {
                 }
                 Ok(Err(Ctrl::Trap(m))) => {
                     let _ = std::io::Write::flush(&mut std::io::stdout());
+                    eprintln!("blood: trap in task: {}", m);
                     Err(Value::string(format!("\u{0}TRAP:{}", m)))
                 }
                 Ok(Err(_)) => Err(Value::string("\u{0}TRAP:loop control escaped a task".to_string())),
@@ -215,7 +236,10 @@ impl Interp {
 
     /// Wait until a task has finished.
     pub fn await_task(&mut self, cell: &Rc<RefCell<NativeObj>>) {
+        let since = std::time::Instant::now();
+        let mut told = false;
         loop {
+            self.trace_wait("join", since, &mut told);
             if !matches!(&*cell.borrow(), NativeObj::Other(k, _) if k == "running") {
                 return;
             }
@@ -306,6 +330,10 @@ impl Interp {
             return trap("stack overflow");
         }
         self.frames.push(frame);
+        self.stack.push(fid);
+        if TRACE_CALLS.with(|t| *t) {
+            eprintln!("[{:?}] {}> {}", std::thread::current().id(), self.stack.len(), cf.name);
+        }
         let saved = self.cur;
         let saved_wrap = std::mem::replace(&mut self.wrap, cf.wrap);
         self.cur = self.frames.len() - 1;
@@ -333,6 +361,7 @@ impl Interp {
         self.cur = saved;
         self.wrap = saved_wrap;
         let frame = self.frames.pop().unwrap();
+        self.stack.pop();
         self.depth -= 1;
         if let Err(Ctrl::Trap(m)) = &mut res {
             if m.matches("\n  in ").count() < 10 && m != "BYTES_INDEX" && m != "PSEUDO_FIELD" {
@@ -648,10 +677,30 @@ impl Interp {
         // Evaluate args first (they may read the receiver), then take the receiver.
         let mut vals = self.eval_args(args)?;
         let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
-        let target = {
+        let (target, shared) = {
             let rv = self.peek_place(recv)?;
-            self.method_target(&rv, m)
+            // a handle to shared state (channel, task, flag) is used in place: taking it out for the
+            // call would hide it from other tasks while the call blocks
+            let shared = matches!(rv, Value::Native(_));
+            (self.method_target(&rv, m), if shared { Some(rv) } else { None })
         };
+        if let (Some(mut rv), MethodTarget::Builtin) = (shared.clone(), target) {
+            let r = crate::methods::call_method(self, &mut rv, m, &mut vals, line);
+            if has_mut {
+                self.write_back(args, &vals, None)?;
+            }
+            return r;
+        }
+        if let (Some(rv), MethodTarget::Native(nid)) = (shared, target) {
+            let mut all = Vec::with_capacity(vals.len() + 1);
+            all.push(rv);
+            all.extend(vals);
+            let r = crate::stdlib::call_native(self, nid, &mut all, &[]);
+            if has_mut {
+                self.write_back(args, &all[1..], None)?;
+            }
+            return r;
+        }
         match target {
             MethodTarget::Fn(fid) => {
                 let cf = self.compiled(fid)?;

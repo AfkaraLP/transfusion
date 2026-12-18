@@ -155,7 +155,7 @@ pub enum json.Value {
 pub struct json.ObjectBuilder { keys: Vec<str> = [], values: Vec<json.Value> = [] }
 pub copy enum compress.gzip.GzipError { BadMagic, ChecksumMismatch, Corrupt, OutputTooLarge, Truncated }
 pub struct compress.gzip.GzipOptions { max_out: u64 = 18446744073709551615 }
-pub struct compress.gzip.GzipDecoder { max_out: u64 = 18446744073709551615, pending: Vec<u8> = [], members: u64 = 0, out_total: u64 = 0 }
+pub struct compress.gzip.GzipDecoder { max_out: u64 = 18446744073709551615, pending: Vec<u8> = [], members: u64 = 0, out_total: u64 = 0, emitted: u64 = 0 }
 pub copy enum enc.Base64 { Standard, StandardNoPad, UrlSafe, UrlSafeNoPad }
 pub copy enum crypto.Verify { Valid, Invalid }
 pub struct crypto.Sha256 { data: Vec<u8> = [] }

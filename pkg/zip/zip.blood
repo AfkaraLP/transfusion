@@ -1,0 +1,191 @@
+namespace zip;
+
+copy enum zip.Method { Stored, Deflated }
+
+enum zip.Error {
+    TooManyEntries { max: u64 },
+    ArchiveTooLarge { max: u64 },
+    EntryTooLarge { max: u64 },
+    AggregateTooLarge { max: u64 },
+    InflatedTooLarge { max: u64 },
+    InvalidName { name: str },
+    Unsupported { what: str },
+    SizeMismatch,
+    Truncated,
+    DuplicateEntry,
+    CrcMismatch,
+    NoEndOfDirectory,
+    BadSignature,
+    Corrupt,
+}
+
+struct zip.Entry {
+    path: str,
+    unix_mode: u16 = 0u16,
+    method: zip.Method = zip.Method.Stored,
+    crc32: u32 = 0u32,
+    uncompressed_size: u64 = 0,
+    raw_compressed: Vec<u8> = [],
+}
+
+copy struct zip.Options {
+    max_entries: u64 = 65535,
+    max_archive_bytes: u64 = 4294967295,
+    max_entry_bytes: u64 = 1073741824,
+    max_inflate_bytes: u64 = 1073741824,
+    max_inflated_bytes: u64 = 1073741824,
+}
+
+struct zip.Archive {
+    items: Vec<zip.Entry> = [],
+}
+
+fn zip.Archive.new() -> zip.Archive { zip.Archive { items: [] } }
+
+fn zip.Archive.find(a: zip.Archive, path: str) -> Option<u64> {
+    for i in 0..a.items.len() {
+        if a.items[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+fn zip.Archive.put_entry(mut a: zip.Archive, move e: zip.Entry) fails { zip.Error } {
+    if a.items.len() >= 65535 { fail zip.Error.TooManyEntries { max: 65535 } }
+    if e.path.len > 65535 || e.path == "" { fail zip.Error.InvalidName { name: e.path.clone() } }
+    if a.find(e.path).is_some() { fail zip.Error.DuplicateEntry }
+    a.items.push(move e)
+}
+
+fn zip.Archive.entries(a: zip.Archive) -> [zip.Entry] { a.items.view_of() }
+
+priv fn zip_u16(mut b: Vec<u8>, v: u64) {
+    b.push((v & 255).to_u8())
+    b.push(((v >> 8) & 255).to_u8())
+}
+
+priv fn zip_u32(mut b: Vec<u8>, v: u64) {
+    zip_u16(mut b, v & 65535)
+    zip_u16(mut b, (v >> 16) & 65535)
+}
+
+priv fn zip_shared(mut b: Vec<u8>, e: zip.Entry) {
+    zip_u16(mut b, 20)
+    zip_u16(mut b, 2048)
+    zip_u16(mut b, if e.method is .Deflated { 8 } else { 0 })
+    zip_u16(mut b, 0)
+    zip_u16(mut b, 33)
+    zip_u32(mut b, e.crc32.to_u64())
+    zip_u32(mut b, e.raw_compressed.len())
+    zip_u32(mut b, e.uncompressed_size)
+    zip_u16(mut b, e.path.len)
+    zip_u16(mut b, 0)
+}
+
+fn zip.Archive.to_bytes(a: zip.Archive) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let dir: Vec<u8> = []
+    for e in a.items {
+        let offset = out.len()
+        zip_u32(mut out, 67324752)
+        zip_shared(mut out, e)
+        out.push_bytes(e.path)
+        out.push_bytes(e.raw_compressed)
+        zip_u32(mut dir, 33639248)
+        zip_u16(mut dir, if e.unix_mode != 0u16 { 788 } else { 20 })
+        zip_shared(mut dir, e)
+        zip_u16(mut dir, 0)
+        zip_u16(mut dir, 0)
+        zip_u16(mut dir, 0)
+        zip_u32(mut dir, e.unix_mode.to_u64() << 16)
+        zip_u32(mut dir, offset)
+        dir.push_bytes(e.path)
+    }
+    let dir_off = out.len()
+    out.push_bytes(dir)
+    zip_u32(mut out, 101010256)
+    zip_u32(mut out, 0)
+    zip_u16(mut out, a.items.len())
+    zip_u16(mut out, a.items.len())
+    zip_u32(mut out, dir.len())
+    zip_u32(mut out, dir_off)
+    zip_u16(mut out, 0)
+    out
+}
+
+priv fn zip_r16(d: [u8], at: u64) -> u64 { d[at].to_u64() | (d[at + 1].to_u64() << 8) }
+priv fn zip_r32(d: [u8], at: u64) -> u64 { zip_r16(d, at) | (zip_r16(d, at + 2) << 16) }
+
+fn zip.Archive.from_bytes_with(data: [u8], opts: zip.Options) -> zip.Archive fails { zip.Error } {
+    if data.len > opts.max_archive_bytes { fail zip.Error.ArchiveTooLarge { max: opts.max_archive_bytes } }
+    if data.len < 22 { fail zip.Error.NoEndOfDirectory }
+    let scan: u64 = data.len - 22
+    let found = false
+    loop {
+        if zip_r32(data, scan) == 101010256 { found = true; break }
+        if scan == 0 || data.len - scan > 65557 { break }
+        scan -= 1
+    }
+    if !found { fail zip.Error.NoEndOfDirectory }
+    let count = zip_r16(data, scan + 10)
+    if count > opts.max_entries { fail zip.Error.TooManyEntries { max: opts.max_entries } }
+    let at = zip_r32(data, scan + 16)
+    let a = zip.Archive.new()
+    let total: u64 = 0
+    for _ in 0..count {
+        if at + 46 > data.len { fail zip.Error.Truncated }
+        if zip_r32(data, at) != 33639248 { fail zip.Error.BadSignature }
+        let made_by = zip_r16(data, at + 4)
+        let flags = zip_r16(data, at + 8)
+        let method = zip_r16(data, at + 10)
+        let crc = zip_r32(data, at + 16)
+        let csize = zip_r32(data, at + 20)
+        let usize = zip_r32(data, at + 24)
+        let nlen = zip_r16(data, at + 28)
+        let elen = zip_r16(data, at + 30)
+        let clen = zip_r16(data, at + 32)
+        let local = zip_r32(data, at + 42)
+        let rec_end = at + 46 + nlen + elen + clen
+        if rec_end > data.len { fail zip.Error.Truncated }
+        let path: str = std.text.from_utf8_lossy(data[(at + 46)..(at + 46 + nlen)])
+        let mode: u16 = if (made_by >> 8) == 3 { zip_r16(data, at + 40).to_u16() } else { 0u16 }
+        at = rec_end
+        if (flags & 1) != 0 { fail zip.Error.Unsupported { what: "encryption" } }
+        if !(method == 0 || method == 8) { fail zip.Error.Unsupported { what: "compression method $method" } }
+        if usize > opts.max_entry_bytes { fail zip.Error.EntryTooLarge { max: opts.max_entry_bytes } }
+        total += usize
+        if total > opts.max_inflated_bytes { fail zip.Error.AggregateTooLarge { max: opts.max_inflated_bytes } }
+        if local + 30 > data.len { fail zip.Error.Truncated }
+        if zip_r32(data, local) != 67324752 { fail zip.Error.BadSignature }
+        let start = local + 30 + zip_r16(data, local + 26) + zip_r16(data, local + 28)
+        if start + csize > data.len { fail zip.Error.Truncated }
+        if method == 0 && csize != usize { fail zip.Error.SizeMismatch }
+        if a.find(path).is_some() { fail zip.Error.DuplicateEntry }
+        a.items.push(zip.Entry {
+            path,
+            unix_mode: mode,
+            method: if method == 8 { zip.Method.Deflated } else { zip.Method.Stored },
+            crc32: crc.to_u32(),
+            uncompressed_size: usize,
+            raw_compressed: data[start..(start + csize)].to_vec(),
+        })
+    }
+    a
+}
+
+fn zip.Archive.from_bytes(data: [u8]) -> zip.Archive fails { zip.Error } {
+    zip.Archive.from_bytes_with(data, zip.Options {})?
+}
+
+/// The contents of entry `i`, inflated and checked against its CRC.
+fn zip.Archive.bytes_at(a: zip.Archive, i: u64, opts: zip.Options) -> Vec<u8> fails { zip.Error } {
+    let e = a.items[i]
+    let out: Vec<u8> = if e.method is .Deflated {
+        if e.uncompressed_size > opts.max_inflate_bytes { fail zip.Error.InflatedTooLarge { max: opts.max_inflate_bytes } }
+        zip.inflate_raw(e.raw_compressed, e.uncompressed_size)?
+    } else {
+        e.raw_compressed.clone()
+    }
+    if out.len() != e.uncompressed_size { fail zip.Error.SizeMismatch }
+    if std.hash.crc32(out) != e.crc32 { fail zip.Error.CrcMismatch }
+    out
+}

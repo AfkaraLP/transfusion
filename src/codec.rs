@@ -294,6 +294,8 @@ pub fn inflate(d: &[u8], out: &mut Vec<u8>, max: u64) -> Result<usize, &'static 
                 }
                 b.pos += 4;
                 if b.pos + len > d.len() {
+                    // a decoder hands out what it has of a stored block
+                    out.extend_from_slice(&d[b.pos..]);
                     return Err("Truncated");
                 }
                 out.extend_from_slice(&d[b.pos..b.pos + len]);
@@ -480,6 +482,8 @@ pub fn gz_push(it: &mut Interp, a: &mut Vec<Value>, finish: bool) -> R<Value> {
     }
     let mut members = it.sfield(&a[0], "members").as_int().unwrap_or(0) as u64;
     let mut total = it.sfield(&a[0], "out_total").as_int().unwrap_or(0) as u64;
+    // bytes of the current (unfinished) member already handed out
+    let mut emitted = it.sfield(&a[0], "emitted").as_int().unwrap_or(0) as usize;
     // decode as many complete members as possible
     let mut err: Option<&'static str> = None;
     loop {
@@ -487,18 +491,27 @@ pub fn gz_push(it: &mut Interp, a: &mut Vec<Value>, finish: bool) -> R<Value> {
             break;
         }
         let mut out = vec![];
-        match gunzip_member(&pending, &mut out, max.saturating_sub(total)) {
+        match gunzip_member(&pending, &mut out, (max.saturating_sub(total)).saturating_add(emitted as u64)) {
             Ok(n) => {
                 pending.drain(..n);
                 members += 1;
-                total += out.len() as u64;
+                let fresh = &out[emitted.min(out.len())..];
+                total += fresh.len() as u64;
                 if total > max {
                     err = Some("OutputTooLarge");
                     break;
                 }
-                crate::methods::push_bytes(&mut a[out_idx], &out);
+                crate::methods::push_bytes(&mut a[out_idx], fresh);
+                emitted = 0;
             }
             Err("Truncated") => {
+                // hand out what the member has decoded so far
+                if out.len() > emitted {
+                    let fresh = &out[emitted..];
+                    total += fresh.len() as u64;
+                    crate::methods::push_bytes(&mut a[out_idx], fresh);
+                    emitted = out.len();
+                }
                 if finish {
                     err = Some("Truncated");
                 }
@@ -521,6 +534,7 @@ pub fn gz_push(it: &mut Interp, a: &mut Vec<Value>, finish: bool) -> R<Value> {
         o.fields[sd.field_idx[&intern("pending")]] = Value::bytes(pending);
         o.fields[sd.field_idx[&intern("members")]] = Value::u64(members);
         o.fields[sd.field_idx[&intern("out_total")]] = Value::u64(total);
+        o.fields[sd.field_idx[&intern("emitted")]] = Value::u64(emitted as u64);
     }
     match err {
         Some(e) => {

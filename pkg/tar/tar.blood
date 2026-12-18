@@ -1,0 +1,336 @@
+namespace tar;
+
+const tar.BLOCK_SIZE: u64 = 512
+
+/// What an archive got wrong, and where.
+struct tar.Error { at: u64, why: str }
+
+copy enum tar.Kind { Regular, Directory, Symlink, Hardlink }
+
+copy enum tar.Layout { Ustar, Gnu, V7 }
+
+/// One member of an archive.
+struct tar.Header {
+    path: str,
+    link: str = "",
+    kind: tar.Kind = tar.Kind.Regular,
+    mode: u32 = 420u32,
+    uid: u64 = 0,
+    gid: u64 = 0,
+    size: u64 = 0,
+    mtime: u64 = 0,
+    kind_flag: u8 = '0',
+    layout: tar.Layout = tar.Layout.Ustar,
+}
+
+/// How strictly names and member types are checked.
+copy struct tar.Options { validate: bool = true }
+
+fn tar.Options.standard() -> tar.Options { tar.Options { validate: true } }
+fn tar.Options.raw() -> tar.Options { tar.Options { validate: false } }
+
+/// A regular file of `size` bytes.
+fn tar.Header.file(path: str, size: u64) -> tar.Header {
+    tar.Header { path: path.clone(), size }
+}
+
+/// One pax record of a body: `<len> <key>=<value>\n`, as offsets into the body.
+copy struct tar.PaxRecord { next: u64, key_start: u64, key_end: u64, val_start: u64, val_end: u64 }
+
+fn tar.pad_size(size: u64) -> u64 { (512 - size % 512) % 512 }
+
+fn tar.is_zero_block(block: [u8]) -> bool {
+    for i in 0..block.len {
+        if block[i] != 0 { return false }
+    }
+    true
+}
+
+fn tar.push_zero_bytes(mut out: Vec<u8>, n: u64) {
+    for _ in 0..n { out.push(0u8) }
+}
+
+/// Append `"<len> key=value\n"`, where the length counts itself.
+fn tar.push_pax_record(mut body: Vec<u8>, key: str, value: str) {
+    let rest: u64 = key.len + value.len + 3
+    let len: u64 = rest + "$rest".len
+    if "$len".len != "$rest".len { len = rest + "$len".len }
+    body.push_bytes("$len $key=$value\n")
+}
+
+fn tar.pax_record_at(body: [u8], at: u64, pos: u64) -> tar.PaxRecord fails { tar.Error } {
+    let i: u64 = pos
+    let len: u64 = 0
+    while i < body.len && body[i] >= '0' && body[i] <= '9' {
+        len = len * 10 + (body[i] - '0').to_u64()
+        i += 1
+    }
+    if i == pos || i >= body.len || body[i] != ' ' { fail tar.Error { at: at + pos, why: "malformed pax record" } }
+    let end: u64 = pos + len
+    if len == 0 || end > body.len || body[end - 1] != '\n' { fail tar.Error { at: at + pos, why: "malformed pax record" } }
+    let key_start: u64 = i + 1
+    let k: u64 = key_start
+    while k < end - 1 && body[k] != '=' { k += 1 }
+    if k >= end - 1 { fail tar.Error { at: at + pos, why: "malformed pax record" } }
+    tar.PaxRecord { next: end, key_start, key_end: k, val_start: k + 1, val_end: end - 1 }
+}
+
+/// A path inside the archive with `.` and empty components removed; fails for paths that leave it.
+fn tar.normalize_path(path: str, opts: tar.Options) -> str fails { tar.Error } {
+    if !opts.validate { return path.clone() }
+    if path.len == 0 || path.starts_with("/") { fail tar.Error { at: 0, why: "the path $path leaves the archive" } }
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." { fail tar.Error { at: 0, why: "the path $path leaves the archive" } }
+        parts.push(p.clone())
+    }
+    if parts.len() == 0 { fail tar.Error { at: 0, why: "empty path" } }
+    let out = std.text.join(parts, "/")
+    if path.ends_with("/") { "$out/" } else { out }
+}
+
+priv fn tar_put_text(mut h: Vec<u8>, at: u64, width: u64, text: [u8]) {
+    let i: u64 = 0
+    while i < width && i < text.len {
+        h[at + i] = text[i]
+        i += 1
+    }
+}
+
+priv fn tar_octal(v: u64, digits: u64) -> str {
+    let d: Vec<u8> = []
+    let x: u64 = v
+    while x > 0 {
+        d.push(('0' + (x % 8).to_u8()))
+        x = x / 8
+    }
+    while d.len() < digits { d.push('0') }
+    d.reverse()
+    std.text.from_utf8_lossy(d.view_of())
+}
+
+priv fn tar_put_octal(mut h: Vec<u8>, at: u64, width: u64, v: u64) {
+    tar_put_text(mut h, at, width, tar_octal(v, width - 1))
+}
+
+/// Append the 512-byte header of `h`, with a real checksum. Paths are written as given.
+fn tar.write_header_into(h: tar.Header, layout: tar.Layout, kind_flag: u8, mut out: Vec<u8>) {
+    let b: Vec<u8> = std.Vec.filled<u8>(512, 0u8)
+    let path: [u8] = h.path.as_bytes()
+    let name_from: u64 = 0
+    if path.len > 100 && layout is .Ustar {
+        // split at a slash so that the name fits 100 bytes and the prefix 155
+        let k: u64 = path.len - 1
+        let cut: u64 = 0
+        while k > 0 {
+            if path[k] == '/' && path.len - k - 1 <= 100 && k <= 155 { cut = k }
+            k -= 1
+        }
+        if cut > 0 {
+            tar_put_text(mut b, 345, 155, path[0..cut])
+            name_from = cut + 1
+        }
+    }
+    tar_put_text(mut b, 0, 100, path[name_from..path.len])
+    tar_put_octal(mut b, 100, 8, (h.mode & 4095u32).to_u64())
+    tar_put_octal(mut b, 108, 8, h.uid)
+    tar_put_octal(mut b, 116, 8, h.gid)
+    tar_put_octal(mut b, 124, 12, h.size)
+    tar_put_octal(mut b, 136, 12, h.mtime)
+    b[156] = kind_flag
+    tar_put_text(mut b, 157, 100, h.link.as_bytes())
+    match layout {
+        .Ustar => {
+            tar_put_text(mut b, 257, 6, "ustar\0")
+            tar_put_text(mut b, 263, 2, "00")
+        },
+        .Gnu => tar_put_text(mut b, 257, 8, "ustar  \0"),
+        .V7 => (),
+    }
+    for i in 148..156 { b[i] = ' ' }
+    let sum: u64 = 0
+    for i in 0..512 { sum += b[i].to_u64() }
+    tar_put_text(mut b, 148, 6, tar_octal(sum, 6))
+    b[154] = 0u8
+    b[155] = ' '
+    out.push_bytes(b)
+}
+
+priv fn tar_field_text(f: [u8]) -> str {
+    let end: u64 = 0
+    while end < f.len && f[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(f[0..end])
+}
+
+priv fn tar_field_num(f: [u8], at: u64) -> u64 fails { tar.Error } {
+    if f.len > 0 && (f[0] & 128u8) != 0 {
+        // base-256
+        let v: u64 = (f[0] & 127u8).to_u64()
+        for i in 1..f.len { v = (v << 8) | f[i].to_u64() }
+        return v
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < f.len && (f[i] == ' ' || f[i] == 0) { i += 1 }
+    let seen = false
+    while i < f.len && f[i] >= '0' && f[i] <= '7' {
+        v = v * 8 + (f[i] - '0').to_u64()
+        i += 1
+        seen = true
+    }
+    while i < f.len {
+        if f[i] != ' ' && f[i] != 0 { fail tar.Error { at, why: "an entry's size is not a number" } }
+        i += 1
+    }
+    let _ = seen
+    v
+}
+
+/// Decode one 512-byte header. Fails when the checksum or a number is wrong.
+fn tar.decode_raw_header(block: [u8], at: u64, opts: tar.Options) -> tar.Header fails { tar.Error } {
+    if block.len < 512 { fail tar.Error { at, why: "short header" } }
+    let want: u64 = tar_field_num(block[148..156], at)?
+    let sum: u64 = 0
+    let signed_sum: i64 = 0
+    for i in 0..512 {
+        let c: u8 = if i >= 148 && i < 156 { ' ' } else { block[i] }
+        sum += c.to_u64()
+        signed_sum += if c >= 128u8 { c.to_i64() - 256 } else { c.to_i64() }
+    }
+    if sum != want && signed_sum != want.to_i64() { fail tar.Error { at, why: "invalid tar header at byte $at" } }
+    let layout: tar.Layout = if block[257..263].eq("ustar\0") { tar.Layout.Ustar } else if block[257..265].eq("ustar  \0") { tar.Layout.Gnu } else { tar.Layout.V7 }
+    let name: str = tar_field_text(block[0..100])
+    let prefix: str = if layout is .Ustar { tar_field_text(block[345..500]) } else { "" }
+    let path: str = if prefix.len > 0 { "$prefix/$name" } else { name }
+    let flag: u8 = block[156]
+    let kind: tar.Kind = if flag == '5' { tar.Kind.Directory } else if flag == '2' { tar.Kind.Symlink } else if flag == '1' { tar.Kind.Hardlink } else { tar.Kind.Regular }
+    if opts.validate && !(flag == '0' || flag == 0u8 || flag == '5' || flag == '2' || flag == '1' || flag == '7' || flag == 'x' || flag == 'g' || flag == 'L' || flag == 'K') {
+        fail tar.Error { at, why: "unsupported member type" }
+    }
+    tar.Header {
+        path,
+        link: tar_field_text(block[157..257]),
+        kind,
+        mode: tar_field_num(block[100..108], at)?.to_u32(),
+        uid: tar_field_num(block[108..116], at)?,
+        gid: tar_field_num(block[116..124], at)?,
+        size: tar_field_num(block[124..136], at)?,
+        mtime: tar_field_num(block[136..148], at)?,
+        kind_flag: flag,
+        layout,
+    }
+}
+
+/// What the streaming reader has for the caller.
+enum tar.Step {
+    NeedMore,
+    Entry(tar.Header),
+    Data { at: u64, len: u64 },
+    EntryEnd,
+    End,
+}
+
+/// A streaming reader. Headers (and pax or GNU long-name bodies) are pushed; a regular entry's payload is
+/// skipped by the caller through `skip_data`.
+struct tar.Reader {
+    opts: tar.Options,
+    buf: Vec<u8> = [],
+    pos: u64 = 0,
+    skip: u64 = 0,
+    path: Option<str> = .None,
+    link: Option<str> = .None,
+    pax_size: Option<u64> = .None,
+    pax_uid: Option<u64> = .None,
+    pax_gid: Option<u64> = .None,
+    ended: bool = false,
+}
+
+fn tar.Reader.with_options(opts: tar.Options) -> tar.Reader { tar.Reader { opts } }
+fn tar.Reader.new() -> tar.Reader { tar.Reader { opts: tar.Options.standard() } }
+
+fn tar.Reader.push(mut r: tar.Reader, bytes: [u8]) { r.buf.push_bytes(bytes) }
+
+/// The stream offset of the next byte the reader has not consumed.
+fn tar.Reader.offset(r: tar.Reader) -> u64 { r.pos }
+
+/// The payload bytes of the entry just returned, which the caller skips instead of pushing.
+fn tar.Reader.skip_data(mut r: tar.Reader) -> u64 {
+    let n = r.skip
+    r.pos += n
+    r.skip = 0
+    n
+}
+
+priv fn tar_take(mut r: tar.Reader, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = r.buf.view_of()[0..n].to_vec()
+    r.buf = r.buf.view_of()[n..r.buf.len()].to_vec()
+    r.pos += n
+    out
+}
+
+priv fn tar_pax_apply(mut r: tar.Reader, body: [u8], at: u64) fails { tar.Error } {
+    let p: u64 = 0
+    while p < body.len {
+        let rec = tar.pax_record_at(body, at, p)?
+        let key: str = std.text.from_utf8_lossy(body[rec.key_start..rec.key_end])
+        let val: str = std.text.from_utf8_lossy(body[rec.val_start..rec.val_end])
+        if key == "path" { r.path = .Some(val.clone()) }
+        else if key == "linkpath" { r.link = .Some(val.clone()) }
+        else if key == "size" { r.pax_size = .Some(std.text.parse_u64(val) ?? fail tar.Error { at, why: "bad pax size" }) }
+        else if key == "uid" { r.pax_uid = .Some(std.text.parse_u64(val) ?? fail tar.Error { at, why: "bad pax uid" }) }
+        else if key == "gid" { r.pax_gid = .Some(std.text.parse_u64(val) ?? fail tar.Error { at, why: "bad pax gid" }) }
+        p = rec.next
+    }
+}
+
+fn tar.Reader.next(mut r: tar.Reader) -> tar.Step fails { tar.Error } {
+    loop {
+        if r.ended { return .End }
+        if r.buf.len() < 512 { return .NeedMore }
+        let at = r.pos
+        let block: [u8] = r.buf.view_of()[0..512]
+        if tar.is_zero_block(block) {
+            let _ = tar_take(mut r, 512)
+            r.ended = true
+            return .End
+        }
+        let h = tar.decode_raw_header(block, at, r.opts)?
+        let flag = h.kind_flag
+        if flag == 'x' || flag == 'g' || flag == 'L' || flag == 'K' {
+            let need = 512 + h.size + tar.pad_size(h.size)
+            if r.buf.len() < need { return .NeedMore }
+            let all = tar_take(mut r, need)
+            let body: [u8] = all.view_of()[512..512 + h.size]
+            if flag == 'x' { tar_pax_apply(mut r, body, at)? }
+            else if flag == 'L' { r.path = .Some(tar_field_text(body)) }
+            else if flag == 'K' { r.link = .Some(tar_field_text(body)) }
+            continue
+        }
+        let _ = tar_take(mut r, 512)
+        let out = h
+        if r.path is .Some(p) { out.path = p.clone() }
+        if r.link is .Some(l) { out.link = l.clone() }
+        if r.pax_size is .Some(s) { out.size = s }
+        if r.pax_uid is .Some(u) { out.uid = u }
+        if r.pax_gid is .Some(g) { out.gid = g }
+        r.path = .None
+        r.link = .None
+        r.pax_size = .None
+        r.pax_uid = .None
+        r.pax_gid = .None
+        if r.opts.validate {
+            out.path = tar.normalize_path(out.path, r.opts)?
+        }
+        let flag2 = out.kind_flag
+        if !(flag2 == '0' || flag2 == 0u8 || flag2 == '7' || flag2 == '5' || flag2 == '2' || flag2 == '1') {
+            // other member types (devices, FIFOs) carry no data the caller wants
+            if !r.opts.validate {
+                r.skip = out.size + tar.pad_size(out.size)
+                fail tar.Error { at, why: "unsupported member type" }
+            }
+        }
+        r.skip = if out.kind is .Regular { out.size + tar.pad_size(out.size) } else { 0 }
+        return .Entry(out)
+    }
+}

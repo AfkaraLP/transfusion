@@ -1,0 +1,373 @@
+namespace http;
+
+copy enum http.Method { Get, Head, Post, Put, Delete, Patch, Options }
+
+enum http.FetchBody {
+    Empty,
+    Text { value: str },
+    Bytes { value: Vec<u8> },
+}
+
+struct http.FetchRequest {
+    url: str,
+    method: http.Method = http.Method.Get,
+    /// Whole header lines, each "Name: value\r\n".
+    headers: str = "",
+    body: http.FetchBody = http.FetchBody.Empty,
+    max_bytes: u64 = 67108864,
+    timeout_ms: u64 = 30000,
+    max_redirects: u64 = 5,
+    allow_http: bool = false,
+    allow_private_ips: bool = false,
+}
+
+struct http.FetchReply {
+    status: u16,
+    /// The response head as lines "Name: value\r\n".
+    headers: str,
+    final_url: str,
+    body: Vec<u8>,
+}
+
+struct http.Url {
+    scheme: str,
+    host: str,
+    port: u16,
+    /// Path and query, starting with "/".
+    path: str,
+}
+
+struct http.BadUrl { url: str }
+
+enum http.FetchError {
+    NoAddress { host: str },
+    Network { err: std.sys.IoError },
+    Timeout,
+    TooManyRedirects { max: u64 },
+    BadUrl { url: str },
+    Short,
+    Tls { err: tls.Error },
+    TooLarge { limit: u64 },
+    Refused { why: str },
+    BadResponse { why: str },
+}
+
+/// Name resolution for fetches: addresses as text.
+service http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError };
+}
+
+/// Resolution through the system resolver.
+layer http.DnsLookup: http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => fail http.FetchError.NoAddress { host: host.clone() } }
+        if found.len() == 0 { fail http.FetchError.NoAddress { host: host.clone() } }
+        found
+    }
+}
+
+fn http.method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+    }
+}
+
+fn http.is_redirect(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn http_lower(s: str) -> str { s.to_lowercase() }
+
+/// Parse an absolute http or https URL.
+fn http.parse_url(text: str) -> http.Url fails { http.BadUrl } {
+    let bad = http.BadUrl { url: text.clone() }
+    let rest: str = ""
+    let scheme: str = ""
+    if text.starts_with("https://") { scheme = "https"; rest = text[8..text.len].clone() }
+    else if text.starts_with("http://") { scheme = "http"; rest = text[7..text.len].clone() }
+    else { fail bad }
+    let cut: u64 = rest.len
+    let i: u64 = 0
+    while i < rest.len {
+        let c = rest[i..(i + 1)]
+        if c == "/" || c == "?" || c == "#" { cut = i; break }
+        i += 1
+    }
+    let authority: str = rest[0..cut].clone()
+    let path: str = rest[cut..rest.len].clone()
+    if path.contains("#") { path = path[0..(path.find("#") ?? path.len)].clone() }
+    if path == "" || path.starts_with("?") { path = "/$path" }
+    if authority == "" || authority.contains("@") || authority.contains(" ") { fail bad }
+    let host: str = authority.clone()
+    let port: u16 = if scheme == "https" { 443u16 } else { 80u16 }
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? fail bad
+        host = authority[0..(close + 1)].clone()
+        let after: str = authority[(close + 1)..authority.len].clone()
+        if after != "" {
+            if !after.starts_with(":") { fail bad }
+            port = http_port(after[1..after.len], text)?
+        }
+    } else if authority.contains(":") {
+        let colon = authority.find(":") ?? fail bad
+        host = authority[0..colon].clone()
+        port = http_port(authority[(colon + 1)..authority.len], text)?
+    }
+    if host == "" { fail bad }
+    http.Url { scheme, host: http_lower(host), port, path }
+}
+
+priv fn http_port(digits: str, url: str) -> u16 fails { http.BadUrl } {
+    let v: u64 = std.text.parse_u64(digits) ?? fail http.BadUrl { url: url.clone() }
+    if digits == "" || v == 0 || v > 65535 { fail http.BadUrl { url: url.clone() } }
+    v.to_u16()
+}
+
+fn http.url_text(u: http.Url) -> str {
+    let default = (u.scheme == "https" && u.port == 443u16) || (u.scheme == "http" && u.port == 80u16)
+    if default { "${u.scheme}://${u.host}${u.path}" } else { "${u.scheme}://${u.host}:${u.port}${u.path}" }
+}
+
+priv fn http_origin(u: http.Url) -> str { "${u.scheme}://${u.host}:${u.port}" }
+
+/// Where a Location header points, relative to the URL it came from.
+fn http.resolve_location(base: http.Url, location: str) -> http.Url fails { http.FetchError } {
+    let loc = location.trim()
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return try { http.parse_url(loc)? } catch { _ => fail http.FetchError.BadUrl { url: loc.clone() } }
+    }
+    if loc.starts_with("//") {
+        return try { http.parse_url("${base.scheme}:$loc")? } catch { _ => fail http.FetchError.BadUrl { url: loc.clone() } }
+    }
+    let out = base.clone()
+    if loc.starts_with("/") {
+        out.path = loc.clone()
+    } else {
+        let dir: str = base.path.clone()
+        if dir.contains("?") { dir = dir[0..(dir.find("?") ?? dir.len)].clone() }
+        let slash: u64 = 0
+        for i in 0..dir.len { if dir[i..(i + 1)] == "/" { slash = i } }
+        out.path = "${dir[0..(slash + 1)]}$loc"
+    }
+    out
+}
+
+/// An IP address literal: its text, without brackets.
+fn http.parse_ip(host: str) -> Option<str> {
+    let h: str = if host.starts_with("[") && host.ends_with("]") { host[1..(host.len - 1)].clone() } else { host.clone() }
+    if h.contains(":") {
+        for i in 0..h.len {
+            let c = h[i..(i + 1)]
+            if !("0123456789abcdefABCDEF:.".contains(c)) { return .None }
+        }
+        return .Some(h)
+    }
+    let parts: Vec<str> = h.split(".")
+    if parts.len() != 4 { return .None }
+    for p in parts {
+        if p == "" || p.len > 3 { return .None }
+        let v = std.text.parse_u64(p) ?? return .None
+        if v > 255 { return .None }
+    }
+    .Some(h)
+}
+
+priv fn http_private(ip: str) -> bool {
+    if ip.contains(":") {
+        let l = ip.to_lowercase()
+        return l == "::1" || l == "::" || l.starts_with("fc") || l.starts_with("fd") || l.starts_with("fe80") || l.starts_with("::ffff:")
+    }
+    let parts: Vec<str> = ip.split(".")
+    if parts.len() != 4 { return true }
+    let a = std.text.parse_u64(parts[0]) ?? 0
+    let b = std.text.parse_u64(parts[1]) ?? 0
+    a == 0 || a == 10 || a == 127 || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127) || a >= 224
+}
+
+priv fn http_header_name(line: str) -> str {
+    let colon = line.find(":") ?? line.len
+    line[0..colon].trim().to_lowercase()
+}
+
+/// The request head: request line, Host, the caller's lines, User-Agent and Accept unless given, and the framing.
+fn http.format_request_head(method: http.Method, url: http.Url, accept: str, headers: str, body_len: u64, chunked: bool) -> str fails { http.FetchError } {
+    let has_ua = false
+    let has_accept = false
+    let lines: Vec<str> = []
+    for line in headers.split("\r\n") {
+        if line == "" { continue }
+        if line.contains("\n") || line.contains("\r") { fail http.FetchError.BadResponse { why: "header line with a line break" } }
+        let name = http_header_name(line)
+        if name == "host" || name == "content-length" || name == "transfer-encoding" || name == "connection" {
+            fail http.FetchError.BadResponse { why: "the transport sets the $name header" }
+        }
+        if name == "user-agent" { has_ua = true }
+        if name == "accept" { has_accept = true }
+        lines.push(line.clone())
+    }
+    let default = (url.scheme == "https" && url.port == 443u16) || (url.scheme == "http" && url.port == 80u16)
+    let host: str = if default { url.host.clone() } else { "${url.host}:${url.port}" }
+    let head = "${http.method_name(method)} ${url.path} HTTP/1.1\r\nHost: $host\r\n"
+    for line in lines { head = "$head$line\r\n" }
+    if !has_ua { head = "${head}User-Agent: blood\r\n" }
+    if !has_accept { head = "${head}Accept: $accept\r\n" }
+    if chunked {
+        head = "${head}Transfer-Encoding: chunked\r\n"
+    } else if body_len > 0 || method is .Post | .Put | .Patch {
+        head = "${head}Content-Length: $body_len\r\n"
+    }
+    head = "${head}Connection: close\r\n\r\n"
+    head
+}
+
+priv fn http_find(b: [u8], from: u64, pat: str) -> Option<u64> {
+    let p: [u8] = pat.as_bytes()
+    let i: u64 = from
+    while i + p.len <= b.len {
+        let k: u64 = 0
+        while k < p.len && b[i + k] == p[k] { k += 1 }
+        if k == p.len { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn http_hex(s: str) -> Option<u64> {
+    let t = s.trim()
+    let semi = t.find(";") ?? t.len
+    let digits = t[0..semi].trim()
+    if digits == "" { return .None }
+    let v: u64 = 0
+    for i in 0..digits.len {
+        let c: u8 = digits.as_bytes()[i]
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { return .None }
+        if v > 268435455 { return .None }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+/// Split a raw response into status, header lines and body.
+priv fn http_parse_reply(raw: [u8], method: http.Method, max: u64, url: str) -> http.FetchReply fails { http.FetchError } {
+    let end = http_find(raw, 0, "\r\n\r\n") ?? fail http.FetchError.Short
+    let head: str = std.text.from_utf8_lossy(raw[0..end])
+    let first_end = head.find("\r\n") ?? head.len
+    let status_line: str = head[0..first_end].clone()
+    if !status_line.starts_with("HTTP/1.") || status_line.len < 12 { fail http.FetchError.BadResponse { why: "not an HTTP response" } }
+    let status: u64 = std.text.parse_u64(status_line[9..12]) ?? fail http.FetchError.BadResponse { why: "bad status" }
+    let headers: str = if first_end + 2 <= head.len { "${head[(first_end + 2)..head.len]}\r\n" } else { "" }
+    let length: Option<u64> = .None
+    let chunked = false
+    for line in headers.split("\r\n") {
+        let name = http_header_name(line)
+        let colon = line.find(":") ?? continue
+        let value = line[(colon + 1)..line.len].trim()
+        if name == "content-length" {
+            length = .Some(std.text.parse_u64(value) ?? fail http.FetchError.BadResponse { why: "bad Content-Length" })
+        }
+        if name == "transfer-encoding" && value.to_lowercase().contains("chunked") { chunked = true }
+    }
+    let at: u64 = end + 4
+    let body: Vec<u8> = []
+    let no_body = method is .Head || status == 204 || status == 304 || (status >= 100 && status < 200)
+    if no_body {
+        // nothing
+    } else if chunked {
+        loop {
+            let le = http_find(raw, at, "\r\n") ?? fail http.FetchError.Short
+            let size = http_hex(std.text.from_utf8_lossy(raw[at..le])) ?? fail http.FetchError.BadResponse { why: "bad chunk size" }
+            at = le + 2
+            if size == 0 { break }
+            if at + size > raw.len { fail http.FetchError.Short }
+            if body.len() + size > max { fail http.FetchError.TooLarge { limit: max } }
+            body.push_bytes(raw[at..(at + size)])
+            at += size + 2
+        }
+    } else if length is .Some(n) {
+        if n > max { fail http.FetchError.TooLarge { limit: max } }
+        if at + n > raw.len { fail http.FetchError.Short }
+        body.push_bytes(raw[at..(at + n)])
+    } else {
+        if raw.len - at > max { fail http.FetchError.TooLarge { limit: max } }
+        body.push_bytes(raw[at..raw.len])
+    }
+    http.FetchReply { status: status.to_u16(), headers, final_url: url.clone(), body }
+}
+
+priv fn http_header_value(headers: str, want: str) -> Option<str> {
+    for line in headers.split("\r\n") {
+        if http_header_name(line) == want {
+            let colon = line.find(":") ?? continue
+            return .Some(line[(colon + 1)..line.len].trim())
+        }
+    }
+    .None
+}
+
+priv fn http_once(req: http.FetchRequest, u: http.Url, headers: str, roots: tls.TrustStore, deadline_ms: u64) -> http.FetchReply needs { http.HostLookup } fails { http.FetchError } {
+    if u.scheme == "http" && !req.allow_http { fail http.FetchError.BadUrl { url: http.url_text(u) } }
+    let addrs: Vec<str> = match http.parse_ip(u.host) {
+        .Some(ip) => [ip.clone()],
+        .None => http.HostLookup.resolve(u.host)?,
+    }
+    if !req.allow_private_ips {
+        for a in addrs {
+            if http_private(a) { fail http.FetchError.Refused { why: "${u.host} resolves to a private address" } }
+        }
+    }
+    let body: Vec<u8> = match req.body {
+        .Empty => [],
+        .Text { value } => value.as_bytes().to_vec(),
+        .Bytes { value } => value.clone(),
+    }
+    let head = http.format_request_head(req.method, u, "*/*", headers, body.len(), false)?
+    let wire: Vec<u8> = []
+    wire.push_bytes(head)
+    wire.push_bytes(body)
+    let sni: str = if u.host.starts_with("[") { "" } else { u.host.clone() }
+    let raw: Vec<u8> = http.exchange(u.scheme == "https", sni, addrs, u.port, wire, deadline_ms, req.max_bytes + 65536, roots.pem, roots.system)?
+    http_parse_reply(raw, req.method, req.max_bytes, http.url_text(u))?
+}
+
+/// Fetch a URL, following up to `max_redirects` redirects.
+fn http.fetch(req: http.FetchRequest, roots: tls.TrustStore) -> http.FetchReply needs { http.HostLookup, tls.Aes } fails { http.FetchError } {
+    let u: http.Url = try { http.parse_url(req.url)? } catch { _ => fail http.FetchError.BadUrl { url: req.url.clone() } }
+    let deadline_ms: u64 = std.time.mono_ns() / 1000000 + req.timeout_ms
+    let headers: str = req.headers.clone()
+    let hops: u64 = 0
+    let seen: Vec<str> = [http.url_text(u)]
+    let method: http.Method = req.method
+    loop {
+        let r = req.clone()
+        r.method = method
+        if method is .Get && !(req.method is .Get) { r.body = .Empty }
+        let reply = http_once(r, u, headers, roots, deadline_ms)?
+        if req.max_redirects == 0 || !http.is_redirect(reply.status) { return reply }
+        let loc = http_header_value(reply.headers, "location") ?? return reply
+        hops += 1
+        if hops > req.max_redirects { fail http.FetchError.TooManyRedirects { max: req.max_redirects } }
+        let next = http.resolve_location(u, loc)?
+        let text = http.url_text(next)
+        if seen.contains(text) { fail http.FetchError.TooManyRedirects { max: req.max_redirects } }
+        seen.push(text)
+        if http_origin(next) != http_origin(u) {
+            // credentials stay within their origin
+            let kept = ""
+            for line in headers.split("\r\n") {
+                if line == "" { continue }
+                let name = http_header_name(line)
+                if name == "authorization" || name == "cookie" { continue }
+                kept = "$kept$line\r\n"
+            }
+            headers = kept
+        }
+        if reply.status == 303u16 || ((reply.status == 301u16 || reply.status == 302u16) && method is .Post) { method = .Get }
+        u = next
+    }
+}

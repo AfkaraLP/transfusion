@@ -1,0 +1,4 @@
+/// `zip`: ZIP archives, stored and deflated.
+Package {
+    name: "zip"
+}
