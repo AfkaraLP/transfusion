@@ -832,6 +832,23 @@ pub fn split(s: &[u8], sep: &[u8]) -> Value {
     Value::list(out)
 }
 
+/// At most `n` pieces: the last holds the rest.
+pub fn splitn(s: &[u8], sep: &[u8], n: usize) -> Value {
+    let mut out = vec![];
+    let mut start = 0;
+    while out.len() + 1 < n.max(1) && !sep.is_empty() {
+        match find_sub(s, sep, start) {
+            Some(i) => {
+                out.push(Value::Str(Rc::new(s[start..i].to_vec())));
+                start = i + sep.len();
+            }
+            None => break,
+        }
+    }
+    out.push(Value::Str(Rc::new(s[start..].to_vec())));
+    Value::list(out)
+}
+
 pub fn split_ws(s: &[u8]) -> Value {
     Value::list(
         s.split(|c| c.is_ascii_whitespace())

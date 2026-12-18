@@ -41,6 +41,29 @@ const PUNCTS: &[&str] = &[
     "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?", "@", "#", "$",
 ];
 
+/// The longest punctuator at the start of `s`.
+fn punct_at(s: &[u8]) -> Option<&'static str> {
+    let c = *s.first()?;
+    let n1 = s.get(1).copied().unwrap_or(0);
+    let n2 = s.get(2).copied().unwrap_or(0);
+    // three- and two-byte forms first, in PUNCTS order
+    for p in PUNCTS {
+        let pb = p.as_bytes();
+        if pb[0] != c {
+            continue;
+        }
+        let ok = match pb.len() {
+            3 => pb[1] == n1 && pb[2] == n2,
+            2 => pb[1] == n1,
+            _ => true,
+        };
+        if ok {
+            return Some(*p);
+        }
+    }
+    None
+}
+
 pub struct Lexer<'a> {
     src: &'a [u8],
     pos: usize,
@@ -84,7 +107,7 @@ impl<'a> Lexer<'a> {
 
     /// Lex until EOF, or (when `until_brace`) until the `}` closing an interpolation.
     pub fn tokens(&mut self, until_brace: bool) -> Result<Vec<Token>, LexError> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(if until_brace { 8 } else { self.src.len() / 5 });
         let mut nl = true;
         let mut depth = 0i32;
         loop {
@@ -93,15 +116,19 @@ impl<'a> Lexer<'a> {
                 let c = self.peek();
                 if c == b'\n' {
                     nl = true;
-                    self.bump();
+                    self.pos += 1;
+                    self.line += 1;
+                    self.col = 1;
                 } else if c == b' ' || c == b'\t' || c == b'\r' {
-                    self.bump();
+                    self.pos += 1;
+                    self.col += 1;
                 } else if c == b'/' && self.peek_at(1) == b'/' {
                     let doc = self.peek_at(2) == b'/' && self.peek_at(3) != b'/';
                     let start = self.pos;
-                    while self.peek() != b'\n' && self.pos < self.src.len() {
-                        self.bump();
-                    }
+                    // the comment runs to the end of the line; the newline is handled above
+                    let end = self.src[self.pos..].iter().position(|&b| b == b'\n').map(|i| self.pos + i).unwrap_or(self.src.len());
+                    self.col += (end - self.pos) as u32;
+                    self.pos = end;
                     if doc && self.keep_docs {
                         let text = String::from_utf8_lossy(&self.src[start + 3..self.pos]).to_string();
                         out.push(Token { tok: Tok::DocComment(text), line: self.line, col: 1, nl_before: true });
@@ -169,10 +196,14 @@ impl<'a> Lexer<'a> {
                     Tok::Ident(String::from_utf8_lossy(&self.src[s..self.pos]).to_string())
                 } else {
                     let s = self.pos;
-                    while is_ident_char(self.peek()) {
-                        self.bump();
+                    let mut e = s;
+                    while e < self.src.len() && is_ident_char(self.src[e]) {
+                        e += 1;
                     }
-                    Tok::Ident(String::from_utf8_lossy(&self.src[s..self.pos]).to_string())
+                    // identifiers are ASCII and never span lines
+                    self.col += (e - s) as u32;
+                    self.pos = e;
+                    Tok::Ident(String::from(std::str::from_utf8(&self.src[s..e]).unwrap_or("")))
                 }
             } else if c.is_ascii_digit() {
                 self.number()?
@@ -181,14 +212,7 @@ impl<'a> Lexer<'a> {
             } else if c == b'\'' {
                 self.char_lit()?
             } else {
-                let mut found = None;
-                for p in PUNCTS {
-                    let pb = p.as_bytes();
-                    if self.src[self.pos..].starts_with(pb) {
-                        found = Some(*p);
-                        break;
-                    }
-                }
+                let found = punct_at(&self.src[self.pos..]);
                 match found {
                     Some(p) => {
                         for _ in 0..p.len() {

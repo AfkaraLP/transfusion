@@ -430,6 +430,7 @@ fn str_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut Vec<Value>,
             None => return Err(it.not_found()),
         },
         "split" => split(s, &bs(a, 0)?),
+        "splitn" => crate::stdlib::splitn(s, &bs(a, 0)?, u(a, 1)? as usize),
         "split_once" => {
             let sep = bs(a, 0)?;
             match find_sub(s, &sep, 0) {

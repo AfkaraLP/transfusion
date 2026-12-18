@@ -217,7 +217,21 @@ fn exe_dir() -> PathBuf {
     d
 }
 
+/// Extra native libraries named by `BLOOD_NATIVE` (colon-separated shared objects): the stand-in for
+/// objects a build script hands Blood's linker. `run` and `test` load them; `build` embeds them.
+fn extra_native() -> Vec<PathBuf> {
+    match std::env::var_os("BLOOD_NATIVE") {
+        Some(v) => std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect(),
+        None => vec![],
+    }
+}
+
 fn build_c(it: &mut Interp) {
+    for lib in extra_native() {
+        if let Err(e) = it.ffi.load_lib(&lib.to_string_lossy()) {
+            eprintln!("warning: BLOOD_NATIVE {}: {}", lib.display(), e);
+        }
+    }
     let pkgs = it.prog.packages.clone();
     for p in &pkgs {
         if !p.c_sources.is_empty() {
@@ -435,6 +449,15 @@ fn cmd_build(root: &Path, entry: &str, out: &str) -> i32 {
             }
         }
     }
+    for (k, lib) in extra_native().iter().enumerate() {
+        match std::fs::read(lib) {
+            Ok(d) => c_libs.push((format!("native{}", k), d)),
+            Err(e) => {
+                eprintln!("blood: BLOOD_NATIVE {}: {}", lib.display(), e);
+                return 1;
+            }
+        }
+    }
     let bundle = Bundle { entry: entry.to_string(), files, c_libs };
     let exe = match std::env::current_exe().and_then(std::fs::read) {
         Ok(d) => d,
@@ -474,12 +497,26 @@ fn cmd_build(root: &Path, entry: &str, out: &str) -> i32 {
 
 fn main_inner() -> i32 {
     gil::acquire();
+    let t0 = std::time::Instant::now();
     if let Some(b) = read_own_bundle() {
+        let timing = std::env::var_os("BLOOD_TIME").is_some();
+        if timing {
+            eprintln!("bundle read {:?}", t0.elapsed());
+        }
         let mut prog = Program::new();
+        if timing {
+            eprintln!("prelude {:?}", t0.elapsed());
+        }
         for (pkg, path, src) in &b.files {
             prog.load_source(path, src, pkg);
         }
+        if timing {
+            eprintln!("parsed {:?}", t0.elapsed());
+        }
         prog.finish();
+        if timing {
+            eprintln!("finished {:?}", t0.elapsed());
+        }
         if !prog.errors.is_empty() {
             eprintln!("{}", prog.errors.join("\n"));
             return 1;
@@ -489,6 +526,27 @@ fn main_inner() -> i32 {
     }
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
+    if cmd == "__bench-parse" {
+        let srcs: Vec<(String, Vec<u8>)> = args[2..].iter().map(|f| (f.clone(), std::fs::read(f).unwrap())).collect();
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for (_, s) in &srcs {
+            n += crate::lexer::lex(s).map(|t| t.len()).unwrap_or(0);
+        }
+        let lex = t.elapsed();
+        let t = std::time::Instant::now();
+        for (p, s) in &srcs {
+            let _ = crate::parser::parse_source(p, s);
+        }
+        let both = t.elapsed();
+        let t = std::time::Instant::now();
+        let mut prog = Program::new();
+        for (p, s) in &srcs {
+            prog.load_source(p, s, "x");
+        }
+        eprintln!("{} tokens; lex {:?}; lex+parse {:?}; load {:?}", n, lex, both, t.elapsed());
+        return 0;
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = || match find_root(&cwd) {
         Some(r) => r,

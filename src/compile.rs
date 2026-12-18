@@ -119,9 +119,13 @@ impl<'p> Compiler<'p> {
             params.push((s, p.mode, c.rtype(&p.ty)));
         }
         let requires: Vec<Node> = decl.requires.iter().map(|e| c.expr(e)).collect();
-        let body = match &decl.body {
-            Some(b) => c.block(b),
-            None => Node::Error(Rc::from(format!("{} has no body", f.name).as_str())),
+        let body = match decl.body.get() {
+            Ok(Some(b)) => c.block(&b),
+            Ok(None) => Node::Error(Rc::from(format!("{} has no body", f.name).as_str())),
+            Err(e) => {
+                c.errors.push(e.clone());
+                Node::Error(Rc::from(e.as_str()))
+            }
         };
         let ret = c.rtype(&decl.ret);
         (

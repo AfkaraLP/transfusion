@@ -296,6 +296,11 @@ impl Interp {
         Ok(v)
     }
 
+    /// Evaluate a standalone compiled expression (a constant or an array length).
+    pub fn eval_standalone(&mut self, node: &Node, nslots: u32) -> R<Value> {
+        self.with_frame(nslots as usize, |me| me.eval(node))
+    }
+
     fn with_frame<T>(&mut self, n: usize, f: impl FnOnce(&mut Interp) -> R<T>) -> R<T> {
         self.frames.push(vec![Value::Unit; n]);
         let saved = self.cur;

@@ -44,6 +44,50 @@ pub struct Param {
     pub mode: Mode,
 }
 
+/// A function body, parsed on first use: most functions of a large program never run.
+#[derive(Clone, Debug)]
+pub struct LazyBlock(pub Rc<std::cell::RefCell<LazyBody>>);
+
+#[derive(Debug)]
+pub enum LazyBody {
+    Empty,
+    Ready(Rc<Block>),
+    /// Tokens `start..end` of `toks` are the braces and everything between them.
+    Pending { toks: Rc<Vec<crate::lexer::Token>>, start: usize, end: usize, path: Rc<str> },
+    Failed(String),
+}
+
+impl LazyBlock {
+    pub fn none() -> LazyBlock {
+        LazyBlock(Rc::new(std::cell::RefCell::new(LazyBody::Empty)))
+    }
+    pub fn ready(b: Rc<Block>) -> LazyBlock {
+        LazyBlock(Rc::new(std::cell::RefCell::new(LazyBody::Ready(b))))
+    }
+    pub fn is_none(&self) -> bool {
+        matches!(&*self.0.borrow(), LazyBody::Empty)
+    }
+    pub fn is_some(&self) -> bool {
+        !self.is_none()
+    }
+    /// The body, parsing it now if needed.
+    pub fn get(&self) -> Result<Option<Rc<Block>>, String> {
+        let pending = match &*self.0.borrow() {
+            LazyBody::Empty => return Ok(None),
+            LazyBody::Ready(b) => return Ok(Some(b.clone())),
+            LazyBody::Failed(e) => return Err(e.clone()),
+            LazyBody::Pending { toks, start, end, path } => (toks.clone(), *start, *end, path.clone()),
+        };
+        let (toks, start, end, path) = pending;
+        let next = match crate::parser::parse_body(&toks[start..end], &path) {
+            Ok(b) => LazyBody::Ready(Rc::new(b)),
+            Err(e) => LazyBody::Failed(e),
+        };
+        *self.0.borrow_mut() = next;
+        self.get()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FnDecl {
     pub name: Vec<String>,
@@ -51,7 +95,7 @@ pub struct FnDecl {
     pub ret: Option<TypeExpr>,
     pub needs: Vec<Vec<String>>,
     pub fails: Vec<Vec<String>>,
-    pub body: Option<Rc<Block>>,
+    pub body: LazyBlock,
     pub attrs: Vec<Attr>,
     pub symbol: Option<String>,
     pub requires: Vec<Expr>,

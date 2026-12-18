@@ -18,7 +18,9 @@ struct State {
 }
 
 pub struct Parser {
-    toks: Vec<Token>,
+    toks: Rc<Vec<Token>>,
+    /// The file, for bodies parsed later; empty when bodies are parsed at once.
+    lazy_path: Option<Rc<str>>,
     pos: usize,
     // number of '>' already consumed from a compound token at pos ('>>' etc.)
     split: u8,
@@ -43,7 +45,7 @@ const BINOP_LEVELS: &[&[&str]] = &[
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Parser {
-        Parser { toks, pos: 0, split: 0, nl_stack: vec![true], no_struct: false }
+        Parser { toks: Rc::new(toks), lazy_path: None, pos: 0, split: 0, nl_stack: vec![true], no_struct: false }
     }
 
     fn state(&self) -> State {
@@ -420,10 +422,30 @@ impl Parser {
                 _ => return self.err("expected symbol string"),
             }
         }
-        let body = if self.is_punct("{") && !(in_service && self.nl_before() && false) {
-            Some(Rc::new(self.block()?))
+        let body = if self.is_punct("{") {
+            match self.lazy_path.clone() {
+                Some(path) => {
+                    // keep the tokens; parse when the function is first needed
+                    let start = self.pos;
+                    let mut d = 0;
+                    loop {
+                        match self.tok() {
+                            Tok::Punct("{") => d += 1,
+                            Tok::Punct("}") => d -= 1,
+                            Tok::Eof => return self.err("unexpected EOF in function body"),
+                            _ => {}
+                        }
+                        self.advance();
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                    LazyBlock(Rc::new(std::cell::RefCell::new(LazyBody::Pending { toks: self.toks.clone(), start, end: self.pos, path })))
+                }
+                None => LazyBlock::ready(Rc::new(self.block()?)),
+            }
         } else {
-            None
+            LazyBlock::none()
         };
         self.skip_semis();
         Ok(FnDecl { name, params, ret, needs, fails, body, attrs, symbol, requires, line })
@@ -869,37 +891,63 @@ impl Parser {
             || (self.nl_before() && self.nl_significant())
     }
 
-    fn bin_expr(&mut self, level: usize) -> PResult<Expr> {
-        if level >= BINOP_LEVELS.len() {
-            return self.unary_expr();
+    /// The binary operator at the cursor and its level in BINOP_LEVELS.
+    fn cur_binop(&self) -> Option<(&'static str, usize)> {
+        if self.split > 0 {
+            for (level, ops) in BINOP_LEVELS.iter().enumerate() {
+                for op in *ops {
+                    if self.binop_here(op) {
+                        return Some((*op, level));
+                    }
+                }
+            }
+            return None;
         }
-        let mut lhs = self.bin_expr(level + 1)?;
+        let p = match self.tok() {
+            Tok::Punct(p) => *p,
+            _ => return None,
+        };
+        let level = match p {
+            "??" => 0,
+            "||" => 1,
+            "&&" => 2,
+            "==" | "!=" | "<" | ">" | "<=" | ">=" => 3,
+            "|" => 4,
+            "^" => 5,
+            "&" => 6,
+            "<<" | ">>" => 7,
+            "+" | "-" => 8,
+            "*" | "/" | "%" => 9,
+            _ => return None,
+        };
+        if p == "-" && self.nl_before() && self.nl_significant() {
+            // an operator that may begin an expression ends the statement
+            return None;
+        }
+        Some((p, level))
+    }
+
+    /// Precedence climbing over BINOP_LEVELS: operators below `min` are left to the caller.
+    fn bin_expr(&mut self, min: usize) -> PResult<Expr> {
+        let mut lhs = self.unary_expr()?;
         loop {
             let line = self.line();
-            // `is` at comparison level
-            if level == 3 && self.is_ident("is") && !(self.nl_before() && self.nl_significant()) {
+            // `is` and `as` bind at comparison level
+            if min <= 3 && self.is_ident("is") && !(self.nl_before() && self.nl_significant()) {
                 self.advance();
                 let pat = self.pattern(true)?;
                 lhs = Expr::new(ExprKind::Is(Box::new(lhs), Box::new(pat)), line);
                 continue;
             }
-            if level == 3 && self.is_ident("as") && !(self.nl_before() && self.nl_significant()) {
+            if min <= 3 && self.is_ident("as") && !(self.nl_before() && self.nl_significant()) {
                 self.advance();
                 let t = self.ty()?;
                 lhs = Expr::new(ExprKind::Cast(Box::new(lhs), t), line);
                 continue;
             }
-            let mut found = None;
-            for op in BINOP_LEVELS[level] {
-                if self.binop_here(op) {
-                    // don't treat `|` as binop when it is a closure start? (closures only in arg position)
-                    found = Some(*op);
-                    break;
-                }
-            }
-            let op = match found {
-                Some(o) => o,
-                None => break,
+            let (op, level) = match self.cur_binop() {
+                Some(x) if x.1 >= min => x,
+                _ => break,
             };
             self.advance();
             let rhs = self.bin_expr(level + 1)?;
@@ -1760,5 +1808,15 @@ fn op_static(op: &str) -> &'static str {
 pub fn parse_source(path: &str, src: &[u8]) -> Result<SourceFile, String> {
     let toks = crate::lexer::lex(src).map_err(|e| format!("{}:{}:{}: lex error: {}", path, e.line, e.col, e.msg))?;
     let mut p = Parser::new(toks);
+    p.lazy_path = Some(Rc::from(path));
     p.parse_file(path).map_err(|e| format!("{}:{}:{}: parse error: {}", path, e.line, e.col, e.msg))
+}
+
+/// Parse a function body kept by a lazy parse: `toks` runs from its `{` to its `}`.
+pub fn parse_body(toks: &[Token], path: &str) -> Result<Block, String> {
+    let mut v = toks.to_vec();
+    let (line, col) = toks.last().map(|t| (t.line, t.col)).unwrap_or((0, 0));
+    v.push(Token { tok: Tok::Eof, line, col, nl_before: true });
+    let mut p = Parser::new(v);
+    p.block().map_err(|e| format!("{}:{}:{}: parse error: {}", path, e.line, e.col, e.msg))
 }
