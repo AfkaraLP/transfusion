@@ -4,7 +4,7 @@ use crate::compile::Compiler;
 use crate::ir::*;
 use crate::program::*;
 use crate::value::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -52,7 +52,21 @@ pub struct HNode {
 
 pub type Handlers = Option<Rc<HNode>>;
 
+/// Set every 50 ms when BLOOD_PROF is on; the next call prints the Blood call stack.
+pub static PROF_TICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn start_profiler() {
+    if std::env::var_os("BLOOD_PROF").is_some() {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            PROF_TICK.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+}
+
 pub struct Interp {
+    /// The `mut` parameters' values when a call failed: passed by reference, their changes stay.
+    pub err_finals: Option<Vec<Value>>,
     pub prog: Rc<Program>,
     pub frames: Vec<Vec<Value>>,
     pub cur: usize,
@@ -94,6 +108,7 @@ impl Interp {
             handlers: None,
             args: vec![],
             method_cache: Default::default(),
+            err_finals: None,
             depth: 0,
             ffi: crate::ffi::Ffi::new(),
             self_path: String::new(),
@@ -128,6 +143,7 @@ impl Interp {
             handlers: self.handlers.clone(),
             args: self.args.clone(),
             method_cache: Default::default(),
+            err_finals: None,
             depth: self.depth,
             ffi: self.ffi.clone(),
             self_path: self.self_path.clone(),
@@ -336,6 +352,11 @@ impl Interp {
         }
         self.frames.push(frame);
         self.stack.push(fid);
+        if PROF_TICK.load(std::sync::atomic::Ordering::Relaxed) {
+            PROF_TICK.store(false, std::sync::atomic::Ordering::Relaxed);
+            let names: Vec<&str> = self.stack.iter().rev().take(12).map(|f| self.prog.fns[*f as usize].name.as_str()).collect();
+            eprintln!("[prof] {}", names.join(" < "));
+        }
         if TRACE_CALLS.with(|t| *t) {
             eprintln!("[{:?}] {}> {}", std::thread::current().id(), self.stack.len(), cf.name);
         }
@@ -373,6 +394,9 @@ impl Interp {
                 m.push_str("\n  in ");
                 m.push_str(&cf.name);
             }
+        }
+        if res.is_err() && cf.params.iter().any(|p| p.1 == Mode::Mut) {
+            self.err_finals = Some(cf.params.iter().map(|p| frame[p.0 as usize].clone()).collect());
         }
         let v = res?;
         let v = self.coerce(v, &cf.ret)?;
@@ -550,12 +574,19 @@ impl Interp {
             Callee::Fn(fid) => {
                 let vals = self.eval_args(args)?;
                 let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
-                let backup = if has_mut { Some(vals.clone()) } else { None };
+                // a callee with `mut` parameters hands their final values back, even when it fails; only
+                // a callee without them needs the caller's copy (holding one would make every change
+                // the callee makes copy the value first)
+                let callee_mut = has_mut && self.compiled(*fid)?.params.iter().any(|p| p.1 == Mode::Mut);
+                let backup = if has_mut && !callee_mut { Some(vals.clone()) } else { None };
+                self.err_finals = None;
                 match self.call_fn(*fid, vals) {
                     Ok((v, finals)) => {
                         if has_mut {
                             if finals.is_empty() {
-                                self.restore_mut_args(args, backup.unwrap());
+                                if let Some(b) = backup {
+                                    self.restore_mut_args(args, b);
+                                }
                             } else {
                                 self.write_back(args, &finals, None)?;
                             }
@@ -565,6 +596,8 @@ impl Interp {
                     Err(e) => {
                         if let Some(b) = backup {
                             self.restore_mut_args(args, b);
+                        } else if let Some(f) = self.err_finals.take() {
+                            let _ = self.write_back(args, &f, None);
                         }
                         Err(add_line(e, &self.prog.fns[*fid as usize].name, line))
                     }
@@ -721,10 +754,13 @@ impl Interp {
                     None => self.peek_place(recv)?,
                 };
                 let is_tmp = temp_rooted(recv);
+                let callee_mut = cf.params.iter().any(|p| p.1 == Mode::Mut);
                 let mut all = Vec::with_capacity(vals.len() + 1);
-                all.push(rv.clone());
-                let backup = if has_mut { Some(vals.clone()) } else { None };
+                // the receiver moves into the call: a copy kept here would make each change copy it
+                all.push(rv);
+                let backup = if has_mut && !callee_mut { Some(vals.clone()) } else { None };
                 all.extend(vals);
+                self.err_finals = None;
                 match self.call_fn(fid, all) {
                     Ok((v, finals)) => {
                         if recv_mut && !is_tmp {
@@ -732,7 +768,9 @@ impl Interp {
                         }
                         if has_mut {
                             if finals.is_empty() {
-                                self.restore_mut_args(args, backup.unwrap());
+                                if let Some(b) = backup {
+                                    self.restore_mut_args(args, b);
+                                }
                             } else {
                                 self.write_back(args, &finals[1..], None)?;
                             }
@@ -740,11 +778,18 @@ impl Interp {
                         Ok(v)
                     }
                     Err(e) => {
+                        let finals = self.err_finals.take();
                         if recv_mut && !is_tmp {
-                            let _ = self.put_place(recv, rv);
+                            if let Some(f) = &finals {
+                                let _ = self.put_place(recv, f[0].clone());
+                            }
                         }
                         if let Some(b) = backup {
                             self.restore_mut_args(args, b);
+                        } else if has_mut {
+                            if let Some(f) = &finals {
+                                let _ = self.write_back(args, &f[1..], None);
+                            }
                         }
                         Err(add_line(e, &self.prog.fns[fid as usize].name, line))
                     }
@@ -1115,8 +1160,14 @@ impl Interp {
             },
             Node::Const(id) => self.const_value(*id),
             Node::FnRef(id) => Ok(Value::Native(Rc::new(RefCell::new(NativeObj::Other("fnref".into(), Value::u64(*id as u64)))))),
-            Node::Field(b, f, _) => {
+            Node::Field(b, f, cache) => {
+                if let Some(r) = self.read_chain(n) {
+                    return r;
+                }
                 let bv = self.eval(b)?;
+                if let Some(v) = field_ref(&self.prog, &bv, *f, cache) {
+                    return Ok(v.clone());
+                }
                 self.get_field(&bv, *f)
             }
             Node::OptField(b, f) => {
@@ -1130,7 +1181,12 @@ impl Interp {
                     None => Ok(Value::some(self.get_field(&bv, *f)?)),
                 }
             }
-            Node::Index(b, i) => self.eval_index(b, i),
+            Node::Index(b, i) => {
+                if let Some(r) = self.read_chain(n) {
+                    return r;
+                }
+                self.eval_index(b, i)
+            }
             Node::Range(lo, hi, incl) => {
                 let l = match lo {
                     Some(x) => Some(self.eval(x)?),
@@ -1168,6 +1224,23 @@ impl Interp {
             Node::Bin(op, a, b, wrap) => {
                 let av = self.eval(a)?;
                 let bv = self.eval(b)?;
+                // the common case: two integers of one type
+                if let (Value::Int(x, tx), Value::Int(y, ty)) = (&av, &bv) {
+                    if tx == ty {
+                        let (xi, yi) = (int_val(*x, *tx), int_val(*y, *ty));
+                        match op {
+                            BinOp::Lt => return Ok(Value::Bool(xi < yi)),
+                            BinOp::Le => return Ok(Value::Bool(xi <= yi)),
+                            BinOp::Gt => return Ok(Value::Bool(xi > yi)),
+                            BinOp::Ge => return Ok(Value::Bool(xi >= yi)),
+                            BinOp::Eq => return Ok(Value::Bool(xi == yi)),
+                            BinOp::Ne => return Ok(Value::Bool(xi != yi)),
+                            BinOp::Add => return int_result(xi + yi, *tx, *wrap),
+                            BinOp::Sub => return int_result(xi - yi, *tx, *wrap),
+                            _ => {}
+                        }
+                    }
+                }
                 binop(&self.prog, *op, &av, &bv, *wrap)
             }
             Node::And(a, b) => {
@@ -1704,6 +1777,80 @@ impl Interp {
         }
         let iv = self.eval(i)?;
         index_value(&bv, &iv)
+    }
+
+    /// Reads `local.f[i].g` (indexes being locals or literals) in place, cloning only the result.
+    /// None when the expression has another shape; any step the fast path does not cover (a
+    /// pseudo-field, an out-of-range index) finishes the ordinary way.
+    fn read_chain(&mut self, n: &Node) -> Option<R<Value>> {
+        let mut steps: [&Node; 12] = [n; 12];
+        let mut k = 0;
+        let mut cur = n;
+        let root = loop {
+            match cur {
+                Node::Field(b, ..) => {
+                    if k == steps.len() {
+                        return None;
+                    }
+                    steps[k] = cur;
+                    k += 1;
+                    cur = b;
+                }
+                Node::Index(b, i) if matches!(**i, Node::Local(_) | Node::Lit(_)) => {
+                    if k == steps.len() {
+                        return None;
+                    }
+                    steps[k] = cur;
+                    k += 1;
+                    cur = b;
+                }
+                Node::Local(s) => break *s as usize,
+                _ => return None,
+            }
+        };
+        let frame = &self.frames[self.cur];
+        let mut v: &Value = &frame[root];
+        let mut j = k;
+        while j > 0 {
+            let next = match steps[j - 1] {
+                Node::Field(_, f, cache) => field_ref(&self.prog, v, *f, cache),
+                Node::Index(_, i) => {
+                    let iv = match &**i {
+                        Node::Local(s) => &frame[*s as usize],
+                        Node::Lit(x) => x,
+                        _ => unreachable!(),
+                    };
+                    index_ref(v, iv)
+                }
+                _ => unreachable!(),
+            };
+            match next {
+                Some(nv) => v = nv,
+                None => break,
+            }
+            j -= 1;
+        }
+        let mut owned = v.clone();
+        // the rest, the ordinary way
+        while j > 0 {
+            let r = match steps[j - 1] {
+                Node::Field(_, f, _) => self.get_field(&owned, *f),
+                Node::Index(_, i) => {
+                    let iv = match self.eval(i) {
+                        Ok(x) => x,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    index_value(&owned, &iv)
+                }
+                _ => unreachable!(),
+            };
+            match r {
+                Ok(x) => owned = x,
+                Err(e) => return Some(Err(e)),
+            }
+            j -= 1;
+        }
+        Some(Ok(owned))
     }
 
     pub fn get_field(&mut self, v: &Value, f: Sym) -> R<Value> {
@@ -2573,6 +2720,31 @@ pub fn make_range(l: Option<Value>, h: Option<Value>, incl: bool) -> R<Value> {
         _ => IntTy::Lit,
     };
     Ok(Value::Range(Rc::new((li, if incl { hi + 1 } else { hi }, t))))
+}
+
+/// A struct's field by reference; the node's cache holds (struct type, field slot) from the last read.
+fn field_ref<'a>(prog: &Program, v: &'a Value, f: Sym, cache: &Cell<(u32, u32)>) -> Option<&'a Value> {
+    if let Value::Struct(o) = v {
+        let (ty, idx) = cache.get();
+        if ty == o.ty {
+            return o.fields.get(idx as usize);
+        }
+        let i = *prog.structs[o.ty as usize].field_idx.get(&f)?;
+        cache.set((o.ty, i as u32));
+        return o.fields.get(i);
+    }
+    None
+}
+
+/// A list element by reference, when the index is an in-range integer.
+fn index_ref<'a>(bv: &'a Value, iv: &Value) -> Option<&'a Value> {
+    if let (Value::List(l), Value::Int(..)) = (bv, iv) {
+        let ix = iv.as_int()?;
+        if ix >= 0 {
+            return l.get(ix as usize);
+        }
+    }
+    None
 }
 
 pub fn index_value(bv: &Value, iv: &Value) -> R<Value> {

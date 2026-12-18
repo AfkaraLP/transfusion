@@ -1,0 +1,62 @@
+# blood-rs
+
+A single binary that runs, tests and builds every public Blood project.
+Blood's own compiler is private; blood-rs is a reimplementation: an
+interpreter for native programs, plus a WebAssembly code generator for the
+browser modules.
+
+The binary reports itself as `blood 0.0.2`, so the projects' own scripts
+(which call `blood` or `$BLOOD`) can use it in place of the real compiler.
+
+## Build
+
+    cargo build --release --offline
+    # target/release/blood-rs is self-contained: the package store (pkg/)
+    # is embedded and unpacked once into ~/.cache/blood-rs on first use.
+
+## Commands
+
+    blood check                       # parse and resolve the workspace
+    blood test [-k NAME] [FILE]       # run the workspace's tests
+    blood run [ENTRY] [ARGS...]       # run an entry point (package `entry` by default)
+    blood build ENTRY -o OUT          # a standalone executable: this binary plus the
+                                      # program's sources, appended
+    blood build ENTRY --target wasm32-unknown-unknown -o OUT.wasm
+                                      # an import-free wasm module of the entry
+                                      # namespace's @export functions
+    blood --db STORE load DIR         # record DIR; later --db STORE commands use it
+
+Environment:
+
+- `BLOOD_NATIVE=a.so:b.so` loads C libraries for `extern` functions (`run`,
+  `test`); `build` embeds them in the executable.
+- `BLOOD_PKG_PATH=dir:dir` adds package stores.
+- `BLOOD_VERBOSE=1` prints each test's name; `BLOOD_TIME=1` prints startup timings.
+- `BLOOD_WASM_ABI=FILE` writes the exported wasm signatures, for test harnesses.
+
+## The projects
+
+| Project | How | Status |
+|---|---|---|
+| thermite (`thermite/blood`) | `blood test` | all 219 tests pass |
+| psychoscript (`psychoscript/blood`) | `blood test` | see below |
+| bpack | `blood test`; `blood build assembly.main -o bpack` | 6/6 tests; builds and runs real images |
+| casket | `blood test` | passes |
+| thorn | `recipes/thorn.sh` builds `bin/thorn`; `tests/all.sh` | offline suite passes except the three tests that need clang and the maintainer's static native libraries (library, upgrade, cache-trust) |
+| hex (`site/scripts/annotate`) | `bun scripts/annotate/wasm.ts` with `BLOOD=blood-rs`, or the two `build --target wasm32-unknown-unknown` commands | both modules build; every export agrees bit for bit with the shipped `studio.wasm` and `annotate-sfx.wasm` on random inputs, and the page's own audio and studio code produce identical output |
+
+## Wasm target
+
+The generator covers the language hex uses: integer and float scalars with
+checked or `@overflow(wrap)` arithmetic, structs with defaults, enums with
+payloads, `Option`, tuples, fixed arrays, slices, `mut` parameters, closures
+(through a function table), `match`, loops and constants. Slices pass as
+(address, length); aggregates by address; an aggregate result through a
+leading address parameter. The runtime exports `memory`, `blood_alloc`,
+`blood_free`, `__blood_last_trap_ptr` and `__wasm_call_ctors`, and the module
+has no imports.
+
+Float functions are ports of the std library's own algorithms
+(`src/wasm_math.blood`), so results match the real compiler's output exactly.
+Two cases differ by up to an ulp: f32 `sin`/`cos` of arguments of 10,000 or more
+and f64 ones of 2^26 or more (Payne–Hanek reduction), and `pow`.

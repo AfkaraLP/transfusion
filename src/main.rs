@@ -130,6 +130,47 @@ fn load_program(root: &Path) -> Result<Program, String> {
 }
 
 /// Load path dependencies of loaded packages that are not loaded yet.
+mod pkg_store {
+    include!(concat!(env!("OUT_DIR"), "/pkg_store.rs"));
+}
+
+/// The package store: pkg/ beside the binary, else the copy built into it, unpacked once into the
+/// user's cache.
+fn store_dir() -> PathBuf {
+    let beside = exe_dir().join("pkg");
+    if beside.is_dir() {
+        return beside;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (name, data) in pkg_store::PKG_STORE {
+        for b in name.as_bytes().iter().chain(data.iter()) {
+            h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = cache.join("blood-rs").join(format!("pkg-{:016x}", h));
+    if dir.is_dir() {
+        return dir;
+    }
+    // unpack beside the final name, then rename: a concurrent run sees all or nothing
+    let tmp = cache.join("blood-rs").join(format!("pkg-{:016x}.{}", h, std::process::id()));
+    let ok = (|| -> std::io::Result<()> {
+        for (name, data) in pkg_store::PKG_STORE {
+            let p = tmp.join(name);
+            std::fs::create_dir_all(p.parent().unwrap())?;
+            std::fs::write(&p, data)?;
+        }
+        std::fs::rename(&tmp, &dir)
+    })();
+    if ok.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    dir
+}
+
 fn load_deps(prog: &mut Program) -> Result<(), String> {
     let mut i = 0;
     while i < prog.packages.len() {
@@ -148,7 +189,7 @@ fn load_deps(prog: &mut Program) -> Result<(), String> {
                     cands.push(PathBuf::from(s).join(&name));
                 }
             }
-            cands.push(exe_dir().join("pkg").join(&name));
+            cands.push(store_dir().join(&name));
             for c in cands {
                 if c.join("package.blood").exists() {
                     prog.load_package(&c)?;
@@ -159,7 +200,7 @@ fn load_deps(prog: &mut Program) -> Result<(), String> {
         i += 1;
         if i == prog.packages.len() {
             // packages from the store that sources name without declaring them
-            let store = exe_dir().join("pkg");
+            let store = store_dir();
             let names: Vec<String> = std::fs::read_dir(&store)
                 .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
                 .unwrap_or_default();
@@ -317,6 +358,11 @@ fn cmd_test(root: &Path, filter: Option<String>, files: Vec<String>) -> i32 {
         }
         if let Some(k) = &filter {
             if !t.name.contains(k.as_str()) {
+                continue;
+            }
+        }
+        if let Ok(skip) = std::env::var("BLOOD_TEST_SKIP") {
+            if skip.split('|').any(|k| !k.is_empty() && t.name.contains(k)) {
                 continue;
             }
         }
@@ -705,7 +751,7 @@ fn main_inner() -> i32 {
             run_entry(prog, &entry, rest, &[])
         }
         _ => {
-            eprintln!("usage: blood [--version|load|check|test [-k NAME] [FILE]|build ENTRY -o OUT|run [ENTRY] [ARGS]]");
+            eprintln!("usage: blood [--db STORE] [--version|load [DIR]|check|test [-k NAME] [FILE]|build ENTRY [--target wasm32-unknown-unknown] -o OUT|run [ENTRY] [ARGS]]");
             2
         }
     }
@@ -748,6 +794,7 @@ fn ensure_stack() -> bool {
 }
 
 fn main() {
+    interp::start_profiler();
     if ensure_stack() {
         if std::env::var_os("BLOOD_RS_REEXEC").is_some() {
             unsafe { std::env::remove_var("BLOOD_RS_REEXEC") };
