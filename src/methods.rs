@@ -125,12 +125,7 @@ pub fn builtin_field(it: &mut Interp, v: &Value, f: Sym) -> R<Value> {
 }
 
 pub fn conv_int(it: &Interp, v: i128, t: IntTy) -> R<Value> {
-    if v < t.min() || v > t.max() {
-        if it.wrap {
-            return Ok(Value::Int(t.wrap(v), t));
-        }
-        return trap(format!("integer conversion overflow: {} does not fit {}", v, t.name()));
-    }
+    let _ = it;
     Ok(Value::Int(t.wrap(v), t))
 }
 
@@ -917,7 +912,7 @@ fn list_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut Vec<Value>
     }
     macro_rules! r {
         () => {
-            match recv {
+            match &*recv {
                 Value::List(l) => &**l,
                 _ => unreachable!(),
             }
@@ -1107,7 +1102,7 @@ fn map_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut Vec<Value>,
     }
     macro_rules! r {
         () => {
-            match recv {
+            match &*recv {
                 Value::Map(m) => &**m,
                 _ => unreachable!(),
             }

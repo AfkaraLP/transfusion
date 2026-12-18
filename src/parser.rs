@@ -1036,7 +1036,8 @@ impl Parser {
             } else if self.is_punct("?.") && !nl {
                 self.advance();
                 let name = self.ident()?;
-                e = Expr::new(ExprKind::OptField(Box::new(e), name), line);
+                let t = Expr::new(ExprKind::Try(Box::new(e)), line);
+                e = Expr::new(ExprKind::Field(Box::new(t), name), line);
             } else if self.is_punct("(") && !nl {
                 let args = self.call_args()?;
                 e = Expr::new(ExprKind::Call(Box::new(e), args), line);

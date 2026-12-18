@@ -13,8 +13,8 @@ pub fn call_native(it: &mut Interp, id: u32, args: &mut Vec<Value>, targs: &[RTy
 
 // ---------------- argument helpers ----------------
 
+const UNIT: Value = Value::Unit;
 pub fn arg(a: &[Value], i: usize) -> &Value {
-    static UNIT: Value = Value::Unit;
     a.get(i).unwrap_or(&UNIT)
 }
 

@@ -12,6 +12,7 @@ pub struct CompiledFn {
     pub ret: RType,
     pub body: Node,
     pub requires: Vec<Node>,
+    pub wrap: bool,
 }
 
 pub struct LayerInit {

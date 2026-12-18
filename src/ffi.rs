@@ -418,6 +418,7 @@ pub fn call_extern(it: &mut Interp, ns: &[String], decl: &FnDecl, sym: &str, arg
                 let old = args[i].clone();
                 args[i] = decode(&c, &old, &buf, 0);
             }
+            Back::None => {}
         }
     }
     drop(keep_c);
@@ -472,9 +473,9 @@ fn is_u8_slice_like_param(_t: &TypeExpr) -> bool {
 }
 
 /// Compile and load C sources of a package (Ffi.common.c_sources) as a shared object.
-pub fn build_c_sources(it: &mut Interp, pkg_dir: &std::path::Path, sources: &[String]) -> Result<(), String> {
+pub fn build_c_sources(it: &mut Interp, pkg_dir: &std::path::Path, sources: &[String]) -> Result<std::path::PathBuf, String> {
     if sources.is_empty() {
-        return Ok(());
+        return Err("no sources".into());
     }
     let cache = std::env::var("XDG_CACHE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| {
         std::path::PathBuf::from(std::env::var("HOME").unwrap_or("/tmp".into())).join(".cache")
@@ -487,17 +488,33 @@ pub fn build_c_sources(it: &mut Interp, pkg_dir: &std::path::Path, sources: &[St
         let data = std::fs::read(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
         key.push_str(&hex(&crate::codec::sha256(&data)[..8]));
     }
-    let out = dir.join(format!("lib{}.so", &hex(&crate::codec::sha256(key.as_bytes())[..12])));
+    key.push_str("v2");
+    let tag = hex(&crate::codec::sha256(key.as_bytes())[..12]);
+    let out = dir.join(format!("lib{}.so", &tag));
     if !out.exists() {
+        let src_dir = dir.join(format!("src-{}", &tag));
+        let _ = std::fs::create_dir_all(&src_dir);
         let mut cmd = std::process::Command::new(std::env::var("CC").unwrap_or("cc".into()));
-        cmd.arg("-shared").arg("-fPIC").arg("-O2").arg("-o").arg(&out);
+        let tmp_out = dir.join(format!("lib{}.so.tmp{}", &tag, std::process::id()));
+        cmd.arg("-shared").arg("-fPIC").arg("-O2").arg("-w").arg("-o").arg(&tmp_out);
         for s in sources {
-            cmd.arg(pkg_dir.join(s));
+            let p = pkg_dir.join(s);
+            let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+            // the symbols must be visible to dlsym
+            let text = text.replace("visibility(\"hidden\")", "visibility(\"default\")");
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            let dst = src_dir.join(&name);
+            std::fs::write(&dst, text).map_err(|e| e.to_string())?;
+            cmd.arg("-I").arg(p.parent().unwrap());
+            cmd.arg(&dst);
         }
+        cmd.arg("-lm").arg("-lpthread");
         let st = cmd.status().map_err(|e| format!("cc: {}", e))?;
         if !st.success() {
             return Err("C compilation failed".into());
         }
+        std::fs::rename(&tmp_out, &out).map_err(|e| e.to_string())?;
     }
-    it.ffi.load_lib(&out.to_string_lossy())
+    it.ffi.load_lib(&out.to_string_lossy())?;
+    Ok(out)
 }

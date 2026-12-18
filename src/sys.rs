@@ -714,7 +714,8 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     nat!(v, "svc:std.sys.Fs.append", |it, a, t| {
         use std::io::Write;
         let p = st(a, 0)?;
-        match std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(&bs(a, 1)?)) {
+        let d = bs(a, 1)?.into_owned();
+        match std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(&d)) {
             Ok(_) => Ok(Value::Unit),
             Err(e) => Err(it.from_io(e, &p)),
         }

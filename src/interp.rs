@@ -65,6 +65,7 @@ pub struct Interp {
     pub self_path: String,
     pub hot: std::collections::HashMap<u64, Value>,
     pub hot_next: u64,
+    pub wrap: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +93,7 @@ impl Interp {
             self_path: String::new(),
             hot: Default::default(),
             hot_next: 1,
+            wrap: false,
         }
     }
 
@@ -179,6 +181,7 @@ impl Interp {
         }
         self.frames.push(frame);
         let saved = self.cur;
+        let saved_wrap = std::mem::replace(&mut self.wrap, cf.wrap);
         self.cur = self.frames.len() - 1;
         let mut res = Ok(Value::Unit);
         for r in &cf.requires {
@@ -202,8 +205,15 @@ impl Interp {
             };
         }
         self.cur = saved;
+        self.wrap = saved_wrap;
         let frame = self.frames.pop().unwrap();
         self.depth -= 1;
+        if let Err(Ctrl::Trap(m)) = &mut res {
+            if m.matches("\n  in ").count() < 10 && m != "BYTES_INDEX" && m != "PSEUDO_FIELD" {
+                m.push_str("\n  in ");
+                m.push_str(&cf.name);
+            }
+        }
         let v = res?;
         let v = self.coerce(v, &cf.ret)?;
         let params: Vec<Value> = if cf.params.iter().any(|p| p.1 == Mode::Mut) {
@@ -306,6 +316,10 @@ impl Interp {
         }
         if sd.is_std {
             let name = format!("{}.{}", sd.name, sym_str(m));
+            if let Some(id) = prog.svc_natives.get(&name) {
+                let v = crate::stdlib::call_native(self, *id, &mut args, &[])?;
+                return Ok((v, args));
+            }
             if let Some(ItemRef::Native(id)) = prog.items.get(&name) {
                 let v = crate::stdlib::call_native(self, *id, &mut args, &[])?;
                 return Ok((v, args));
@@ -444,7 +458,7 @@ impl Interp {
                             let (v, _) = self.call_fn(fid, vals)?;
                             return Ok(v);
                         }
-                        trap(format!("line {}: calling non-function {}", line, fv.kind_name()))
+                        trap(format!("line {}: calling non-function {}", line, self.debug_value(&fv)))
                     }
                 }
             }
@@ -596,7 +610,10 @@ impl Interp {
     }
 
     pub fn take_place(&mut self, p: &Place) -> R<Value> {
-        self.modify_place(p, |v| Ok(std::mem::take(v)))
+        match self.modify_place(p, |v| Ok(std::mem::take(v))) {
+            Err(Ctrl::Trap(m)) if m == "BYTES_INDEX" || m == "PSEUDO_FIELD" => self.peek_slow(p),
+            r => r,
+        }
     }
 
     pub fn put_place(&mut self, p: &Place, val: Value) -> R<()> {
@@ -604,17 +621,28 @@ impl Interp {
             return Ok(());
         }
         let mut val = Some(val);
-        self.modify_place(p, |v| {
+        let r = self.modify_place(p, |v| {
             *v = val.take().unwrap();
             Ok(())
-        })
+        });
+        match r {
+            Err(Ctrl::Trap(m)) if m == "PSEUDO_FIELD" => Ok(()),
+            Err(Ctrl::Trap(m)) if m == "BYTES_INDEX" => {
+                let v = val.take().unwrap();
+                if matches!(v, Value::Int(..)) { self.assign_byte(p, v) } else { Ok(()) }
+            }
+            r => r,
+        }
     }
 
     pub fn peek_place(&mut self, p: &Place) -> R<Value> {
         match p {
             Place::Local(s) => Ok(self.frames[self.cur][*s as usize].clone()),
             Place::Temp(n) => self.eval(n),
-            _ => self.modify_place(p, |v| Ok(v.clone())),
+            _ => match self.modify_place(p, |v| Ok(v.clone())) {
+                Err(Ctrl::Trap(m)) if m == "BYTES_INDEX" || m == "PSEUDO_FIELD" => self.peek_slow(p),
+                r => r,
+            },
         }
     }
 
@@ -742,8 +770,10 @@ fn navigate<'a>(prog: &Program, mut v: &'a mut Value, keys: &[PathKey], _elems: 
                     None => {
                         if let Value::Tuple(_) = v {
                             sym_str(*f).parse::<usize>().unwrap_or(usize::MAX)
-                        } else {
+                        } else if matches!(v, Value::Struct(_) | Value::Enum(_)) {
                             return trap(format!("no field {} on {}", sym_str(*f), describe(prog, v)));
+                        } else {
+                            return trap("PSEUDO_FIELD");
                         }
                     }
                 };
@@ -777,8 +807,7 @@ fn navigate<'a>(prog: &Program, mut v: &'a mut Value, keys: &[PathKey], _elems: 
                         }
                         m.get_mut(i).unwrap()
                     }
-                    Value::Bytes(_) => {
-                        // assignments to bytes are handled by the caller (set_byte); emulate via temp
+                    Value::Bytes(_) | Value::Str(_) | Value::CStr(_) => {
                         return trap("BYTES_INDEX");
                     }
                     _ => return trap(format!("cannot index into {}", v.kind_name())),
@@ -859,7 +888,7 @@ impl Interp {
             Node::Not(x) => match self.eval(x)? {
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 Value::Int(b, t) => Ok(Value::Int(t.wrap(!(int_val(b, t))), t)),
-                other => trap(format!("cannot apply ! to {}", other.kind_name())),
+                other => trap(format!("cannot apply ! to {} ({}) frame={:?}", other.kind_name(), self.debug_value(&other), self.frames[self.cur].iter().map(|v| self.debug_value(v).chars().take(40).collect::<String>()).collect::<Vec<_>>())),
             },
             Node::BitNot(x) => match self.eval(x)? {
                 Value::Int(b, t) => Ok(Value::Int(t.wrap(!(int_val(b, t))), t)),
@@ -1424,6 +1453,7 @@ impl Interp {
                 let n = sym_str(f);
                 match &*n {
                     "len" => Ok(Value::u64(s.len() as u64)),
+                    "items" => Ok(v.clone()),
                     _ => trap(format!("no field {} on {}", n, v.kind_name())),
                 }
             }
@@ -1431,6 +1461,7 @@ impl Interp {
                 let n = sym_str(f);
                 match &*n {
                     "len" => Ok(Value::u64(l.len() as u64)),
+                    "items" => Ok(v.clone()),
                     _ => trap(format!("no field {} on list", n)),
                 }
             }
@@ -1678,7 +1709,7 @@ impl Interp {
             let apply = |v: &mut Value| -> R<()> {
                 let target = navigate(&prog, v, init, elems)?;
                 match target {
-                    Value::Bytes(b) => {
+                    Value::Bytes(b) | Value::Str(b) => {
                         let b = Rc::make_mut(b);
                         if ix < 0 || ix as usize >= b.len() {
                             return trap(format!("index out of bounds: the len is {} but the index is {}", b.len(), ix));
@@ -1702,6 +1733,33 @@ impl Interp {
             }
         }
         trap("bad byte assignment")
+    }
+
+    /// Read a place by evaluating it step by step (for pseudo fields and bytes).
+    fn peek_slow(&mut self, p: &Place) -> R<Value> {
+        match p {
+            Place::Path(root, elems) => {
+                let mut v = match &**root {
+                    Place::Local(s) => self.frames[self.cur][*s as usize].clone(),
+                    Place::LayerVar(s) => match &self.cur_layer {
+                        Some(i) => i.vars.borrow()[*s as usize].clone(),
+                        None => return trap("layer variable outside layer"),
+                    },
+                    other => self.peek_place(other)?,
+                };
+                for e in elems {
+                    v = match e {
+                        PathElem::Field(f, _) => self.get_field(&v, *f)?,
+                        PathElem::Index(n) => {
+                            let iv = self.eval(n)?;
+                            index_value(&v, &iv)?
+                        }
+                    };
+                }
+                Ok(v)
+            }
+            other => self.peek_place(other),
+        }
     }
 
     fn peek_byte(&mut self, p: &Place) -> R<Value> {
@@ -1984,7 +2042,11 @@ impl Interp {
                             return Ok(if e.var == 0 { Value::some(e.fields[0].clone()) } else { Value::none() });
                         }
                     }
-                    Ok(v)
+                    if matches!(v, Value::Unit) {
+                        return Ok(v);
+                    }
+                    let x = self.coerce(v, inner)?;
+                    Ok(Value::some(x))
                 }
             },
             (RType::Enum(en), Value::Dot(d)) => self.resolve_dot(*en, d),
@@ -2235,6 +2297,25 @@ pub fn make_range(l: Option<Value>, h: Option<Value>, incl: bool) -> R<Value> {
 }
 
 pub fn index_value(bv: &Value, iv: &Value) -> R<Value> {
+    if let Value::Range(r) = iv {
+        let (l, h) = (r.0, r.1);
+        let len = match bv {
+            Value::Str(s) | Value::Bytes(s) | Value::CStr(s) => s.len(),
+            Value::List(l) => l.len(),
+            _ => return trap(format!("cannot slice {}", bv.kind_name())),
+        } as i128;
+        let h = if h == i64::MAX as i128 { len } else { h };
+        if l < 0 || h > len || l > h {
+            return trap(format!("slice index {}..{} out of range for length {}", l, h, len));
+        }
+        let (l, h) = (l as usize, h as usize);
+        return Ok(match bv {
+            Value::Str(s) => Value::Str(Rc::new(s[l..h].to_vec())),
+            Value::Bytes(s) | Value::CStr(s) => Value::Bytes(Rc::new(s[l..h].to_vec())),
+            Value::List(v) => Value::List(Rc::new(v[l..h].to_vec())),
+            _ => unreachable!(),
+        });
+    }
     match bv {
         Value::Map(m) => match m.get(iv) {
             Some(v) => Ok(v.clone()),

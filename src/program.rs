@@ -139,6 +139,8 @@ pub struct Program {
     pub layers: Vec<LayerDef>,
     pub tests: Vec<TestDef>,
     pub natives: Vec<&'static str>,
+    pub native_fns: Vec<crate::stdlib::NativeFn>,
+    pub svc_natives: HashMap<String, u32>,
     pub items: HashMap<String, ItemRef>,
     pub namespaces: HashSet<String>,
     pub packages: Vec<PackageInfo>,
@@ -154,9 +156,15 @@ fn join(p: &[String]) -> String {
 impl Program {
     pub fn new() -> Program {
         let mut p = Program::default();
-        for (i, name) in crate::stdlib::NATIVE_NAMES.iter().enumerate() {
+        for (name, f) in crate::stdlib::natives() {
+            let id = p.native_fns.len() as u32;
+            p.native_fns.push(f);
             p.natives.push(name);
-            p.declare(name.to_string(), ItemRef::Native(i as u32));
+            if let Some(rest) = name.strip_prefix("svc:") {
+                p.svc_natives.insert(rest.to_string(), id);
+            } else {
+                p.declare(name.to_string(), ItemRef::Native(id));
+            }
         }
         // builtin enums with fixed ids
         p.load_source("<prelude>", crate::prelude::PRELUDE.as_bytes(), "std");
@@ -654,6 +662,38 @@ pub fn manifest_strings(e: &Expr, field: &str) -> Vec<String> {
             for i in items {
                 if let Some(s) = lit_str(i) {
                     out.push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Dependencies declared in a package manifest: (name, optional relative path).
+pub fn package_deps(dir: &Path) -> Vec<(String, Option<String>)> {
+    let pf = dir.join("package.blood");
+    let src = match std::fs::read(&pf) {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    let sf = match crate::parser::parse_source(&pf.to_string_lossy(), &src) {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    let m = match sf.manifest {
+        Some(m) => m,
+        None => return vec![],
+    };
+    let mut out = vec![];
+    if let ExprKind::StructLit(_, fields, _) = &m.kind {
+        for (n, v) in fields {
+            if n == "deps" {
+                if let ExprKind::Array(items) = &v.kind {
+                    for i in items {
+                        if let Some(name) = manifest_str(i, "name") {
+                            out.push((name, manifest_str(i, "path")));
+                        }
+                    }
                 }
             }
         }

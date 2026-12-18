@@ -10,6 +10,7 @@ pub struct Compiler<'p> {
     pub prog: &'p Program,
     pub ns: Vec<String>,
     scopes: Vec<Vec<(String, u32)>>,
+    or_binds: Option<Vec<(String, u32)>>,
     pub nslots: u32,
     layer_vars: Vec<(String, u32)>,
     wrap: bool,
@@ -49,7 +50,7 @@ pub fn expr_path(e: &Expr) -> Option<Vec<String>> {
 
 impl<'p> Compiler<'p> {
     pub fn new(prog: &'p Program, ns: Vec<String>, file: Rc<str>) -> Compiler<'p> {
-        Compiler { prog, ns, scopes: vec![vec![]], nslots: 0, layer_vars: vec![], wrap: false, errors: vec![], file, loop_state: vec![] }
+        Compiler { prog, ns, scopes: vec![vec![]], or_binds: None, nslots: 0, layer_vars: vec![], wrap: false, errors: vec![], file, loop_state: vec![] }
     }
 
     fn err(&mut self, line: u32, msg: impl Into<String>) -> Node {
@@ -65,6 +66,11 @@ impl<'p> Compiler<'p> {
         self.scopes.pop();
     }
     pub fn declare(&mut self, name: &str) -> u32 {
+        if let Some(b) = &self.or_binds {
+            if let Some((_, s)) = b.iter().find(|(n, _)| n == name) {
+                return *s;
+            }
+        }
         let s = self.nslots;
         self.nslots += 1;
         self.scopes.last_mut().unwrap().push((name.to_string(), s));
@@ -119,7 +125,7 @@ impl<'p> Compiler<'p> {
         };
         let ret = c.rtype(&decl.ret);
         (
-            CompiledFn { name: Rc::from(f.name.as_str()), nslots: c.nslots, params, ret, body, requires },
+            CompiledFn { name: Rc::from(f.name.as_str()), nslots: c.nslots, params, ret, body, requires, wrap: c.wrap },
             c.errors,
         )
     }
@@ -133,7 +139,7 @@ impl<'p> Compiler<'p> {
             params.push((s, p.mode, c.rtype(&p.ty)));
         }
         let body = c.block(&t.decl.body);
-        (CompiledFn { name: Rc::from(t.name.as_str()), nslots: c.nslots, params, ret: RType::Any, body, requires: vec![] }, c.errors)
+        (CompiledFn { name: Rc::from(t.name.as_str()), nslots: c.nslots, params, ret: RType::Any, body, requires: vec![], wrap: false }, c.errors)
     }
 
     pub fn compile_layer_init(prog: &Program, lid: u32) -> (LayerInit, Vec<String>) {
@@ -866,7 +872,25 @@ impl<'p> Compiler<'p> {
             }
             ast::Pat::Tuple(ps) => Pat::Tuple(ps.iter().map(|p| self.pattern(p)).collect()),
             ast::Pat::Slice(ps) => Pat::Tuple(ps.iter().map(|p| self.pattern(p)).collect()),
-            ast::Pat::Or(ps) => Pat::Or(ps.iter().map(|p| self.pattern(p)).collect()),
+            ast::Pat::Or(ps) => {
+                // all alternatives bind the same names to the same slots
+                let mark = self.scopes.last().map(|s| s.len()).unwrap_or(0);
+                let mut out = vec![];
+                let mut first_binds: Vec<(String, u32)> = vec![];
+                for (i, p) in ps.iter().enumerate() {
+                    if i == 0 {
+                        out.push(self.pattern(p));
+                        first_binds = self.scopes.last().unwrap()[mark..].to_vec();
+                    } else {
+                        self.or_binds = Some(first_binds.clone());
+                        out.push(self.pattern(p));
+                        self.or_binds = None;
+                        self.scopes.last_mut().unwrap().truncate(mark);
+                        self.scopes.last_mut().unwrap().extend(first_binds.iter().cloned());
+                    }
+                }
+                Pat::Or(out)
+            }
             ast::Pat::Variant { path, dot, payload } => {
                 if *dot {
                     let name = path[0].as_str();
