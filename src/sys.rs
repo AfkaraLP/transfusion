@@ -527,6 +527,33 @@ fn set_field(it: &Interp, v: &mut Value, name: &str, x: Value) {
     }
 }
 
+/// Copy `from` to `to` only if `to` does not exist, so that it appears whole: copy to a temporary
+/// file beside it, then hard-link that into place, which fails if `to` exists. Where hard links
+/// are refused, create `to` exclusively and copy into it.
+fn copy_new(from: &str, to: &str) -> std::io::Result<u64> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dest = std::path::Path::new(to);
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dest.with_file_name(format!(".{}.{}.{}.copy", name, std::process::id(), n));
+    let copied = std::fs::copy(from, &tmp)?;
+    let linked = std::fs::hard_link(&tmp, dest);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(copied),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut src = std::fs::File::open(from)?;
+            let perm = src.metadata()?.permissions();
+            let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(perm.mode()).open(dest)?;
+            let n = std::io::copy(&mut src, &mut dst)?;
+            dst.set_permissions(std::fs::Permissions::from_mode(perm.mode()))?;
+            Ok(n)
+        }
+    }
+}
+
 fn cstrs(v: &[String]) -> (Vec<CString>, Vec<*const libc::c_char>) {
     let cs: Vec<CString> = v.iter().map(|s| cpath(s)).collect();
     let mut ps: Vec<*const libc::c_char> = cs.iter().map(|c| c.as_ptr()).collect();
@@ -852,8 +879,13 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     nat!(v, "svc:std.sys.Fs.copy_file_with", |it, a, t| {
         let (x, y) = (st(a, 0)?, st(a, 1)?);
         let ow = it.sfield(arg(a, 2), "overwrite");
-        if it.variant_name(&ow).as_deref() == Some("FailIfExists") && lstat(&y).is_ok() {
-            return Err(it.io_err(libc::EEXIST, &y));
+        if it.variant_name(&ow).as_deref() == Some("FailIfExists") {
+            // check and create in one step: tasks and processes may race to publish the same path
+            return match copy_new(&x, &y) {
+                Ok(n) => Ok(Value::u64(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(it.io_err(libc::EEXIST, &y)),
+                Err(e) => Err(it.from_io(e, &x)),
+            };
         }
         match std::fs::copy(&x, &y) {
             Ok(n) => Ok(Value::u64(n)),

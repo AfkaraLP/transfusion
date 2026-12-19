@@ -91,6 +91,8 @@ pub struct Interp {
     pub err_finals: Option<Vec<Value>>,
     pub prog: Rc<Program>,
     pub frames: Vec<Vec<Value>>,
+    /// Emptied frames kept for reuse, to save an allocation per call.
+    pub spare_frames: Vec<Vec<Value>>,
     pub cur: usize,
     pub cur_layer: Option<Rc<LayerInst>>,
     pub handlers: Handlers,
@@ -125,6 +127,7 @@ impl Interp {
         Interp {
             prog,
             frames: vec![vec![]],
+            spare_frames: Vec::new(),
             cur: 0,
             cur_layer: None,
             handlers: None,
@@ -160,6 +163,7 @@ impl Interp {
         Interp {
             prog: self.prog.clone(),
             frames: self.frames.clone(),
+            spare_frames: Vec::new(),
             cur: self.cur,
             cur_layer: self.cur_layer.clone(),
             handlers: self.handlers.clone(),
@@ -347,13 +351,29 @@ impl Interp {
     }
 
     fn with_frame<T>(&mut self, n: usize, f: impl FnOnce(&mut Interp) -> R<T>) -> R<T> {
-        self.frames.push(vec![Value::Unit; n]);
+        let frame = self.new_frame(n);
+        self.frames.push(frame);
         let saved = self.cur;
         self.cur = self.frames.len() - 1;
         let r = f(self);
         self.cur = saved;
-        self.frames.pop();
+        let frame = self.frames.pop().unwrap();
+        self.free_frame(frame);
         r
+    }
+
+    /// A frame of `n` unit slots, reusing a spare one.
+    fn new_frame(&mut self, n: usize) -> Vec<Value> {
+        let mut f = self.spare_frames.pop().unwrap_or_default();
+        f.resize(n, Value::Unit);
+        f
+    }
+
+    fn free_frame(&mut self, mut f: Vec<Value>) {
+        f.clear();
+        if self.spare_frames.len() < 256 && f.capacity() <= 4096 {
+            self.spare_frames.push(f);
+        }
     }
 
     // ---------------- calls ----------------
@@ -366,7 +386,7 @@ impl Interp {
                 args.resize(cf.params.len(), Value::Unit);
             }
         }
-        let mut frame = vec![Value::Unit; (cf.nslots as usize).max(args.len())];
+        let mut frame = self.new_frame((cf.nslots as usize).max(args.len()));
         let nparams = cf.params.len();
         for (i, a) in args.into_iter().enumerate() {
             if i < nparams {
@@ -415,7 +435,7 @@ impl Interp {
         }
         self.cur = saved;
         self.wrap = saved_wrap;
-        let frame = self.frames.pop().unwrap();
+        let mut frame = self.frames.pop().unwrap();
         self.stack.pop();
         self.depth -= 1;
         if let Err(Ctrl::Trap(m)) = &mut res {
@@ -424,16 +444,17 @@ impl Interp {
                 m.push_str(&cf.name);
             }
         }
-        if res.is_err() && cf.params.iter().any(|p| p.1 == Mode::Mut) {
-            self.err_finals = Some(cf.params.iter().map(|p| frame[p.0 as usize].clone()).collect());
+        // the frame is done with: move the parameters' final values out of it
+        let has_mut = cf.params.iter().any(|p| p.1 == Mode::Mut);
+        let finals =
+            |frame: &mut Vec<Value>| -> Vec<Value> { cf.params.iter().map(|p| std::mem::take(&mut frame[p.0 as usize])).collect() };
+        if res.is_err() && has_mut {
+            self.err_finals = Some(finals(&mut frame));
         }
+        let params: Vec<Value> = if has_mut && res.is_ok() { finals(&mut frame) } else { vec![] };
+        self.free_frame(frame);
         let v = res?;
         let v = self.coerce(v, &cf.ret)?;
-        let params: Vec<Value> = if cf.params.iter().any(|p| p.1 == Mode::Mut) {
-            cf.params.iter().map(|p| frame[p.0 as usize].clone()).collect()
-        } else {
-            vec![]
-        };
         Ok((v, params))
     }
 
