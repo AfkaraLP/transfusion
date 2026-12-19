@@ -1,61 +1,14 @@
 namespace __wasm
 
-// Floating-point functions for the wasm target, which has no libm: ports of fdlibm (as in musl).
+// Floating-point functions for the wasm target, which has no libm. Each follows the algorithm of the
+// shipped hex modules bit for bit: fdlibm (as in musl) where they use it, their own code elsewhere.
 
-const TOINT: f64 = 6755399441055744.0
-const PIO2_1: f64 = 1.57079632673412561417e+00
-const PIO2_2: f64 = 6.07710050630396597660e-11
-const PIO2_2T: f64 = 2.02226624879595063154e-21
-const PIO2_3: f64 = 2.02226624871116645580e-21
-const PIO2_3T: f64 = 8.47842766036889956997e-32
-const INVPIO2: f64 = 6.36619772367581382433e-01
 const PIO4: f64 = 0.785398163397448309616
 const PI: f64 = 3.14159265358979311600e+00
 const PI_LO: f64 = 1.2246467991473531772e-16
 const LN2_HI: f64 = 6.93147180369123816490e-01
 const LN2_LO: f64 = 1.90821492927058770002e-10
 const INVLN2: f64 = 1.44269504088896338700e+00
-
-fn ksin(x: f64, y: f64, iy: i32) -> f64 {
-    let z = x * x
-    let w = z * z
-    let r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * 2.75573137070700676789e-06) + z * w * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)
-    let v = z * x
-    if iy == 0 {
-        return x + v * (-1.66666666666666324348e-01 + z * r)
-    }
-    x - ((z * (0.5 * y - v * r) - y) - v * -1.66666666666666324348e-01)
-}
-
-fn kcos(x: f64, y: f64) -> f64 {
-    let z = x * x
-    let w = z * z
-    let r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * 2.48015872894767294178e-05)) + w * w * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11))
-    let hz = 0.5 * z
-    let w2 = 1.0 - hz
-    w2 + (((1.0 - w2) - hz) + (z * r - x * y))
-}
-
-/// x reduced by a multiple n of pi/2: x - n*pi/2 = y0 + y1.
-fn rem_pio2(x: f64, mut y0: f64, mut y1: f64) -> i32 {
-    let f = (x * INVPIO2 + TOINT) - TOINT
-    let n = f.to_i32()
-    let mut r = x - f * PIO2_1
-    let mut t = r
-    let mut w = f * PIO2_2
-    r = t - w
-    w = f * PIO2_2T - ((t - r) - w)
-    t = r
-    w = f * PIO2_3
-    r = t - w
-    w = f * PIO2_3T - ((t - r) - w)
-    let y = r - w
-    y0 = y
-    y1 = (r - y) - w
-    n
-}
-
-
 
 fn tan(x: f64) -> f64 { sin(x) / cos(x) }
 
@@ -445,6 +398,120 @@ fn reduce64(x: f64, mut r: f64) -> i64 {
     n
 }
 
+/// The 64 bits of the 320-bit product `r` (ten 32-bit limbs, most significant first) that start
+/// `s` bits above its lowest bit.
+fn pi_window(r: [u64; 10], s: u64) -> u64 {
+    let k = (s >> 5u64).to_u32()
+    let sh = s & 31u64
+    let lo = r[9u32 - k]
+    let mid = r[8u32 - k]
+    if sh == 0u64 {
+        return (mid << 32u64) | lo
+    }
+    let hi: u64 = if s <= 255u64 { r[7u32 - k] } else { 0u64 }
+    (mid << (32u64 - sh)) | (lo >> sh) | (hi << (64u64 - sh))
+}
+
+/// The 128-bit binary fraction a:b times pi/2, rounded to a double.
+@overflow(wrap)
+fn frac_pio2(a0: u64, b0: u64) -> f64 {
+    if (a0 | b0) == 0u64 {
+        return 0.0
+    }
+    let mut a = a0
+    let mut b = b0
+    let mut n = 0u64
+    if a != 0u64 {
+        n = a.leading_zeros().to_u64()
+        if n != 0u64 {
+            a = (a << n) | (b >> (64u64 - n))
+            b = b << n
+        }
+    } else {
+        let c = b.leading_zeros().to_u64()
+        a = b << c
+        n = c + 64u64
+        b = 0u64
+    }
+    let x1 = (a >> 38u64).to_f64() * 1.4901161193847656e-8
+    let x2 = ((a >> 12u64) & 67108863u64).to_f64() * 2.220446049250313e-16
+    let x3 = (((a << 14u64) & 67092480u64) | (b >> 50u64)).to_f64() * 3.308722450212111e-24
+    let p6 = x1 * 9.920935739593517e-10
+    let p9 = x2 * 1.570796325802803
+    let s3 = p6 + p9
+    let p7 = x1 * 1.570796325802803
+    let s5 = s3 + p7
+    let s10 = s5 - p7
+    let t1 = ((x1 * 5.721188709663575e-18) + (x2 * 9.920935739593517e-10)) + (x3 * 1.570796325802803)
+    let d4 = s3 - p6
+    let e3 = ((s3 - s10) + (p7 + (s10 - s5))) + (t1 + ((p9 - d4) + (p6 + (d4 - s3))))
+    (s5 + e3) * std.f64.from_bits((n << 52u64) ^ 0x3ff0000000000000u64)
+}
+
+/// Payne-Hanek reduction of a large finite positive f64 (>= 2^26) by pi/2: the remainder in radians
+/// and, in `q`, the quadrant. A port of the shipped modules' table-driven reduction.
+@overflow(wrap)
+fn reduce_large(x: f64, mut q: i64) -> f64 {
+    let t: [u32; 38] = [
+        2734261102u32, 1313084713u32, 4230436817u32, 4113882560u32, 3680671129u32, 1011060801u32, 4266746795u32, 3736847713u32,
+        3072618042u32, 1112396512u32, 105459434u32, 164729372u32, 4263373596u32, 2972297022u32, 3900847605u32, 784024708u32,
+        3919343654u32, 3026157121u32, 965858873u32, 2203269620u32, 2625920907u32, 3187222587u32, 536385535u32, 3724908559u32,
+        4012839307u32, 1510632735u32, 1832287951u32, 667617719u32, 1330003814u32, 2657085997u32, 1965537991u32, 3957715323u32,
+        1023883767u32, 2320667370u32, 1811636145u32, 529358088u32, 1443049542u32, 4235946923u32,
+    ]
+    let u = x.to_bits()
+    let e = (u >> 52u64) & 2047u64
+    let idx: u64 = if e > 1108u64 { (e - 1077u64) >> 5u64 } else { 0u64 }
+    let k = idx.to_u32()
+    let m = 0xffffffffu64
+    let lo = u & m
+    let mh = ((u >> 32u64) & 0xfffffu64) | 0x100000u64
+    let w0 = t[k].to_u64()
+    let w1 = t[k + 1u32].to_u64()
+    let w2 = t[k + 2u32].to_u64()
+    let w3 = t[k + 3u32].to_u64()
+    let w4 = t[k + 4u32].to_u64()
+    let w5 = t[k + 5u32].to_u64()
+    let w6 = t[k + 6u32].to_u64()
+    let w7 = t[k + 7u32].to_u64()
+    let mut c = lo * w7
+    let r9 = c & m
+    let mut d = lo * w6 + (c >> 32u64)
+    c = w7 * mh + (d & m)
+    let r8 = c & m
+    d = lo * w5 + (d >> 32u64)
+    c = w6 * mh + (d & m) + (c >> 32u64)
+    let r7 = c & m
+    d = lo * w4 + (d >> 32u64)
+    c = w5 * mh + (d & m) + (c >> 32u64)
+    let r6 = c & m
+    d = lo * w3 + (d >> 32u64)
+    c = w4 * mh + (d & m) + (c >> 32u64)
+    let r5 = c & m
+    d = lo * w2 + (d >> 32u64)
+    c = w3 * mh + (d & m) + (c >> 32u64)
+    let r4 = c & m
+    d = lo * w1 + (d >> 32u64)
+    c = w2 * mh + (d & m) + (c >> 32u64)
+    let r3 = c & m
+    d = lo * w0 + (d >> 32u64)
+    c = w1 * mh + (d & m) + (c >> 32u64)
+    let r2 = c & m
+    let top = w0 * mh + (d >> 32u64) + (c >> 32u64)
+    let r: [u64; 10] = [top >> 32u64, top & m, r2, r3, r4, r5, r6, r7, r8, r9]
+    let s = ((idx << 5u64) - e) + 1331u64
+    let ip = pi_window(r, s)
+    let hi = pi_window(r, s - 64u64)
+    let lo2 = pi_window(r, s - 128u64)
+    if (hi >> 63u64) != 0u64 {
+        let borrow: u64 = if lo2 != 0u64 { 0xffffffffffffffffu64 } else { 0u64 }
+        q = ((ip + 1u64) & 3u64).to_i64()
+        return -frac_pio2(borrow - hi, 0u64 - lo2)
+    }
+    q = (ip & 3u64).to_i64()
+    frac_pio2(hi, lo2)
+}
+
 fn sin(x: f64) -> f64 {
     let ax = x.abs()
     if ax < 67108864.0 {
@@ -461,12 +528,11 @@ fn sin(x: f64) -> f64 {
     if !x.is_finite() {
         return std.f64.NAN
     }
-    let mut y0 = 0.0
-    let mut y1 = 0.0
-    let q = rem_pio2(ax, mut y0, mut y1) & 3
-    let z = y0 * y0
-    let mut v = if q == 1 || q == 3 { kcos64(z) } else { ksin64(y0, z) }
-    if q >= 2 {
+    let mut q = 0i64
+    let y = reduce_large(ax, mut q)
+    let z = y * y
+    let mut v = if q == 1i64 || q == 3i64 { kcos64(z) } else { ksin64(y, z) }
+    if q >= 2i64 {
         v = -v
     }
     if x < 0.0 {
@@ -491,12 +557,11 @@ fn cos(x: f64) -> f64 {
     if !x.is_finite() {
         return std.f64.NAN
     }
-    let mut y0 = 0.0
-    let mut y1 = 0.0
-    let q = rem_pio2(ax, mut y0, mut y1) & 3
-    let z = y0 * y0
-    let v = if q == 1 || q == 3 { ksin64(y0, z) } else { kcos64(z) }
-    if q == 1 || q == 2 {
+    let mut q = 0i64
+    let y = reduce_large(ax, mut q)
+    let z = y * y
+    let v = if q == 1i64 || q == 3i64 { ksin64(y, z) } else { kcos64(z) }
+    if q == 1i64 || q == 2i64 {
         return -v
     }
     v

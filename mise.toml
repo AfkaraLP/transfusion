@@ -1,0 +1,9 @@
+# Toolchain for building blood-rs and running the corpus' own build and test scripts.
+[tools]
+rust = { version = "1.99.1", components = "rustfmt,clippy" }
+clang = "23.1.7"       # links native code (thorn's maintainer build, extern C sources)
+ninja = "1.13.2"       # thorn's scripts/native builds libgit2, curl and libarchive with CMake + Ninja
+cmake = "4.5.1"
+node = "26.15.1"       # thorn's node tests, hex's wasm checks
+bun = "1.4.5"          # hex's site scripts
+python = "3.14.11"     # thorn's upgrade and cache-trust fixtures
