@@ -1,3 +1,3 @@
 fn main() {
-    blood_rs::cli::main()
+    transfusion::cli::main()
 }

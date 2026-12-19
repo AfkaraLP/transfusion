@@ -40,14 +40,14 @@ fn main() {
 }
 
 /// Builds this package's library as a static archive with a second cargo, then strips and gzips it.
-/// BLOOD_RS_RUNTIME=0 skips it (as debug builds do unless it is 1).
+/// TRANSFUSION_RUNTIME=0 skips it (as debug builds do unless it is 1).
 fn build_runtime() -> Option<std::path::PathBuf> {
-    println!("cargo:rerun-if-env-changed=BLOOD_RS_RUNTIME");
-    if std::env::var_os("BLOOD_RS_INNER").is_some() {
+    println!("cargo:rerun-if-env-changed=TRANSFUSION_RUNTIME");
+    if std::env::var_os("TRANSFUSION_INNER").is_some() {
         return None;
     }
     let profile = std::env::var("PROFILE").unwrap_or_default();
-    match std::env::var("BLOOD_RS_RUNTIME").as_deref() {
+    match std::env::var("TRANSFUSION_RUNTIME").as_deref() {
         Ok("0") => return None,
         Ok("1") => {}
         _ if profile != "release" => return None,
@@ -60,7 +60,7 @@ fn build_runtime() -> Option<std::path::PathBuf> {
     let dir = out.join("runtime");
     let mut cmd = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".into()));
     cmd.args(["rustc", "--offline", "--lib", "--crate-type", "staticlib", "--target", &target, "--target-dir"]);
-    cmd.arg(&dir).current_dir(env!("CARGO_MANIFEST_DIR")).env("BLOOD_RS_INNER", "1");
+    cmd.arg(&dir).current_dir(env!("CARGO_MANIFEST_DIR")).env("TRANSFUSION_INNER", "1");
     if profile == "release" {
         cmd.arg("--release");
     }
@@ -69,7 +69,7 @@ fn build_runtime() -> Option<std::path::PathBuf> {
         println!("cargo:warning=building the static runtime failed; `blood build` will not link native code");
         return None;
     }
-    let a = dir.join(&target).join(&profile).join("libblood_rs.a");
+    let a = dir.join(&target).join(&profile).join("libtransfusion.a");
     let stripped = out.join("libblood_rt.a");
     std::fs::copy(&a, &stripped).ok()?;
     let strip = std::env::var("STRIP").unwrap_or("strip".into());

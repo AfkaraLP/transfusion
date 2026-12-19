@@ -7,7 +7,7 @@ use crate::value::*;
 use crate::{compile, ffi, interp, program, wasm};
 use std::path::{Path, PathBuf};
 
-const VERSION: &str = "blood 0.0.2 (blood-rs interpreter)";
+const VERSION: &str = "blood 0.0.2 (transfusion)";
 const MAGIC: &[u8; 16] = b"BLOODRS-BUNDLE01";
 
 fn find_root(start: &Path) -> Option<PathBuf> {
@@ -137,12 +137,12 @@ fn store_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
-    let dir = cache.join("blood-rs").join(format!("pkg-{:016x}", h));
+    let dir = cache.join("transfusion").join(format!("pkg-{:016x}", h));
     if dir.is_dir() {
         return dir;
     }
     // unpack beside the final name, then rename: a concurrent run sees all or nothing
-    let tmp = cache.join("blood-rs").join(format!("pkg-{:016x}.{}", h, std::process::id()));
+    let tmp = cache.join("transfusion").join(format!("pkg-{:016x}.{}", h, std::process::id()));
     let ok = (|| -> std::io::Result<()> {
         for (name, data) in pkg_store::PKG_STORE {
             let p = tmp.join(name);
@@ -235,7 +235,7 @@ fn exe_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let d = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    // blood-rs/target/release/blood -> blood-rs
+    // <checkout>/target/release/transfusion -> <checkout>
     for anc in d.ancestors() {
         if anc.join("pkg").is_dir() {
             return anc.to_path_buf();
@@ -284,7 +284,7 @@ fn run_entry(prog: Program, entry: &str, args: Vec<String>, c_libs: &[(String, V
     let mut it = Interp::new(prog.clone());
     it.args = args;
     for (name, data) in c_libs {
-        let p = std::env::temp_dir().join(format!("blood-rs-{}-{}.so", std::process::id(), name));
+        let p = std::env::temp_dir().join(format!("transfusion-{}-{}.so", std::process::id(), name));
         if std::fs::write(&p, data).is_ok() {
             let _ = it.ffi.load_lib(&p.to_string_lossy());
             let _ = std::fs::remove_file(&p);
@@ -614,7 +614,7 @@ fn find_cc() -> Option<PathBuf> {
 fn runtime_archive() -> Result<PathBuf, String> {
     let data = runtime::RUNTIME;
     if data.is_empty() {
-        return Err("this blood-rs was built without its static runtime (build it with --release)".into());
+        return Err("this transfusion was built without its static runtime (build it with --release)".into());
     }
     let mut h: u64 = 0xcbf29ce484222325;
     for b in data {
@@ -624,7 +624,7 @@ fn runtime_archive() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir)
-        .join("blood-rs");
+        .join("transfusion");
     let path = cache.join(format!("libblood_rt-{:016x}.a", h));
     if path.is_file() {
         return Ok(path);
@@ -970,7 +970,7 @@ fn ensure_stack() -> bool {
         if rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur as u64 >= STACK {
             return true;
         }
-        if std::env::var_os("BLOOD_RS_REEXEC").is_some() {
+        if std::env::var_os("TRANSFUSION_REEXEC").is_some() {
             return false;
         }
         let want = if rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max as u64 >= STACK { STACK as libc::rlim_t } else { rl.rlim_max };
@@ -986,7 +986,7 @@ fn ensure_stack() -> bool {
         };
         let mut args = std::env::args_os();
         let argv0 = args.next().unwrap_or_default();
-        let err = std::process::Command::new(exe).arg0(argv0).args(args).env("BLOOD_RS_REEXEC", old.to_string()).exec();
+        let err = std::process::Command::new(exe).arg0(argv0).args(args).env("TRANSFUSION_REEXEC", old.to_string()).exec();
         let _ = err;
         false
     }
@@ -996,8 +996,8 @@ fn ensure_stack() -> bool {
 pub fn main() {
     interp::start_profiler();
     if ensure_stack() {
-        if std::env::var_os("BLOOD_RS_REEXEC").is_some() {
-            unsafe { std::env::remove_var("BLOOD_RS_REEXEC") };
+        if std::env::var_os("TRANSFUSION_REEXEC").is_some() {
+            unsafe { std::env::remove_var("TRANSFUSION_REEXEC") };
         }
         let code = main_inner();
         std::process::exit(code);

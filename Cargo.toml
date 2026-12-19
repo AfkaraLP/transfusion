@@ -1,15 +1,15 @@
 [package]
-name = "blood-rs"
+name = "transfusion"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
 [lib]
-name = "blood_rs"
+name = "transfusion"
 path = "src/lib.rs"
 
 [[bin]]
-name = "blood-rs"
+name = "transfusion"
 path = "src/main.rs"
 
 [dependencies]

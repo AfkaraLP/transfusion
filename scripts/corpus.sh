@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Clone the public Blood projects at the commits blood-rs was tested against and run each one's own
-# test suite with blood-rs standing in for `blood`.
+# Clone the public Blood projects at the commits transfusion was tested against and run each one's own
+# test suite with transfusion standing in for `blood`.
 # Usage: scripts/corpus.sh [DIR] [PROJECT...]   (projects: thermite psychoscript bpack casket thorn hex)
 # Run inside `mise exec --` (or with the mise.toml tools on PATH): thorn needs clang, cmake, ninja,
 # python and openssl; hex needs node.
@@ -10,8 +10,8 @@ dir=$(mkdir -p "${1:-$here/corpus}" && cd "${1:-$here/corpus}" && pwd)
 shift || true
 projects=("$@")
 [[ ${#projects[@]} -gt 0 ]] || projects=(thermite psychoscript bpack casket thorn hex)
-export BLOOD=${BLOOD:-$here/target/release/blood-rs}
-[[ -x $BLOOD ]] || { echo "build blood-rs first: cargo build --release" >&2; exit 1; }
+export BLOOD=${BLOOD:-$here/target/release/transfusion}
+[[ -x $BLOOD ]] || { echo "build transfusion first: cargo build --release" >&2; exit 1; }
 pins=(
   "thermite ebdfb7b"
   "psychoscript 8924228"
@@ -47,7 +47,7 @@ for p in "${projects[@]}"; do
       (
         cd "$dir/thorn"
         # psychoscript's deps.sh takes pkg/regex from anomalyco/blood-private, which is not public. Use
-        # anomalyco's regex package as thermite vendors it (blood-rs's pkg/regex) for the build.
+        # anomalyco's regex package as thermite vendors it (transfusion's pkg/regex) for the build.
         sed -i "s|^  ./psychoscript/deps.sh\$|  rm -rf pkg/regex; cp -R '$here/pkg/regex' pkg/regex|" build.sh
         trap 'git checkout -q -- build.sh' EXIT
         ./build.sh >"$dir/thorn-build.log" 2>&1 || { echo "build failed (see $dir/thorn-build.log)"; exit 1; }

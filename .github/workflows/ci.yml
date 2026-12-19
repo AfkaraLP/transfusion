@@ -12,8 +12,8 @@ jobs:
       - run: cargo test --release --lib
       - uses: actions/upload-artifact@v4
         with:
-          name: blood-rs
-          path: target/release/blood-rs
+          name: transfusion
+          path: target/release/transfusion
   corpus:
     needs: build
     runs-on: ubuntu-24.04
@@ -26,9 +26,9 @@ jobs:
       - uses: jdx/mise-action@v2
       - uses: actions/download-artifact@v4
         with:
-          name: blood-rs
+          name: transfusion
           path: target/release
-      - run: chmod +x target/release/blood-rs
+      - run: chmod +x target/release/transfusion
       - run: sudo apt-get install -y libarchive-tools # bsdtar, for thorn's native build
         if: matrix.project == 'thorn'
       - run: scripts/corpus.sh corpus ${{ matrix.project }}

@@ -1,4 +1,4 @@
-//! blood-rs: an interpreter for the Blood language, and the runtime of the programs it builds.
+//! transfusion: an interpreter for the Blood language, and the runtime of the programs it builds.
 pub mod ast;
 pub mod cli;
 pub mod codec;

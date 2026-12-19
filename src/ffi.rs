@@ -529,7 +529,7 @@ pub fn build_c_sources(it: &mut Interp, pkg_dir: &std::path::Path, sources: &[St
     let cache = std::env::var("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or("/tmp".into())).join(".cache"));
-    let dir = cache.join("blood-rs");
+    let dir = cache.join("transfusion");
     let _ = std::fs::create_dir_all(&dir);
     let mut key = String::new();
     for s in sources {

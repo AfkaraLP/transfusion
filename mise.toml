@@ -1,4 +1,4 @@
-# Toolchain for building blood-rs and running the corpus' own build and test scripts.
+# Toolchain for building transfusion and running the corpus' own build and test scripts.
 [tools]
 rust = { version = "1.99.1", components = "rustfmt,clippy" }
 clang = "23.1.7"       # links native code (thorn's maintainer build, extern C sources)
@@ -9,7 +9,7 @@ bun = "1.4.5"          # hex's site scripts
 python = "3.14.11"     # thorn's upgrade and cache-trust fixtures
 
 [tasks.build]
-description = "Build the release binary (target/release/blood-rs)"
+description = "Build the release binary (target/release/transfusion)"
 run = "cargo build --release"
 
 [tasks.test]
@@ -17,6 +17,6 @@ description = "Unit tests"
 run = "cargo test --release --lib"
 
 [tasks.corpus]
-description = "Clone the public Blood projects and run their test suites with blood-rs"
+description = "Clone the public Blood projects and run their test suites with transfusion"
 depends = ["build"]
 run = "scripts/corpus.sh"
