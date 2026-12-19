@@ -156,3 +156,7 @@ blood-rs.
 
 Release builds compile the library twice: once into the binary and once as
 the static archive that linked builds use.
+
+## License
+
+MIT, see `LICENSE`. `pkg/regex` is Anomaly's, also MIT (`pkg/regex/LICENSE`).
