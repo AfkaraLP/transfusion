@@ -3,6 +3,14 @@ name = "blood-rs"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "blood_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "blood-rs"
+path = "src/main.rs"
+
 [dependencies]
 libc = "0.2"
 

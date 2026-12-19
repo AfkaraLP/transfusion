@@ -838,6 +838,14 @@ impl<'p> Compiler<'p> {
         match self.prog.lookup(&self.ns, &segs) {
             Some((ItemRef::Struct(sid), n)) if n == segs.len() => {
                 let sd = &self.prog.structs[sid as usize];
+                if sd.ast.fields.iter().any(|f| f.is_priv) {
+                    if let Some(pkg) = self.prog.file_package.get(&*self.file) {
+                        if *pkg != sd.package {
+                            let sname = sd.name.clone();
+                            return self.err(line, format!("priv struct literal: {} has private fields, so only package {} can build it", sname, sd.package));
+                        }
+                    }
+                }
                 let mut fs = vec![];
                 for (fname, fe) in fields {
                     match sd.field_idx.get(&intern(fname)) {
@@ -901,7 +909,18 @@ impl<'p> Compiler<'p> {
         if self.is_value_name(&path[0]) {
             return ProvideItem::Value(self.expr(e));
         }
-        match self.prog.lookup(&self.ns, &path) {
+        let mut found = self.prog.lookup(&self.ns, &path);
+        if found.is_none() && path.len() == 1 {
+            // a bare core service name (`provide { Arena }`), as in `needs`
+            for space in ["sys", "mem", "tasks", "os"] {
+                let full = vec!["std".to_string(), space.to_string(), path[0].clone()];
+                if let Some((ItemRef::Service(s), 3)) = self.prog.lookup(&[], &full) {
+                    found = Some((ItemRef::Service(s), 1));
+                    break;
+                }
+            }
+        }
+        match found {
             Some((ItemRef::Layer(l), n)) if n == path.len() => ProvideItem::Layer(l, args),
             Some((ItemRef::Service(s), n)) if n == path.len() => ProvideItem::Service(s),
             _ => {

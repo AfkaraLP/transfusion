@@ -108,6 +108,7 @@ pub struct Field {
     pub ty: TypeExpr,
     pub default: Option<Expr>,
     pub attrs: Vec<Attr>,
+    pub is_priv: bool,
 }
 
 #[derive(Clone, Debug)]

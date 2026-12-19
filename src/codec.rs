@@ -188,8 +188,292 @@ pub fn sha512_generic(d: &[u8], is384: bool) -> Vec<u8> {
     out
 }
 
-pub fn ed25519_verify(_key: &[u8], _msg: &[u8], _sig: &[u8]) -> bool {
+// ---------------- ed25519 (RFC 8032 verification) ----------------
+
+type Fe = [u64; 5];
+const M51: u64 = (1 << 51) - 1;
+
+fn fe_carry(mut t: Fe) -> Fe {
+    for _ in 0..2 {
+        for i in 0..4 {
+            t[i + 1] += t[i] >> 51;
+            t[i] &= M51;
+        }
+        t[0] += 19 * (t[4] >> 51);
+        t[4] &= M51;
+    }
+    t
+}
+
+fn fe_add(a: &Fe, b: &Fe) -> Fe {
+    fe_carry([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]])
+}
+
+fn fe_sub(a: &Fe, b: &Fe) -> Fe {
+    // a + 2p - b; operands are carried, so every limb of b is below 2p's
+    fe_carry([
+        a[0] + 0xFFFFFFFFFFFDA - b[0],
+        a[1] + 0xFFFFFFFFFFFFE - b[1],
+        a[2] + 0xFFFFFFFFFFFFE - b[2],
+        a[3] + 0xFFFFFFFFFFFFE - b[3],
+        a[4] + 0xFFFFFFFFFFFFE - b[4],
+    ])
+}
+
+fn fe_mul(a: &Fe, b: &Fe) -> Fe {
+    let m = |x: u64, y: u64| x as u128 * y as u128;
+    let (b1, b2, b3, b4) = (b[1] * 19, b[2] * 19, b[3] * 19, b[4] * 19);
+    let r = [
+        m(a[0], b[0]) + m(a[1], b4) + m(a[2], b3) + m(a[3], b2) + m(a[4], b1),
+        m(a[0], b[1]) + m(a[1], b[0]) + m(a[2], b4) + m(a[3], b3) + m(a[4], b2),
+        m(a[0], b[2]) + m(a[1], b[1]) + m(a[2], b[0]) + m(a[3], b4) + m(a[4], b3),
+        m(a[0], b[3]) + m(a[1], b[2]) + m(a[2], b[1]) + m(a[3], b[0]) + m(a[4], b4),
+        m(a[0], b[4]) + m(a[1], b[3]) + m(a[2], b[2]) + m(a[3], b[1]) + m(a[4], b[0]),
+    ];
+    let mut o = [0u64; 5];
+    let mut c: u128 = 0;
+    for i in 0..5 {
+        let v = r[i] + c;
+        o[i] = (v as u64) & M51;
+        c = v >> 51;
+    }
+    o[0] += (c as u64) * 19;
+    fe_carry(o)
+}
+
+fn fe_pow(a: &Fe, e: &[u8; 32]) -> Fe {
+    let mut r: Fe = [1, 0, 0, 0, 0];
+    for i in (0..256).rev() {
+        r = fe_mul(&r, &r);
+        if (e[i / 8] >> (i % 8)) & 1 == 1 {
+            r = fe_mul(&r, a);
+        }
+    }
+    r
+}
+
+fn fe_from_bytes(b: &[u8]) -> Fe {
+    let mut w = [0u64; 4];
+    for i in 0..4 {
+        w[i] = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    [
+        w[0] & M51,
+        ((w[0] >> 51) | (w[1] << 13)) & M51,
+        ((w[1] >> 38) | (w[2] << 26)) & M51,
+        ((w[2] >> 25) | (w[3] << 39)) & M51,
+        (w[3] >> 12) & M51,
+    ]
+}
+
+fn fe_to_bytes(a: &Fe) -> [u8; 32] {
+    let mut t = fe_carry(*a);
+    let mut q = (t[0] + 19) >> 51;
+    for i in 1..5 {
+        q = (t[i] + q) >> 51;
+    }
+    t[0] += 19 * q;
+    for i in 0..4 {
+        t[i + 1] += t[i] >> 51;
+        t[i] &= M51;
+    }
+    t[4] &= M51;
+    let mut out = [0u8; 32];
+    let mut acc: u128 = 0;
+    let mut bits = 0;
+    let mut k = 0;
+    for limb in t {
+        acc |= (limb as u128) << bits;
+        bits += 51;
+        while bits >= 8 && k < 32 {
+            out[k] = acc as u8;
+            acc >>= 8;
+            bits -= 8;
+            k += 1;
+        }
+    }
+    while k < 32 {
+        out[k] = acc as u8;
+        acc >>= 8;
+        k += 1;
+    }
+    out
+}
+
+fn fe_eq(a: &Fe, b: &Fe) -> bool {
+    fe_to_bytes(a) == fe_to_bytes(b)
+}
+
+fn fe_const(hex: &str) -> Fe {
+    // big-endian hex
+    let mut b = [0u8; 32];
+    for i in 0..32 {
+        b[31 - i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    fe_from_bytes(&b)
+}
+
+#[derive(Clone, Copy)]
+struct Ge {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+}
+
+fn ed_d() -> Fe {
+    fe_const("52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3")
+}
+
+fn ge_add(p: &Ge, q: &Ge) -> Ge {
+    let d2 = fe_add(&ed_d(), &ed_d());
+    let a = fe_mul(&fe_sub(&p.y, &p.x), &fe_sub(&q.y, &q.x));
+    let b = fe_mul(&fe_add(&p.y, &p.x), &fe_add(&q.y, &q.x));
+    let c = fe_mul(&fe_mul(&p.t, &d2), &q.t);
+    let zz = fe_mul(&p.z, &q.z);
+    let d = fe_add(&zz, &zz);
+    let (e, f, g, h) = (fe_sub(&b, &a), fe_sub(&d, &c), fe_add(&d, &c), fe_add(&b, &a));
+    Ge { x: fe_mul(&e, &f), y: fe_mul(&g, &h), t: fe_mul(&e, &h), z: fe_mul(&f, &g) }
+}
+
+fn ge_mul(p: &Ge, k: &[u8; 32]) -> Ge {
+    let mut r = Ge { x: [0; 5], y: [1, 0, 0, 0, 0], z: [1, 0, 0, 0, 0], t: [0; 5] };
+    for i in (0..256).rev() {
+        r = ge_add(&r, &r);
+        if (k[i / 8] >> (i % 8)) & 1 == 1 {
+            r = ge_add(&r, p);
+        }
+    }
+    r
+}
+
+fn ge_decode(b: &[u8]) -> Option<Ge> {
+    if b.len() != 32 {
+        return None;
+    }
+    let sign = b[31] >> 7;
+    let mut yb = [0u8; 32];
+    yb.copy_from_slice(b);
+    yb[31] &= 0x7f;
+    let y = fe_from_bytes(&yb);
+    if fe_to_bytes(&y) != yb {
+        return None; // y >= p
+    }
+    let one: Fe = [1, 0, 0, 0, 0];
+    let yy = fe_mul(&y, &y);
+    let u = fe_sub(&yy, &one);
+    let v = fe_add(&fe_mul(&ed_d(), &yy), &one);
+    let v3 = fe_mul(&fe_mul(&v, &v), &v);
+    let v7 = fe_mul(&fe_mul(&v3, &v3), &v);
+    // (p - 5) / 8 = 2^252 - 3
+    let mut e = [0xffu8; 32];
+    e[0] = 0xfd;
+    e[31] = 0x0f;
+    let mut x = fe_mul(&fe_mul(&u, &v3), &fe_pow(&fe_mul(&u, &v7), &e));
+    let vxx = fe_mul(&v, &fe_mul(&x, &x));
+    if !fe_eq(&vxx, &u) {
+        if !fe_eq(&vxx, &fe_sub(&[0; 5], &u)) {
+            return None;
+        }
+        x = fe_mul(&x, &fe_const("2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0"));
+    }
+    let xb = fe_to_bytes(&x);
+    if xb == [0u8; 32] && sign == 1 {
+        return None;
+    }
+    if xb[0] & 1 != sign {
+        x = fe_sub(&[0; 5], &x);
+    }
+    Some(Ge { x, y, z: one, t: fe_mul(&x, &y) })
+}
+
+fn ge_encode(p: &Ge) -> [u8; 32] {
+    let zi = {
+        let mut e = [0xffu8; 32];
+        e[0] = 0xeb;
+        e[31] = 0x7f;
+        fe_pow(&p.z, &e)
+    };
+    let mut out = fe_to_bytes(&fe_mul(&p.y, &zi));
+    out[31] |= (fe_to_bytes(&fe_mul(&p.x, &zi))[0] & 1) << 7;
+    out
+}
+
+/// The group order L, little-endian.
+const ED_L: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0x10,
+];
+
+fn lt_le(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    for i in (0..32).rev() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
     false
+}
+
+/// A little-endian number of any length reduced mod L.
+fn mod_l(d: &[u8]) -> [u8; 32] {
+    let mut r = [0u8; 33];
+    let l = ED_L;
+    for i in (0..d.len() * 8).rev() {
+        // r = 2r + bit
+        let mut c = (d[i / 8] >> (i % 8)) & 1;
+        for b in r.iter_mut() {
+            let v = (*b as u16) << 1 | c as u16;
+            *b = v as u8;
+            c = (v >> 8) as u8;
+        }
+        // if r >= L: r -= L
+        let mut ge = r[32] != 0;
+        if !ge {
+            ge = !lt_le(&r[..32].try_into().unwrap(), &l);
+        }
+        if ge {
+            let mut borrow = 0i16;
+            for k in 0..33 {
+                let lv = if k < 32 { l[k] as i16 } else { 0 };
+                let mut v = r[k] as i16 - lv - borrow;
+                borrow = 0;
+                if v < 0 {
+                    v += 256;
+                    borrow = 1;
+                }
+                r[k] = v as u8;
+            }
+        }
+    }
+    r[..32].try_into().unwrap()
+}
+
+pub fn ed25519_verify(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    if key.len() != 32 || sig.len() != 64 {
+        return false;
+    }
+    let s: [u8; 32] = sig[32..].try_into().unwrap();
+    if !lt_le(&s, &ED_L) {
+        return false;
+    }
+    let a = match ge_decode(key) {
+        Some(a) => a,
+        None => return false,
+    };
+    if ge_decode(&sig[..32]).is_none() {
+        return false;
+    }
+    let mut h = sig[..32].to_vec();
+    h.extend_from_slice(key);
+    h.extend_from_slice(msg);
+    let k = mod_l(&sha512_generic(&h, false));
+    let mut bb = [0x66u8; 32];
+    bb[0] = 0x58;
+    let base = ge_decode(&bb).unwrap();
+    let sb = ge_mul(&base, &s);
+    let ka = ge_mul(&a, &k);
+    let neg = Ge { x: fe_sub(&[0; 5], &ka.x), y: ka.y, z: ka.z, t: fe_sub(&[0; 5], &ka.t) };
+    ge_encode(&ge_add(&sb, &neg)) == sig[..32]
 }
 
 // ---------------- deflate ----------------
@@ -761,4 +1045,35 @@ pub fn chacha20_poly1305_open(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8
         return None;
     }
     Some(chacha20_xor(key, 1, nonce, ct))
+}
+
+#[cfg(test)]
+mod tests {
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn ed25519() {
+        // RFC 8032 test 1, then signatures made by OpenSSL
+        let cases = [
+            ("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "", "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
+("3707d59fa756822162637ce241e20bb1776642f86f570f32b4cdf8e1b273febe", "f054e0a4f98f7591042288c957637a54b3a7df56d35a24ef89125972e1d9e577677317ba32", "c87e9ff5ff592f233eb7cc11f4780d70c5d2b943c2351027731449f316f41363ddfb86d55bfea60ed61fa77c0b33bc29855db2e2447472d392be85e8262dd80c"),
+("988f5a3ad33ab1e4591332258a1fbe60342ac0577d94fac0d5ed1403e7dc67b9", "90667b3511940795ef8558e987c3a3a081fe20d17e08de32e14183d62b465acf705367a130f5fc679a7c8580bead9279a772f429428be43ed7cc3160a1e8b33153c64329718687d3d487", "e23499d6af3a9086dff79530dbe2dcda8c8d2e81ed2186ba5a47b59022786949aa2aebd9d34c9556b1ad0746c3a83332ecc2befd49f058673634aef928c3660b"),
+("757ae4f812bb1f4880e15ecf99711107ceadaffa1622618251aef2f0e47a9ef0", "5f428f5ae5b346487633afecd68c5eb0af56dfb5946432807856721eb01acf3e6e1c998411975996b661c0f52f004352cb78cfa3b4ac1bc6132a8f09a4ce5b83f9aa2f6f7dc9b8328f9c36d6f3d242259267620225e213299efeb59400ee97bc4e5c0aac2bd36e6ac9d2d52037f790", "0f64784e6658ee8ce885d5093dd9125d6f67db94a313a42b90359a812a591bb3c6c0bd54de1f92ff39d1abb92fe11ff7dbc85e324a09224691315378dac3c700"),
+        ];
+        for (k, m, s) in cases {
+            let (k, m, s) = (unhex(k), unhex(m), unhex(s));
+            assert!(super::ed25519_verify(&k, &m, &s));
+            let mut bad = m.clone();
+            bad.push(0);
+            assert!(!super::ed25519_verify(&k, &bad, &s));
+            let mut bs = s.clone();
+            bs[5] ^= 1;
+            assert!(!super::ed25519_verify(&k, &m, &bs));
+            let mut bs = s.clone();
+            bs[40] ^= 1;
+            assert!(!super::ed25519_verify(&k, &m, &bs));
+        }
+    }
 }

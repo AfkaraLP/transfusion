@@ -63,6 +63,8 @@ pub struct StructDef {
     pub field_idx: HashMap<Sym, usize>,
     pub copy: bool,
     pub methods: RefCell<HashMap<Sym, Option<u32>>>,
+    /// The package that declares it: only that package may build it from `priv` fields.
+    pub package: String,
 }
 
 pub struct VariantDef {
@@ -146,6 +148,8 @@ pub struct Program {
     pub packages: Vec<PackageInfo>,
     pub root: PathBuf,
     pub errors: Vec<String>,
+    /// The package of each source file.
+    pub file_package: HashMap<String, String>,
     // which namespaces declared each item: used for "first segment is namespace" decisions
 }
 
@@ -213,6 +217,7 @@ impl Program {
             }
         }
         let file: Rc<str> = Rc::from(sf.path.as_str());
+        self.file_package.insert(sf.path.clone(), package.to_string());
         for item in sf.items {
             self.add_item(item, &ns, &file, package);
         }
@@ -246,6 +251,7 @@ impl Program {
                     fields: vec![],
                     field_idx: HashMap::new(),
                     methods: RefCell::new(HashMap::new()),
+                    package: package.to_string(),
                 });
                 self.declare(name, ItemRef::Struct(id));
             }

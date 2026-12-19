@@ -32,6 +32,10 @@ impl Ffi {
         if let Some(p) = self.syms.get(name) {
             return Some(*p);
         }
+        if let Some(p) = crate::LINKED.get().and_then(|l| l.syms.get(name)) {
+            self.syms.insert(name.to_string(), *p);
+            return Some(*p);
+        }
         let c = CString::new(name).ok()?;
         let mut p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
         if p.is_null() {

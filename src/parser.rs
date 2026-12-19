@@ -516,7 +516,7 @@ impl Parser {
             let mut i = 0;
             while !self.is_punct(")") {
                 let ty = self.ty()?;
-                fields.push(Field { name: format!("{}", i), ty, default: None, attrs: vec![] });
+                fields.push(Field { name: format!("{}", i), ty, default: None, attrs: vec![], is_priv: false });
                 i += 1;
                 if !self.eat(",") {
                     break;
@@ -545,12 +545,12 @@ impl Parser {
             }
             let fattrs = self.attrs()?;
             self.eat_ident("pub");
-            self.eat_ident("priv");
+            let is_priv = self.eat_ident("priv");
             let name = self.ident()?;
             self.expect(":")?;
             let ty = self.ty()?;
             let default = if self.eat("=") { Some(self.expr()?) } else { None };
-            fields.push(Field { name, ty, default, attrs: fattrs });
+            fields.push(Field { name, ty, default, attrs: fattrs, is_priv });
             if !(self.is_punct(",") || self.is_punct(";") || self.is_punct("}") || self.nl_before()) {
                 return self.err("expected field separator");
             }
