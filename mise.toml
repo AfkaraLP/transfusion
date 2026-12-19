@@ -7,3 +7,16 @@ cmake = "4.5.1"
 node = "26.15.1"       # thorn's node tests, hex's wasm checks
 bun = "1.4.5"          # hex's site scripts
 python = "3.14.11"     # thorn's upgrade and cache-trust fixtures
+
+[tasks.build]
+description = "Build the release binary (target/release/blood-rs)"
+run = "cargo build --release"
+
+[tasks.test]
+description = "Unit tests"
+run = "cargo test --release --lib"
+
+[tasks.corpus]
+description = "Clone the public Blood projects and run their test suites with blood-rs"
+depends = ["build"]
+run = "scripts/corpus.sh"

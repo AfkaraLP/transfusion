@@ -1,65 +1,147 @@
 # blood-rs
 
-A single binary that runs, tests and builds every public Blood project.
-Blood's own compiler is private; blood-rs is a reimplementation: an
-interpreter for native programs, plus a WebAssembly code generator for the
-browser modules.
+An independent implementation of [Blood](https://github.com/anomalyco/blood),
+the language Anomaly's projects are written in. Blood's own compiler is not
+public; blood-rs is one binary that checks, tests, runs and builds every public
+Blood project:
 
-The binary reports itself as `blood 0.0.2`, so the projects' own scripts
-(which call `blood` or `$BLOOD`) can use it in place of the real compiler.
+- a tree-walking **interpreter** with the standard library implemented natively,
+- a **native linker** mode that links programs and their C code into static
+  executables through clang, as Blood does,
+- a **WebAssembly code generator** whose output matches the shipped modules
+  bit for bit.
 
-## Build
+It reports itself as `blood 0.0.2`, so the projects' own scripts (which call
+`blood` or `$BLOOD`) use it in place of the real compiler.
 
-    cargo build --release --offline
-    # target/release/blood-rs is self-contained: the package store (pkg/)
-    # is embedded and unpacked once into ~/.cache/blood-rs on first use.
+## Status
+
+Every project's own test suite, run by `scripts/corpus.sh`:
+
+| Project | What runs | Result |
+|---|---|---|
+| [thermite](https://github.com/anomalyco/thermite) | `blood test` in `blood/` | 219 / 219 |
+| [psychoscript](https://github.com/anomalyco/psychoscript) | `blood test` in `blood/` | 213 / 214, see [Limitations](#limitations) |
+| [bpack](https://github.com/anomalyco/bpack) | `blood test`; `blood build` | 6 / 6; the built `bpack` runs real images |
+| [casket](https://github.com/anomalyco/casket) | `blood test` | passes |
+| [thorn](https://github.com/anomalyco/thorn) | the maintainer `build.sh` (a static executable linked through clang), then `tests/all.sh` | 19 / 19 offline tests |
+| [hex](https://github.com/anomalyco/hex) | `build --target wasm32-unknown-unknown` of `studio.wasm` and `annotate-sfx.wasm` | every export bit-identical to the shipped modules on random inputs |
+
+## Quick start
+
+The toolchain is pinned in `mise.toml` (Rust; clang, CMake and Ninja for native
+builds; node, bun and python for the projects' test scripts):
+
+    mise install
+    mise run build            # = cargo build --release
+    ln -s "$PWD/target/release/blood-rs" ~/.local/bin/blood
+
+`target/release/blood-rs` is self-contained: the standard packages (`pkg/`)
+and the static runtime are embedded and unpacked once into
+`~/.cache/blood-rs`.
+
+To reproduce the table above (clones the projects into `./corpus`):
+
+    mise run corpus           # or: scripts/corpus.sh [DIR] [PROJECT...]
 
 ## Commands
 
-    blood check                       # parse and resolve the workspace
+    blood check                       # resolve and compile every function in the workspace
     blood test [-k NAME] [FILE]       # run the workspace's tests
-    blood run [ENTRY] [ARGS...]       # run an entry point (package `entry` by default)
-    blood build ENTRY -o OUT          # a standalone executable: this binary plus the
-                                      # program's sources, appended
+    blood run [ENTRY] [ARGS...]       # run an entry point (the package's `entry` by default)
+    blood build ENTRY -o OUT          # a standalone executable (see below)
     blood build ENTRY --target wasm32-unknown-unknown -o OUT.wasm
-                                      # an import-free wasm module of the entry
-                                      # namespace's @export functions
-    blood --db STORE load DIR         # record DIR; later --db STORE commands use it
+    blood --db STORE load DIR         # record DIR; later commands with --db STORE use it
+    blood --version
 
-Environment:
+### Building executables
 
-- `BLOOD_NATIVE=a.so:b.so` loads C libraries for `extern` functions (`run`,
-  `test`); `build` embeds them in the executable.
-- `BLOOD_PKG_PATH=dir:dir` adds package stores.
-- `BLOOD_VERBOSE=1` prints each test's name; `BLOOD_TEST_SKIP=a|b` leaves out tests whose
-  names contain a or b; `BLOOD_TIME=1` prints startup timings; `BLOOD_PROF=1` prints the
-  Blood call stack every 50 ms.
-- `BLOOD_WASM_ABI=FILE` writes the exported wasm signatures, for test harnesses.
+`blood build` checks the whole program first, as a compiler would, then
+writes an executable in one of two ways:
 
-## The projects
+- **Bundled** (the default): a copy of blood-rs with the program's sources
+  appended. C sources that packages declare are compiled to shared libraries
+  and carried inside.
+- **Linked**, when `B2_DIRECT_LD=0` (or `BLOOD_LINK=cc`) is set: the
+  embedded static runtime, the program's sources, its packages' C sources and
+  a table of its `extern` symbols are linked by the first `clang` on PATH (or
+  `$BLOOD_CC`). As with Blood, that clang may be a wrapper that adds objects
+  and libraries to the final link. thorn's build scripts use this to produce
+  a fully static `thorn`.
 
-| Project | How | Status |
-|---|---|---|
-| thermite (`thermite/blood`) | `blood test` | all 219 tests pass |
-| psychoscript (`psychoscript/blood`) | `blood test` | 213 of 214 tests pass. `sync_dev #406` passes but takes about 47 minutes: it compiles a JS module with 65,535 locals and its duplicate-name check is quadratic. `ps.run_direct runs process.exec in true parallel` fails its 380 ms wall-clock bound, because fork workers share one interpreter lock and each spends about 200 ms building a JS runtime |
-| bpack | `blood test`; `blood build assembly.main -o bpack` | 6/6 tests; builds and runs real images |
-| casket | `blood test` | passes |
-| thorn | `recipes/thorn.sh` builds `bin/thorn`; `tests/all.sh` | offline suite passes except the three tests that need clang and the maintainer's static native libraries (library, upgrade, cache-trust) |
-| hex (`site/scripts/annotate`) | `bun scripts/annotate/wasm.ts` with `BLOOD=blood-rs`, or the two `build --target wasm32-unknown-unknown` commands | both modules build; every export agrees bit for bit with the shipped `studio.wasm` and `annotate-sfx.wasm` on random inputs, and the page's own audio and studio code produce identical output |
+### WebAssembly
 
-## Wasm target
+`--target wasm32-unknown-unknown` compiles the numeric subset of Blood that
+hex uses: integer and float scalars with checked or `@overflow(wrap)`
+arithmetic, structs with defaults, enums with payloads, `Option`, tuples,
+fixed arrays, slices, `mut` parameters, closures, `match`, loops and
+constants. The module has no imports and exports `memory`, `blood_alloc`,
+`blood_free`, `__blood_last_trap_ptr`, `__wasm_call_ctors` and the entry
+namespace's `@export` functions.
 
-The generator covers the language hex uses: integer and float scalars with
-checked or `@overflow(wrap)` arithmetic, structs with defaults, enums with
-payloads, `Option`, tuples, fixed arrays, slices, `mut` parameters, closures
-(through a function table), `match`, loops and constants. Slices pass as
-(address, length); aggregates by address; an aggregate result through a
-leading address parameter. The runtime exports `memory`, `blood_alloc`,
-`blood_free`, `__blood_last_trap_ptr` and `__wasm_call_ctors`, and the module
-has no imports.
+wasm has no libm, so the float functions are ports of the algorithms in the
+shipped modules (`src/wasm_math.blood`): fdlibm where they use it, their own
+code elsewhere (`pow`, Payne–Hanek reduction for large `sin`/`cos`). Results
+are bit-identical; `tests/wasm-diff.js` checks every export against a
+reference module.
 
-Float functions are ports of the algorithms in the shipped modules
-(`src/wasm_math.blood`), so results match the real compiler's output exactly:
-every export of both hex modules agrees bit for bit with the shipped one on
-random inputs. One path is not ported: f64 `sin`/`cos` of arguments of
-2^26 (about 67 million) or more use fdlibm's reduction, which can differ in the last bit.
+## Environment
+
+| Variable | Effect |
+|---|---|
+| `B2_DIRECT_LD=0`, `BLOOD_LINK=cc` | `build` links through clang (above) |
+| `BLOOD_CC` | the C compiler driver for linked builds |
+| `BLOOD_NATIVE=a.so:b.so` | shared libraries for `extern` functions (`run`, `test`); bundled builds embed them |
+| `BLOOD_PKG_PATH=dir:dir` | extra package stores |
+| `BLOOD_VERBOSE=1` | print each test's name and time |
+| `BLOOD_TEST_SKIP='a\|b'` | skip tests whose names contain `a` or `b` |
+| `BLOOD_TIME=1` | startup timings |
+| `BLOOD_PROF=1` | print the Blood call stack every 50 ms |
+| `BLOOD_WASM_ABI=FILE` | write the exported wasm signatures (for `tests/wasm-diff.js`) |
+
+## How it works
+
+| Source | Role |
+|---|---|
+| `lexer.rs`, `parser.rs`, `ast.rs` | Blood source to AST |
+| `program.rs` | workspaces, packages, the item tables, type resolution |
+| `compile.rs`, `ir.rs` | AST to a resolved tree IR, with compile errors |
+| `interp.rs`, `methods.rs`, `value.rs` | the interpreter, built-in methods, runtime values |
+| `stdlib.rs`, `sys.rs`, `json.rs`, `codec.rs`, `simd.rs`, `net.rs`, `prelude.rs` | the standard library: natives in Rust plus Blood declarations |
+| `ffi.rs` | calls to C for `extern service` methods (SysV integer ABI, structs, buffers) |
+| `gil.rs` | `fork` tasks are OS threads that take turns under one interpreter lock, released around blocking system calls |
+| `wasm.rs`, `wasm_math.blood` | the wasm32 code generator and its float library |
+| `cli.rs`, `lib.rs`, `build.rs` | the command line, the linked-program entry point, embedding `pkg/` and the static runtime |
+
+`pkg/` holds the packages Blood ships beside its standard library (`regex`,
+`cli`, `http`, `tls`, `tar`, `zip`, `xml`, ...). `regex` is Anomaly's, as
+vendored by thermite (MIT, `pkg/regex/LICENSE`); the others are written for
+blood-rs.
+
+## Limitations
+
+- **Speed.** blood-rs interprets a tree, so CPU-bound Blood code runs far
+  slower than compiled Blood. Two psychoscript tests show it:
+  - `sync_dev #406` passes but takes about 47 minutes. It compiles a JS
+    module with 65,535 locals, and the compiler's duplicate-name check is
+    quadratic. `scripts/corpus.sh` skips it unless `BLOOD_TEST_SKIP=` is set.
+  - `ps.run_direct runs process.exec in true parallel across fork workers`
+    fails. Four fork workers must finish in under 380 ms. Each worker spends
+    about 200 ms building a JS runtime, and the workers take turns under the
+    interpreter lock.
+- **thorn's build** fetches `pkg/regex` from `anomalyco/blood-private`, which
+  is not public. `scripts/corpus.sh` builds thorn with the vendored regex
+  instead.
+- `check` resolves names and compiles every function, but it does not check
+  types the way Blood does: programs Blood rejects may still run.
+- Linux x86-64 is the tested platform.
+
+## Development
+
+    cargo test --release --lib        # unit tests
+    BLOOD_RS_RUNTIME=0 cargo build --release
+                                      # skip building the static runtime (faster)
+    cargo fmt
+
+Release builds compile the library twice: once into the binary and once as
+the static archive that linked builds use.

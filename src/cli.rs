@@ -1,3 +1,5 @@
+//! The `blood` command line: loading workspaces, `check`, `test`, `run`, and `build` (bundled, linked
+//! through a C toolchain, or wasm), and the start of a built program.
 use crate::interp::*;
 use crate::program::*;
 use crate::value::*;

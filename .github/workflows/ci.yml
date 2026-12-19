@@ -1,0 +1,37 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - run: cargo build --release
+      - run: cargo test --release --lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-rs
+          path: target/release/blood-rs
+  corpus:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [thermite, psychoscript, bpack, casket, thorn, hex]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: blood-rs
+          path: target/release
+      - run: chmod +x target/release/blood-rs
+      - run: sudo apt-get install -y libarchive-tools # bsdtar, for thorn's native build
+        if: matrix.project == 'thorn'
+      - run: scripts/corpus.sh corpus ${{ matrix.project }}
+        env:
+          # the two psychoscript tests README.md lists under Limitations
+          BLOOD_TEST_SKIP: "#406|true parallel across fork workers"
