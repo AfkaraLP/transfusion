@@ -1,9 +1,9 @@
 // std.json: typed encode/decode, dynamic values and low-level helpers.
 use crate::interp::*;
 use crate::program::*;
+use crate::shared::Rc;
 use crate::stdlib::*;
 use crate::value::*;
-use std::rc::Rc;
 
 pub fn push_json_str(out: &mut Vec<u8>, s: &[u8]) {
     out.push(b'"');

@@ -2,9 +2,9 @@
 
 use crate::interp::*;
 use crate::program::*;
+use crate::shared::Rc;
 use crate::stdlib::*;
 use crate::value::*;
-use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Simd {

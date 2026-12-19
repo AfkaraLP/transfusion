@@ -1,5 +1,5 @@
 // AST for Blood.
-use std::rc::Rc;
+use crate::shared::Rc;
 
 #[derive(Clone, Debug)]
 pub struct Attr {
@@ -46,7 +46,7 @@ pub struct Param {
 
 /// A function body, parsed on first use: most functions of a large program never run.
 #[derive(Clone, Debug)]
-pub struct LazyBlock(pub Rc<std::cell::RefCell<LazyBody>>);
+pub struct LazyBlock(pub Rc<crate::shared::RefCell<LazyBody>>);
 
 #[derive(Debug)]
 pub enum LazyBody {
@@ -64,10 +64,10 @@ pub enum LazyBody {
 
 impl LazyBlock {
     pub fn none() -> LazyBlock {
-        LazyBlock(Rc::new(std::cell::RefCell::new(LazyBody::Empty)))
+        LazyBlock(Rc::new(crate::shared::RefCell::new(LazyBody::Empty)))
     }
     pub fn ready(b: Rc<Block>) -> LazyBlock {
-        LazyBlock(Rc::new(std::cell::RefCell::new(LazyBody::Ready(b))))
+        LazyBlock(Rc::new(crate::shared::RefCell::new(LazyBody::Ready(b))))
     }
     pub fn is_none(&self) -> bool {
         matches!(&*self.0.borrow(), LazyBody::Empty)

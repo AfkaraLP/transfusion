@@ -926,7 +926,7 @@ pub fn gz_push(it: &mut Interp, a: &mut Vec<Value>, finish: bool) -> R<Value> {
     let prog = it.prog.clone();
     let sd = &prog.structs[sid as usize];
     if let Value::Struct(o) = &mut a[0] {
-        let o = std::rc::Rc::make_mut(o);
+        let o = crate::shared::Rc::make_mut(o);
         o.fields[sd.field_idx[&intern("pending")]] = Value::bytes(pending);
         o.fields[sd.field_idx[&intern("members")]] = Value::u64(members);
         o.fields[sd.field_idx[&intern("out_total")]] = Value::u64(total);

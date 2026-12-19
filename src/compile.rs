@@ -2,9 +2,9 @@
 use crate::ast::{self, Expr, ExprKind, Mode, PatPayload, Stmt, StrSeg};
 use crate::ir::*;
 use crate::program::*;
+use crate::shared::Cell;
+use crate::shared::Rc;
 use crate::value::*;
-use std::cell::Cell;
-use std::rc::Rc;
 
 pub struct Compiler<'p> {
     pub prog: &'p Program,

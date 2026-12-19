@@ -1,8 +1,8 @@
 // Runtime values.
-use std::cell::RefCell;
+use crate::shared::Rc;
+use crate::shared::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::rc::Rc;
 
 pub type Sym = u32;
 
@@ -25,7 +25,20 @@ pub fn intern(s: &str) -> Sym {
 }
 
 pub fn sym_str(s: Sym) -> &'static str {
-    SYMS.read().unwrap_or_else(|e| e.into_inner())[s as usize]
+    thread_local! {
+        /// This thread's copy of the symbol table: symbols are only ever added, so a copy stays
+        /// right and needs refreshing only for a symbol newer than it.
+        static LOCAL: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    LOCAL.with(|l| {
+        if let Some(t) = l.borrow().get(s as usize) {
+            return *t;
+        }
+        let all = SYMS.read().unwrap_or_else(|e| e.into_inner());
+        let t = all[s as usize];
+        *l.borrow_mut() = all.clone();
+        t
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -187,7 +200,6 @@ impl MapObj {
 
 pub struct ClosureVal {
     pub def: Rc<crate::ir::ClosureDef>,
-    pub frame: *mut Vec<Value>, // unused
     pub layer: Option<Rc<crate::interp::LayerInst>>,
     pub handlers: crate::interp::Handlers,
     pub fn_id: u32,
@@ -425,3 +437,43 @@ pub fn fmt_f64(x: f64) -> String {
     let _ = write!(s, "{}", x);
     s
 }
+
+/// A fast hash for small integer keys (symbols, type ids): the multiply-rotate hash rustc uses.
+/// The maps it serves are keyed by the program, not by input, so they need no flood resistance.
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.add(u64::from_le_bytes(w));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64)
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i)
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64)
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;

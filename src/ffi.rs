@@ -2,15 +2,16 @@
 use crate::ast::{ExprKind, FnDecl, Mode, TypeExpr};
 use crate::interp::*;
 use crate::program::*;
+use crate::shared::Rc;
 use crate::stdlib::*;
 use crate::value::*;
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::rc::Rc;
 
 #[derive(Clone)]
 pub struct Ffi {
-    pub libs: Vec<*mut libc::c_void>,
+    /// `dlopen` handles, as addresses: they are valid in every thread.
+    pub libs: Vec<usize>,
     syms: HashMap<String, usize>,
 }
 
@@ -25,7 +26,7 @@ impl Ffi {
             let e = unsafe { std::ffi::CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
             return Err(e);
         }
-        self.libs.push(h);
+        self.libs.push(h as usize);
         Ok(())
     }
     pub fn lookup(&mut self, name: &str) -> Option<usize> {
@@ -40,7 +41,7 @@ impl Ffi {
         let mut p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
         if p.is_null() {
             for h in &self.libs {
-                p = unsafe { libc::dlsym(*h, c.as_ptr()) };
+                p = unsafe { libc::dlsym(*h as *mut libc::c_void, c.as_ptr()) };
                 if !p.is_null() {
                     break;
                 }

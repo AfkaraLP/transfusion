@@ -109,7 +109,7 @@ reference module.
 | `interp.rs`, `methods.rs`, `value.rs` | the interpreter, built-in methods, runtime values |
 | `stdlib.rs`, `sys.rs`, `json.rs`, `codec.rs`, `simd.rs`, `net.rs`, `prelude.rs` | the standard library: natives in Rust plus Blood declarations |
 | `ffi.rs` | calls to C for `extern service` methods (SysV integer ABI, structs, buffers) |
-| `gil.rs` | `fork` tasks are OS threads that take turns under one interpreter lock, released around blocking system calls |
+| `shared.rs`, `gil.rs` | `fork` tasks run in parallel on OS threads: values are copy-on-write behind atomic counts, the little that tasks share mutably sits behind locks, and waiting (join, channels, flags) is a generation counter and a condition variable |
 | `wasm.rs`, `wasm_math.blood` | the wasm32 code generator and its float library |
 | `cli.rs`, `lib.rs`, `build.rs` | the command line, the linked-program entry point, embedding `pkg/` and the static runtime |
 

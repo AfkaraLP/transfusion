@@ -14,6 +14,7 @@ pub mod net;
 pub mod parser;
 pub mod prelude;
 pub mod program;
+pub mod shared;
 pub mod simd;
 pub mod stdlib;
 pub mod sys;

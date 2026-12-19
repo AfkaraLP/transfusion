@@ -2,10 +2,10 @@
 //! through a C toolchain, or wasm), and the start of a built program.
 use crate::interp::*;
 use crate::program::*;
+use crate::shared::Rc;
 use crate::value::*;
-use crate::{compile, ffi, gil, interp, program, wasm};
+use crate::{compile, ffi, interp, program, wasm};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 const VERSION: &str = "blood 0.0.2 (blood-rs interpreter)";
 const MAGIC: &[u8; 16] = b"BLOODRS-BUNDLE01";
@@ -429,7 +429,7 @@ fn cmd_build_wasm(root: &Path, entry: &str, out: &str) -> i32 {
         eprintln!("{}", prog.errors.join("\n"));
         return 1;
     }
-    match wasm::build(std::rc::Rc::new(prog), entry) {
+    match wasm::build(crate::shared::Rc::new(prog), entry) {
         Ok(bytes) => match std::fs::write(out, bytes) {
             Ok(()) => 0,
             Err(e) => {
@@ -769,7 +769,6 @@ fn link_native(prog: &Program, bundle: Bundle, out: &str) -> Result<(), String> 
 }
 
 fn main_inner() -> i32 {
-    gil::acquire();
     let t0 = std::time::Instant::now();
     if let Some(b) = read_own_bundle() {
         let timing = std::env::var_os("BLOOD_TIME").is_some();

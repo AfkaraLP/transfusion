@@ -3,10 +3,10 @@ use crate::ast::Mode;
 use crate::compile::Compiler;
 use crate::ir::*;
 use crate::program::*;
+use crate::shared::Rc;
+use crate::shared::{Cell, RefCell};
 use crate::value::*;
-use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 pub enum Ctrl {
     Return(Value),
@@ -28,8 +28,28 @@ pub struct LayerInst {
     pub def: u32,
     pub vars: RefCell<Vec<Value>>,
     pub handlers: RefCell<Handlers>,
-    pub defers: RefCell<Vec<*const Node>>,
+    pub defers: RefCell<Vec<NodePtr>>,
 }
+
+/// A compiled function of the program. The program outlives the interpreters that run it (each
+/// holds it) and a compiled function is never replaced, so this borrows it without counting.
+#[derive(Clone, Copy)]
+pub struct CompiledRef(*const CompiledFn);
+
+impl std::ops::Deref for CompiledRef {
+    type Target = CompiledFn;
+    fn deref(&self) -> &CompiledFn {
+        // SAFETY: see above
+        unsafe { &*self.0 }
+    }
+}
+
+/// A node of the program, which outlives every interpreter and task that runs it.
+#[derive(Clone, Copy)]
+pub struct NodePtr(pub *const Node);
+// SAFETY: compiled nodes are immutable, apart from atomic inline caches
+unsafe impl Send for NodePtr {}
+unsafe impl Sync for NodePtr {}
 
 impl std::fmt::Debug for LayerInst {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,7 +95,7 @@ pub struct Interp {
     pub cur_layer: Option<Rc<LayerInst>>,
     pub handlers: Handlers,
     pub args: Vec<String>,
-    pub method_cache: std::collections::HashMap<(u32, u32, Sym), MethodTarget>,
+    pub method_cache: crate::value::FastMap<(u32, u32, Sym), MethodTarget>,
     pub depth: u32,
     pub ffi: crate::ffi::Ffi,
     pub self_path: String,
@@ -163,13 +183,12 @@ impl Interp {
         let child = self.fork_child();
         // the body node lives in the program, which the child keeps alive
         let body_ptr = body as *const Node;
-        let payload = crate::gil::Smuggle((child, cell, body_ptr));
+        let payload = (child, cell, NodePtr(body_ptr));
         crate::gil::TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let spawned = std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
-            crate::gil::acquire();
             let p = payload;
-            let (mut child, cell, body_ptr) = p.0;
-            let body: &Node = unsafe { &*body_ptr };
+            let (mut child, cell, body_ptr) = p;
+            let body: &Node = unsafe { &*body_ptr.0 };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child.eval(body)));
             let out = match r {
                 Ok(Ok(v)) | Ok(Err(Ctrl::Return(v))) => Ok(v),
@@ -191,8 +210,7 @@ impl Interp {
             drop(cell);
             drop(child);
             crate::gil::TASKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            crate::gil::CV_NOTIFY();
-            crate::gil::release();
+            crate::gil::notify();
         });
         if spawned.is_err() {
             crate::gil::TASKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -267,9 +285,17 @@ impl Interp {
 
     // ---------------- compilation caches ----------------
 
-    pub fn compiled(&mut self, fid: u32) -> R<Rc<CompiledFn>> {
-        if let Some(c) = self.prog.fns[fid as usize].compiled.borrow().as_ref() {
-            return Ok(c.clone());
+    /// The program, borrowed without counting: the interpreter holds it for its whole life, so the
+    /// reference stays valid while `self` is borrowed mutably.
+    pub fn program(&self) -> &'static Program {
+        // SAFETY: `self.prog` keeps the program alive as long as this interpreter, and callers use
+        // the reference only within a method of it
+        unsafe { &*Rc::as_ptr(&self.prog) }
+    }
+
+    pub fn compiled(&mut self, fid: u32) -> R<CompiledRef> {
+        if let Some(c) = self.prog.fns[fid as usize].compiled.get() {
+            return Ok(CompiledRef(&**c));
         }
         let (cf, errs) = Compiler::compile_fn(&self.prog, fid);
         if std::env::var("BLOOD_WARN").is_ok() {
@@ -277,9 +303,9 @@ impl Interp {
                 eprintln!("warning: {}", e);
             }
         }
-        let rc = Rc::new(cf);
-        *self.prog.fns[fid as usize].compiled.borrow_mut() = Some(rc.clone());
-        Ok(rc)
+        // another task may have compiled it meanwhile: keep whichever was first
+        let c = self.prog.fns[fid as usize].compiled.get_or_init(|| Box::new(cf));
+        Ok(CompiledRef(&**c))
     }
 
     fn layer_init(&mut self, lid: u32) -> Rc<LayerInit> {
@@ -293,25 +319,26 @@ impl Interp {
     }
 
     pub fn const_value(&mut self, id: u32) -> R<Value> {
-        if let Some(v) = self.prog.consts[id as usize].value.borrow().as_ref() {
+        if let Some(v) = self.prog.consts[id as usize].value.get() {
             return Ok(v.clone());
         }
-        if *self.prog.consts[id as usize].evaluating.borrow() {
+        let me = std::thread::current().id();
+        if self.prog.consts[id as usize].evaluating.borrow().contains(&me) {
             return trap(format!("cyclic constant {}", self.prog.consts[id as usize].name));
         }
-        *self.prog.consts[id as usize].evaluating.borrow_mut() = true;
-        let prog = self.prog.clone();
+        self.prog.consts[id as usize].evaluating.borrow_mut().push(me);
+        let prog = self.program();
         let c = &prog.consts[id as usize];
         let (node, nslots, _errs) = Compiler::compile_expr_standalone(&prog, &c.ns, &c.decl.value, &c.name);
         let rt = match &c.decl.ty {
             Some(t) => prog.resolve_type(&c.ns, t),
             None => RType::Any,
         };
-        let v = self.with_frame(nslots as usize, |me| me.eval(&node))?;
-        let v = self.coerce(v, &rt)?;
-        *c.value.borrow_mut() = Some(v.clone());
-        *c.evaluating.borrow_mut() = false;
-        Ok(v)
+        let v = self.with_frame(nslots as usize, |me| me.eval(&node)).and_then(|v| self.coerce(v, &rt));
+        c.evaluating.borrow_mut().retain(|t| *t != me);
+        let v = v?;
+        // another task may have finished first: every task then sees that one value
+        Ok(c.value.get_or_init(|| v).clone())
     }
 
     /// Evaluate a standalone compiled expression (a constant or an array length).
@@ -484,7 +511,7 @@ impl Interp {
     }
 
     pub fn call_service(&mut self, sid: u32, m: Sym, mut args: Vec<Value>, line: u32) -> R<(Value, Vec<Value>)> {
-        let prog = self.prog.clone();
+        let prog = self.program();
         let sd = &prog.services[sid as usize];
         match self.find_handler(sid) {
             Some(Handler::User(inst)) => {
@@ -676,7 +703,7 @@ impl Interp {
                 for a in args {
                     vals.push(self.eval(&a.node)?);
                 }
-                let prog = self.prog.clone();
+                let prog = self.program();
                 let sd = &prog.structs[*sid as usize];
                 let mut fields = Vec::with_capacity(sd.fields.len());
                 for (i, f) in sd.fields.iter().enumerate() {
@@ -688,12 +715,10 @@ impl Interp {
         }
     }
 
-    fn method_target(&mut self, recv: &Value, m: Sym) -> MethodTarget {
-        let key = match recv {
-            Value::Struct(o) => (KEY_STRUCT, o.ty),
-            Value::Enum(e) => (KEY_ENUM, e.ty),
-            Value::Tag(t, _) => (KEY_ENUM, *t),
-            _ => return MethodTarget::Builtin,
+    fn method_target_of(&mut self, key: Option<(u32, u32)>, m: Sym) -> MethodTarget {
+        let key = match key {
+            Some(k) => k,
+            None => return MethodTarget::Builtin,
         };
         if let Some(t) = self.method_cache.get(&(key.0, key.1, m)) {
             return *t;
@@ -715,16 +740,14 @@ impl Interp {
         let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
         // a receiver that is not a place is evaluated exactly once
         let mut tmp: Option<Value> = if temp_rooted(recv) { Some(self.peek_place(recv)?) } else { None };
-        let (target, shared) = {
-            let rv = match &tmp {
-                Some(v) => v.clone(),
-                None => self.peek_place(recv)?,
-            };
-            // a handle to shared state (channel, task, flag) is used in place: taking it out for the
-            // call would hide it from other tasks while the call blocks
-            let shared = matches!(rv, Value::Native(_));
-            (self.method_target(&rv, m), if shared { Some(rv) } else { None })
+        // a handle to shared state (channel, task, flag) is used in place: taking it out for the
+        // call would hide it from other tasks while the call blocks
+        let see = |v: &Value| (type_key(v), if matches!(v, Value::Native(_)) { Some(v.clone()) } else { None });
+        let (key, shared) = match &tmp {
+            Some(v) => see(v),
+            None => self.with_place_ref(recv, see)?,
         };
+        let target = self.method_target_of(key, m);
         if let (Some(mut rv), MethodTarget::Builtin) = (shared.clone(), target) {
             let r = crate::methods::call_method(self, &mut rv, m, &mut vals, line);
             if has_mut {
@@ -813,9 +836,13 @@ impl Interp {
                 r
             }
             MethodTarget::Builtin => {
-                let is_tmp = tmp.is_some();
+                // a method that only reads its receiver gets a copy (a count, for shared values):
+                // taking the receiver out would make each container on its path unique, copying
+                // any that are shared
+                let is_tmp = tmp.is_some() || reads_receiver_only(sym_str(m));
                 let mut rv = match tmp.take() {
                     Some(v) => v,
+                    None if is_tmp => self.peek_place(recv)?,
                     None => self.take_place(recv)?,
                 };
                 let r = crate::methods::call_method(self, &mut rv, m, &mut vals, line);
@@ -942,10 +969,69 @@ impl Interp {
             Place::Local(s) => Ok(self.frames[self.cur][*s as usize].clone()),
             Place::Temp(n) => self.eval(n),
             Place::Slice(base, start, end) => self.slice_of(base, start, end),
+            Place::Path(root, elems) => match self.read_path(root, elems) {
+                Err(Ctrl::Trap(m)) if m == "BYTES_INDEX" || m == "PSEUDO_FIELD" => self.peek_slow(p),
+                r => r,
+            },
             _ => match self.modify_place(p, |v| Ok(v.clone())) {
                 Err(Ctrl::Trap(m)) if m == "BYTES_INDEX" || m == "PSEUDO_FIELD" => self.peek_slow(p),
                 r => r,
             },
+        }
+    }
+
+    /// Look at the value in a place without copying it out.
+    fn with_place_ref<T>(&mut self, p: &Place, f: impl FnOnce(&Value) -> T) -> R<T> {
+        match p {
+            Place::Local(s) => Ok(f(&self.frames[self.cur][*s as usize])),
+            Place::Path(root, elems) => {
+                let keys = self.eval_path(elems)?;
+                let prog = self.program();
+                let err = match self.root_mut(root)? {
+                    RootRef::Local(s) => match navigate_ref(prog, &self.frames[self.cur][s as usize], &keys) {
+                        Ok(v) => return Ok(f(v)),
+                        Err(e) => e,
+                    },
+                    RootRef::Layer(s) => {
+                        let inst = match &self.cur_layer {
+                            Some(i) => i.clone(),
+                            None => return trap("layer variable outside layer"),
+                        };
+                        let vars = inst.vars.borrow();
+                        match navigate_ref(prog, &vars[s as usize], &keys) {
+                            Ok(v) => return Ok(f(v)),
+                            Err(e) => e,
+                        }
+                    }
+                };
+                match err {
+                    // a byte or a pseudo field is computed, not stored
+                    Ctrl::Trap(m) if m == "BYTES_INDEX" || m == "PSEUDO_FIELD" => Ok(f(&self.peek_slow(p)?)),
+                    e => Err(e),
+                }
+            }
+            _ => {
+                let v = self.peek_place(p)?;
+                Ok(f(&v))
+            }
+        }
+    }
+
+    /// Read a field and index path without making anything unique: a read must not copy shared
+    /// lists or structs on the way.
+    fn read_path(&mut self, root: &Place, elems: &[PathElem]) -> R<Value> {
+        let keys = self.eval_path(elems)?;
+        let prog = self.program();
+        match self.root_mut(root)? {
+            RootRef::Local(s) => navigate_ref(prog, &self.frames[self.cur][s as usize], &keys).map(|v| v.clone()),
+            RootRef::Layer(s) => {
+                let inst = match &self.cur_layer {
+                    Some(i) => i.clone(),
+                    None => return trap("layer variable outside layer"),
+                };
+                let vars = inst.vars.borrow();
+                navigate_ref(prog, &vars[s as usize], &keys).map(|v| v.clone())
+            }
         }
     }
 
@@ -976,7 +1062,7 @@ impl Interp {
             Place::Path(root, elems) => {
                 let keys = self.eval_path(elems)?;
                 let rr = self.root_mut(root)?;
-                let prog = self.prog.clone();
+                let prog = self.program();
                 match rr {
                     RootRef::Local(s) => {
                         let cur = self.cur;
@@ -1025,6 +1111,39 @@ impl Interp {
             Ok(())
         })
     }
+}
+
+/// The struct or enum a value is, for method lookup.
+fn type_key(v: &Value) -> Option<(u32, u32)> {
+    match v {
+        Value::Struct(o) => Some((KEY_STRUCT, o.ty)),
+        Value::Enum(e) => Some((KEY_ENUM, e.ty)),
+        Value::Tag(t, _) => Some((KEY_ENUM, *t)),
+        _ => None,
+    }
+}
+
+/// Builtin methods that never change their receiver, for any type.
+fn reads_receiver_only(name: &str) -> bool {
+    matches!(
+        name,
+        "len"
+            | "is_empty"
+            | "lookup"
+            | "lookup_str"
+            | "byte"
+            | "clone"
+            | "to_u8"
+            | "to_u16"
+            | "to_u32"
+            | "to_u64"
+            | "to_i8"
+            | "to_i16"
+            | "to_i32"
+            | "to_i64"
+            | "to_f64"
+            | "to_bits"
+    )
 }
 
 fn fn_ref_id(v: &Value) -> Option<u32> {
@@ -1118,6 +1237,60 @@ fn navigate<'a>(prog: &Program, mut v: &'a mut Value, keys: &[PathKey], _elems: 
                     }
                     m.get_mut(i).unwrap()
                 }
+                Value::Bytes(_) | Value::Str(_) | Value::CStr(_) => {
+                    return trap("BYTES_INDEX");
+                }
+                _ => return trap(format!("cannot index into {}", v.kind_name())),
+            },
+        };
+    }
+    Ok(v)
+}
+
+/// `navigate` for reading: the same steps and errors, through shared references.
+fn navigate_ref<'a>(prog: &Program, mut v: &'a Value, keys: &[PathKey]) -> R<&'a Value> {
+    for k in keys {
+        v = match k {
+            PathKey::Field(f) => {
+                let idx = match field_index(prog, v, *f) {
+                    Some(i) => i,
+                    None => {
+                        if let Value::Tuple(_) = v {
+                            sym_str(*f).parse::<usize>().unwrap_or(usize::MAX)
+                        } else if matches!(v, Value::Struct(_) | Value::Enum(_)) {
+                            return trap(format!("no field {} on {}", sym_str(*f), describe(prog, v)));
+                        } else if sym_str(*f) == "items" && matches!(v, Value::List(_) | Value::Bytes(_) | Value::Unit) {
+                            continue;
+                        } else {
+                            return trap("PSEUDO_FIELD");
+                        }
+                    }
+                };
+                match v {
+                    Value::Struct(o) => &o.fields[idx],
+                    Value::Enum(e) => &e.fields[idx],
+                    Value::Tuple(t) => match t.get(idx) {
+                        Some(x) => x,
+                        None => return trap("tuple index out of range"),
+                    },
+                    _ => unreachable!(),
+                }
+            }
+            PathKey::Index(i) => match v {
+                Value::List(l) => {
+                    let ix = match i.as_int() {
+                        Some(x) => x,
+                        None => return trap("non-integer index"),
+                    };
+                    if ix < 0 || ix as usize >= l.len() {
+                        return trap(format!("index out of bounds: the len is {} but the index is {}", l.len(), ix));
+                    }
+                    &l[ix as usize]
+                }
+                Value::Map(m) => match m.get(i) {
+                    Some(x) => x,
+                    None => return trap("map key not found"),
+                },
                 Value::Bytes(_) | Value::Str(_) | Value::CStr(_) => {
                     return trap("BYTES_INDEX");
                 }
@@ -1268,7 +1441,7 @@ impl Interp {
             }
             Node::OpAssign(p, op, v, wrap) => {
                 let rhs = self.eval(v)?;
-                let prog = self.prog.clone();
+                let prog = self.program();
                 let (op, wrap) = (*op, *wrap);
                 let r = self.modify_place(p, |slot| {
                     let nv = binop(&prog, op, slot, &rhs, wrap)?;
@@ -1310,7 +1483,7 @@ impl Interp {
             Node::Method(recv, m, args, line, _) => self.eval_method(recv, *m, args, *line),
             Node::StructLit(sid, fields, base) => self.struct_lit(*sid, fields, base),
             Node::VariantLit(en, var, fields) => {
-                let prog = self.prog.clone();
+                let prog = self.program();
                 let vd = &prog.enums[*en as usize].variants[*var as usize];
                 let mut vals = vec![Value::Unit; vd.fields.len().max(fields.len())];
                 let mut set = vec![false; vals.len()];
@@ -1532,7 +1705,6 @@ impl Interp {
             }
             Node::Closure(def) => Ok(Value::Closure(Rc::new(ClosureVal {
                 def: def.clone(),
-                frame: std::ptr::null_mut(),
                 layer: self.cur_layer.clone(),
                 handlers: self.handlers.clone(),
                 fn_id: self.cur as u32,
@@ -1916,7 +2088,7 @@ impl Interp {
     }
 
     fn struct_lit(&mut self, sid: u32, fields: &[(usize, Node)], base: &Option<Box<Node>>) -> R<Value> {
-        let prog = self.prog.clone();
+        let prog = self.program();
         let sd = &prog.structs[sid as usize];
         let n = sd.fields.len();
         let mut vals: Vec<Option<Value>> = vec![None; n];
@@ -1944,7 +2116,7 @@ impl Interp {
     }
 
     pub fn field_default(&mut self, sid: u32, i: usize) -> R<Value> {
-        let prog = self.prog.clone();
+        let prog = self.program();
         let sd = &prog.structs[sid as usize];
         let fd = &sd.fields[i];
         match &fd.default {
@@ -1971,7 +2143,7 @@ impl Interp {
     // ---------------- provide ----------------
 
     fn push_layer(&mut self, lid: u32, args: Vec<Value>, nodes: &mut Vec<(u32, Handler)>, pending: &mut Vec<Rc<LayerInst>>) -> R<()> {
-        let prog = self.prog.clone();
+        let prog = self.program();
         let ld = &prog.layers[lid as usize];
         match &ld.decl.body {
             crate::ast::LayerBody::Bundle(members) => {
@@ -2017,7 +2189,7 @@ impl Interp {
                 let mut res = Ok(());
                 for n in &init.body {
                     match n {
-                        Node::Defer(b) => inst.defers.borrow_mut().push(&**b as *const Node),
+                        Node::Defer(b) => inst.defers.borrow_mut().push(NodePtr(&**b as *const Node)),
                         _ => {
                             if let Err(e) = self.eval(n) {
                                 res = Err(e);
@@ -2063,7 +2235,7 @@ impl Interp {
         }
         // run layer defers (reverse order)
         for inst in insts.iter().rev() {
-            let defers: Vec<*const Node> = inst.defers.borrow().clone();
+            let defers: Vec<*const Node> = inst.defers.borrow().iter().map(|p| p.0).collect();
             let li = self.layer_init(inst.def);
             for d in defers.into_iter().rev() {
                 let vars = inst.vars.borrow().clone();
@@ -2127,7 +2299,7 @@ impl Interp {
                 PathKey::Index(i) => i.as_int().unwrap_or(-1),
                 _ => return trap("bad byte assignment"),
             };
-            let prog = self.prog.clone();
+            let prog = self.program();
             let rr = self.root_mut(root)?;
             let apply = |v: &mut Value| -> R<()> {
                 let target = navigate(&prog, v, init, elems)?;
@@ -2189,7 +2361,7 @@ impl Interp {
         if let Place::Path(root, elems) = p {
             let keys = self.eval_path(elems)?;
             let (last, init) = keys.split_last().unwrap();
-            let prog = self.prog.clone();
+            let prog = self.program();
             let rr = self.root_mut(root)?;
             let get = |v: &mut Value| -> R<Value> {
                 let target = navigate(&prog, v, init, elems)?;
@@ -2344,7 +2516,7 @@ impl Interp {
     }
 
     fn match_dot_fields(&mut self, d: &Rc<(Sym, Vec<(Option<Sym>, Value)>)>, fields: &[(FieldSel, Pat)], en: u32, var: u32) -> R<bool> {
-        let prog = self.prog.clone();
+        let prog = self.program();
         let vd = &prog.enums[en as usize].variants[var as usize];
         for (sel, p) in fields {
             let fv = match sel {
@@ -2372,7 +2544,7 @@ impl Interp {
         if fields.is_empty() {
             return Ok(true);
         }
-        let (vals, idx): (&Vec<Value>, &std::collections::HashMap<Sym, usize>) = match v {
+        let (vals, idx): (&Vec<Value>, &crate::value::FastMap<Sym, usize>) = match v {
             Value::Struct(o) => (&o.fields, &self.prog.structs[o.ty as usize].field_idx),
             Value::Enum(e) => (&e.fields, &self.prog.enums[e.ty as usize].variants[e.var as usize].field_idx),
             Value::Tag(..) => return Ok(fields.is_empty()),
@@ -2524,7 +2696,7 @@ impl Interp {
     }
 
     pub fn resolve_dot(&mut self, en: u32, d: &Rc<(Sym, Vec<(Option<Sym>, Value)>)>) -> R<Value> {
-        let prog = self.prog.clone();
+        let prog = self.program();
         let ed = &prog.enums[en as usize];
         let vi = match ed.var_idx.get(&d.0) {
             Some(&v) => v,

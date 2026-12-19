@@ -1,8 +1,8 @@
 // Native standard library functions.
 use crate::interp::*;
 use crate::program::*;
+use crate::shared::Rc;
 use crate::value::*;
-use std::rc::Rc;
 
 pub type NativeFn = fn(&mut Interp, &mut Vec<Value>, &[RType]) -> R<Value>;
 
@@ -605,6 +605,11 @@ pub fn natives() -> Vec<(&'static str, NativeFn)> {
     nat!(v, "std.crypto.sha512", |it, a, t| Ok(Value::bytes(crate::codec::sha512_generic(&bs(a, 0)?, false))));
     nat!(v, "std.crypto.Sha256.new", |it, a, t| Ok(it.mk_struct("std.crypto.Sha256", vec![])));
     nat!(v, "std.crypto.Sha512.new", |it, a, t| Ok(it.mk_struct("std.crypto.Sha512", vec![])));
+    // the streaming hashers keep what they are given and hash it at `finish`
+    nat!(v, "std.crypto.Sha256.update", |it, a, t| hasher_update(it, a));
+    nat!(v, "std.crypto.Sha512.update", |it, a, t| hasher_update(it, a));
+    nat!(v, "std.crypto.Sha256.finish", |it, a, t| Ok(Value::bytes(crate::codec::sha256(&hasher_data(it, arg(a, 0))).to_vec())));
+    nat!(v, "std.crypto.Sha512.finish", |it, a, t| Ok(Value::bytes(crate::codec::sha512_generic(&hasher_data(it, arg(a, 0)), false))));
     nat!(v, "std.crypto.Wipe.wipe_in_place", |it, a, t| {
         crate::methods::zero_fill(&mut a[0]);
         Ok(Value::Unit)
@@ -982,7 +987,7 @@ fn cli_parse_as(it: &mut Interp, a: &mut Vec<Value>, t: &[RType]) -> R<Value> {
         Some(RType::Struct(s)) => *s,
         _ => return trap("cli.parse_as needs a struct type"),
     };
-    let prog = it.prog.clone();
+    let prog = it.program();
     let sd = &prog.structs[sid as usize];
     let words = strs(a, 1)?;
     struct F {
@@ -1131,6 +1136,34 @@ pub fn write_into(dst: &mut Value, src: &[u8]) {
 }
 
 /// Append to a growable byte buffer.
+/// Append the argument's bytes to a streaming hasher's `data`.
+fn hasher_update(it: &mut Interp, a: &mut [Value]) -> R<Value> {
+    let d = bs(a, 1)?.into_owned();
+    let data = intern("data");
+    if let Value::Struct(o) = &mut a[0] {
+        if let Some(&i) = it.prog.structs[o.ty as usize].field_idx.get(&data) {
+            let f = &mut Rc::make_mut(o).fields[i];
+            if !matches!(f, Value::Bytes(_)) {
+                *f = Value::bytes(hasher_bytes(f));
+            }
+            append_into(f, &d);
+        }
+    }
+    Ok(Value::Unit)
+}
+
+fn hasher_data(it: &Interp, v: &Value) -> Vec<u8> {
+    hasher_bytes(&it.sfield(v, "data"))
+}
+
+fn hasher_bytes(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Bytes(b) | Value::Str(b) => b.to_vec(),
+        Value::List(l) => l.iter().map(|x| x.as_int().unwrap_or(0) as u8).collect(),
+        _ => vec![],
+    }
+}
+
 pub fn append_into(dst: &mut Value, src: &[u8]) {
     match dst {
         Value::Bytes(b) | Value::Str(b) => Rc::make_mut(b).extend_from_slice(src),

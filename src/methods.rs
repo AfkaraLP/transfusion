@@ -1,9 +1,9 @@
 // Built-in methods on str, Vec, Bytes, Map, Option, Result, numbers and native handles.
 use crate::interp::*;
+use crate::shared::Rc;
 use crate::stdlib::*;
 use crate::value::*;
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 pub fn push_bytes(v: &mut Value, b: &[u8]) {
     match v {
@@ -789,7 +789,7 @@ fn sort_values(it: &mut Interp, items: &mut Vec<Value>, f: Option<&Value>, key: 
     let mut err: Option<Ctrl> = None;
     match f {
         None => {
-            let prog = it.prog.clone();
+            let prog = it.program();
             items.sort_by(|x, y| compare(&prog, x, y).unwrap_or(Ordering::Equal));
         }
         Some(f) => {
@@ -799,7 +799,7 @@ fn sort_values(it: &mut Interp, items: &mut Vec<Value>, f: Option<&Value>, key: 
                     let k = it.call1(f, vec![x.clone()])?;
                     keyed.push((k, x));
                 }
-                let prog = it.prog.clone();
+                let prog = it.program();
                 keyed.sort_by(|x, y| compare(&prog, &x.0, &y.0).unwrap_or(Ordering::Equal));
                 items.extend(keyed.into_iter().map(|x| x.1));
                 return Ok(());
@@ -931,11 +931,11 @@ fn list_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut Vec<Value>
             l!().swap_remove(i)
         }
         "contains" => {
-            let prog = it.prog.clone();
+            let prog = it.program();
             Value::Bool(r!().iter().any(|x| values_eq(&prog, x, &a[0])))
         }
         "index_of" | "position" => {
-            let prog = it.prog.clone();
+            let prog = it.program();
             Value::opt(r!().iter().position(|x| values_eq(&prog, x, &a[0])).map(|i| Value::u64(i as u64)))
         }
         "get" | "at" | "view_at" | "get_ref" => {
@@ -977,7 +977,7 @@ fn list_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut Vec<Value>
             Value::Unit
         }
         "dedup" => {
-            let prog = it.prog.clone();
+            let prog = it.program();
             l!().dedup_by(|x, y| values_eq(&prog, x, y));
             Value::Unit
         }

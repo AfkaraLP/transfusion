@@ -1,11 +1,11 @@
 // std.sys / std.os / std.path / std.time / std.sync / std.hot natives.
 use crate::interp::*;
 use crate::program::*;
+use crate::shared::Rc;
+use crate::shared::RefCell;
 use crate::stdlib::*;
 use crate::value::*;
-use std::cell::RefCell;
 use std::ffi::CString;
-use std::rc::Rc;
 
 pub fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -120,11 +120,8 @@ fn write_file_atomic(path: &str, data: &[u8], sync: bool) -> std::io::Result<()>
         use std::os::unix::fs::PermissionsExt;
         m.permissions().mode()
     });
-    static mut COUNTER: u64 = 0;
-    let n = unsafe {
-        COUNTER += 1;
-        COUNTER
-    };
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let tmp = dir.join(format!(".{}.{}.{}.tmp", name, std::process::id(), n));
     let res = (|| {
         let mut f = std::fs::File::create(&tmp)?;
@@ -499,8 +496,11 @@ fn run_cmd(it: &mut Interp, c: &Cmd) -> R<Value> {
     ))
 }
 
-thread_local! {
-    static CHILDREN: RefCell<std::collections::HashMap<u32, std::process::Child>> = RefCell::new(Default::default());
+/// Spawned pipe children by pid, for every task: one task may start a child and another finish it.
+static CHILDREN: std::sync::Mutex<Option<std::collections::HashMap<u32, std::process::Child>>> = std::sync::Mutex::new(None);
+
+fn children<T>(f: impl FnOnce(&mut std::collections::HashMap<u32, std::process::Child>) -> T) -> T {
+    f(CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
 }
 
 fn struct_words(v: &Value, it: &Interp) -> Vec<u64> {
@@ -1204,7 +1204,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     });
     nat!(v, "std.sys.arg", |it, a, t| {
         let x = arg(a, 1).clone();
-        let prog = it.prog.clone();
+        let prog = it.program();
         if let Value::Struct(o) = &mut a[0] {
             let i = prog.structs[o.ty as usize].field_idx[&intern("args")];
             let o = Rc::make_mut(o);
@@ -1273,7 +1273,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         match cmd.spawn() {
             Ok(ch) => {
                 let pid = ch.id();
-                CHILDREN.with(|m| m.borrow_mut().insert(pid, ch));
+                children(|m| m.insert(pid, ch));
                 let cv = arg(a, 0).clone();
                 Ok(it.mk_struct(
                     "std.sys.PipeChild",
@@ -1294,13 +1294,19 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         use std::io::Write;
         let pid = it.sfield(arg(a, 0), "pid").as_int().unwrap_or(0) as u32;
         let d = bs(a, 1)?.into_owned();
-        let r = CHILDREN.with(|m| {
-            let mut m = m.borrow_mut();
-            match m.get_mut(&pid).and_then(|c| c.stdin.as_mut()) {
-                Some(s) => s.write_all(&d).and_then(|_| s.flush()),
-                None => Err(std::io::Error::from_raw_os_error(libc::EPIPE)),
+        // write without holding the table: the child may be slow to read
+        let stdin = children(|m| m.get_mut(&pid).and_then(|c| c.stdin.take()));
+        let r = match stdin {
+            Some(mut s) => {
+                let r = crate::gil::blocking(|| s.write_all(&d).and_then(|_| s.flush()));
+                children(|m| match m.get_mut(&pid) {
+                    Some(c) => c.stdin = Some(s),
+                    None => drop(s),
+                });
+                r
             }
-        });
+            None => Err(std::io::Error::from_raw_os_error(libc::EPIPE)),
+        };
         match r {
             Ok(_) => Ok(Value::Unit),
             Err(e) => Err(it.from_io(e, "")),
@@ -1308,7 +1314,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     });
     nat!(v, "std.sys.PipeChild.close", |it, a, t| {
         let pid = it.sfield(arg(a, 0), "pid").as_int().unwrap_or(0) as u32;
-        let ch = CHILDREN.with(|m| m.borrow_mut().remove(&pid));
+        let ch = children(|m| m.remove(&pid));
         match ch {
             Some(ch) => match ch.wait_with_output() {
                 Ok(o) => {
@@ -1647,7 +1653,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         let fd = int(a, 1)? as i32;
         let tok = it.sfield(arg(a, 2), "raw");
         let bits = it.sfield(arg(a, 3), "bits");
-        let prog = it.prog.clone();
+        let prog = it.program();
         if let Value::Struct(o) = &mut a[0] {
             let sd = &prog.structs[o.ty as usize];
             let o = Rc::make_mut(o);
@@ -1661,7 +1667,7 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     });
     nat!(v, "svc:std.sys.Poll.deregister", |it, a, t| {
         let fd = int(a, 1)?;
-        let prog = it.prog.clone();
+        let prog = it.program();
         if let Value::Struct(o) = &mut a[0] {
             let sd = &prog.structs[o.ty as usize];
             let o = Rc::make_mut(o);
@@ -1843,26 +1849,54 @@ fn with_shared(it: &mut Interp, a: &mut Vec<Value>) -> R<Value> {
         Value::Native(n) => n.clone(),
         _ => return trap("with_mutex on non-shared value"),
     };
-    let cur = match &mut *cell.borrow_mut() {
-        NativeObj::Shared(v) => std::mem::take(v),
-        _ => return trap("with_mutex on non-shared value"),
+    // Take the value and mark the cell busy (by this thread) until the closure returns; other
+    // threads wait. A nested call from the same thread sees the value already taken.
+    let me = thread_tag();
+    let since = std::time::Instant::now();
+    let mut told = false;
+    let cur = loop {
+        let got = match &mut *cell.borrow_mut() {
+            slot @ NativeObj::Shared(_) => match std::mem::replace(slot, NativeObj::Other("shared-busy".into(), Value::u64(me))) {
+                NativeObj::Shared(v) => Some(v),
+                _ => unreachable!(),
+            },
+            NativeObj::Other(k, Value::Int(owner, _)) if k == "shared-busy" => {
+                if *owner as u64 == me {
+                    return trap("with_mutex: the value is already borrowed by this task");
+                }
+                None
+            }
+            _ => return trap("with_mutex on non-shared value"),
+        };
+        if let Some(v) = got {
+            break v;
+        }
+        it.trace_wait("with_mutex", since, &mut told);
+        crate::gil::wait(None);
     };
     let f = arg(a, 1).clone();
     let r = it.call_value(&f, vec![cur.clone()]);
     match r {
         Ok((v, params)) => {
-            if let NativeObj::Shared(slot) = &mut *cell.borrow_mut() {
-                *slot = params.into_iter().next().unwrap_or(cur);
-            }
+            *cell.borrow_mut() = NativeObj::Shared(params.into_iter().next().unwrap_or(cur));
+            crate::gil::notify();
             Ok(v)
         }
         Err(e) => {
-            if let NativeObj::Shared(slot) = &mut *cell.borrow_mut() {
-                *slot = cur;
-            }
+            *cell.borrow_mut() = NativeObj::Shared(cur);
+            crate::gil::notify();
             Err(e)
         }
     }
+}
+
+/// A number naming the current thread.
+fn thread_tag() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    thread_local! {
+        static TAG: u64 = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    TAG.with(|t| *t)
 }
 
 pub fn task_join(it: &mut Interp, t: &Value) -> R<Value> {

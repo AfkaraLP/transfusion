@@ -1,9 +1,9 @@
 // Resolved intermediate representation executed by the interpreter.
 use crate::ast::Mode;
 use crate::program::RType;
+use crate::shared::Cell;
+use crate::shared::Rc;
 use crate::value::{Sym, Value};
-use std::cell::Cell;
-use std::rc::Rc;
 
 pub struct CompiledFn {
     pub name: Rc<str>,

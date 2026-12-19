@@ -11,9 +11,9 @@
 use crate::ast::*;
 use crate::interp::Interp;
 use crate::program::*;
+use crate::shared::Rc;
 use crate::value::*;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 // ---------------------------------------------------------------- encoding
 

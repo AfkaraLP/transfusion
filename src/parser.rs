@@ -1,7 +1,7 @@
 // Recursive-descent parser for Blood.
 use crate::ast::*;
 use crate::lexer::{StrPart, Tok, Token};
-use std::rc::Rc;
+use crate::shared::Rc;
 
 pub struct PErr {
     pub line: u32,
@@ -417,7 +417,12 @@ impl Parser {
                             break;
                         }
                     }
-                    LazyBlock(Rc::new(std::cell::RefCell::new(LazyBody::Pending { toks: self.toks.clone(), start, end: self.pos, path })))
+                    LazyBlock(Rc::new(crate::shared::RefCell::new(LazyBody::Pending {
+                        toks: self.toks.clone(),
+                        start,
+                        end: self.pos,
+                        path,
+                    })))
                 }
                 None => LazyBlock::ready(Rc::new(self.block()?)),
             }

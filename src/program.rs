@@ -1,10 +1,10 @@
 // Program model: workspaces, packages, item tables, type resolution.
 use crate::ast::*;
+use crate::shared::Rc;
+use crate::shared::RefCell;
 use crate::value::*;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ItemRef {
@@ -42,7 +42,8 @@ pub struct FnDef {
     pub name: String,
     pub ns: Vec<String>,
     pub decl: Rc<FnDecl>,
-    pub compiled: RefCell<Option<Rc<crate::ir::CompiledFn>>>,
+    /// Compiled on first call; never replaced, so tasks read it without locking or counting.
+    pub compiled: std::sync::OnceLock<Box<crate::ir::CompiledFn>>,
     pub layer: Option<u32>,
     pub file: Rc<str>,
 }
@@ -60,7 +61,7 @@ pub struct StructDef {
     pub ns: Vec<String>,
     pub ast: StructDecl,
     pub fields: Vec<FieldDef>,
-    pub field_idx: HashMap<Sym, usize>,
+    pub field_idx: crate::value::FastMap<Sym, usize>,
     pub copy: bool,
     pub methods: RefCell<HashMap<Sym, Option<u32>>>,
     /// The package that declares it: only that package may build it from `priv` fields.
@@ -70,7 +71,7 @@ pub struct StructDef {
 pub struct VariantDef {
     pub name: Sym,
     pub fields: Vec<FieldDef>,
-    pub field_idx: HashMap<Sym, usize>,
+    pub field_idx: crate::value::FastMap<Sym, usize>,
     pub tuple: bool,
     pub value: Option<Expr>,
 }
@@ -80,7 +81,7 @@ pub struct EnumDef {
     pub ns: Vec<String>,
     pub ast: EnumDecl,
     pub variants: Vec<VariantDef>,
-    pub var_idx: HashMap<Sym, usize>,
+    pub var_idx: crate::value::FastMap<Sym, usize>,
     pub copy: bool,
 }
 
@@ -88,8 +89,10 @@ pub struct ConstDef {
     pub name: String,
     pub ns: Vec<String>,
     pub decl: ConstDecl,
-    pub value: RefCell<Option<Value>>,
-    pub evaluating: RefCell<bool>,
+    /// Set once, by whichever task evaluates it first; read without locking.
+    pub value: std::sync::OnceLock<Value>,
+    /// The threads evaluating it: a second visit from one of them is a cycle.
+    pub evaluating: RefCell<Vec<std::thread::ThreadId>>,
 }
 
 pub struct ServiceDef {
@@ -233,7 +236,7 @@ impl Program {
                     name: name.clone(),
                     ns: ns.to_vec(),
                     decl: Rc::new(f),
-                    compiled: RefCell::new(None),
+                    compiled: std::sync::OnceLock::new(),
                     layer: None,
                     file: file.clone(),
                 });
@@ -249,7 +252,7 @@ impl Program {
                     copy: s.copy,
                     ast: s,
                     fields: vec![],
-                    field_idx: HashMap::new(),
+                    field_idx: Default::default(),
                     methods: RefCell::new(HashMap::new()),
                     package: package.to_string(),
                 });
@@ -265,7 +268,7 @@ impl Program {
                     copy: e.copy,
                     ast: e,
                     variants: vec![],
-                    var_idx: HashMap::new(),
+                    var_idx: Default::default(),
                 });
                 self.declare(name, ItemRef::Enum(id));
             }
@@ -277,8 +280,8 @@ impl Program {
                     name: name.clone(),
                     ns: ns.to_vec(),
                     decl: c,
-                    value: RefCell::new(None),
-                    evaluating: RefCell::new(false),
+                    value: std::sync::OnceLock::new(),
+                    evaluating: RefCell::new(Vec::new()),
                 });
                 self.declare(name, ItemRef::Const(id));
             }
@@ -313,7 +316,7 @@ impl Program {
                             name: fname,
                             ns: ns.to_vec(),
                             decl: Rc::new(f.clone()),
-                            compiled: RefCell::new(None),
+                            compiled: std::sync::OnceLock::new(),
                             layer: Some(id),
                             file: file.clone(),
                         });
@@ -445,7 +448,7 @@ impl Program {
             let ns = self.structs[i].ns.clone();
             let ast = self.structs[i].ast.clone();
             let mut fields = vec![];
-            let mut idx = HashMap::new();
+            let mut idx = crate::value::FastMap::default();
             for (k, f) in ast.fields.iter().enumerate() {
                 let s = intern(&f.name);
                 idx.insert(s, k);
@@ -464,7 +467,7 @@ impl Program {
             let ns = self.enums[i].ns.clone();
             let ast = self.enums[i].ast.clone();
             let mut vars = vec![];
-            let mut vidx = HashMap::new();
+            let mut vidx = crate::value::FastMap::default();
             for (k, v) in ast.variants.iter().enumerate() {
                 let s = intern(&v.name);
                 vidx.insert(s, k);
@@ -496,7 +499,7 @@ impl Program {
                         false,
                     ),
                 };
-                let mut fidx = HashMap::new();
+                let mut fidx = crate::value::FastMap::default();
                 for (j, f) in fields.iter().enumerate() {
                     fidx.insert(f.name, j);
                 }
