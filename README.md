@@ -21,10 +21,10 @@ Every project's own test suite, run by `scripts/corpus.sh`:
 | Project | What runs | Result |
 |---|---|---|
 | [thermite](https://github.com/anomalyco/thermite) | `blood test` in `blood/` | 219 / 219 |
-| [psychoscript](https://github.com/anomalyco/psychoscript) | `blood test` in `blood/` | 213 / 214, see [Limitations](#limitations) |
+| [psychoscript](https://github.com/anomalyco/psychoscript) | `blood test` in `blood/` | 214 / 214; one takes 47 minutes and one needs an idle machine, see [Limitations](#limitations) |
 | [bpack](https://github.com/anomalyco/bpack) | `blood test`; `blood build` | 6 / 6; the built `bpack` runs real images |
 | [casket](https://github.com/anomalyco/casket) | `blood test` | passes |
-| [thorn](https://github.com/anomalyco/thorn) | the maintainer `build.sh` (a static executable linked through clang), then `tests/all.sh` | 19 / 19 offline tests |
+| [thorn](https://github.com/anomalyco/thorn) | the maintainer `build.sh` (a static executable linked through clang), then `tests/all.sh` | 19 / 19 offline tests; of the network tests see [Limitations](#limitations) |
 | [hex](https://github.com/anomalyco/hex) | `build --target wasm32-unknown-unknown` of `studio.wasm` and `annotate-sfx.wasm` | every export bit-identical to the shipped modules on random inputs |
 
 ## Quick start
@@ -126,12 +126,23 @@ blood-rs.
     module with 65,535 locals, and the compiler's duplicate-name check is
     quadratic. `scripts/corpus.sh` skips it unless `BLOOD_TEST_SKIP=` is set.
   - `ps.run_direct runs process.exec in true parallel across fork workers`
-    fails. Four fork workers must finish in under 380 ms. Each worker spends
-    about 200 ms building a JS runtime, and the workers take turns under the
-    interpreter lock.
+    needs four fork workers, two of which sleep 200 ms in a child process, to
+    finish in under 380 ms. Tasks run in parallel, so it passes on an idle
+    machine (19 of 20 runs on a 4-core laptop, at 340-380 ms), but each worker
+    spends 110-160 ms building a JS runtime first, so it fails under load.
+    CI skips it.
 - **thorn's build** fetches `pkg/regex` from `anomalyco/blood-private`, which
   is not public. `scripts/corpus.sh` builds thorn with the vendored regex
   instead.
+- **thorn's network tests** (`THORN_NETWORK=1`) build toolchains from source
+  and take hours. `bun.sh` passes. `acceptance.sh` gets through the
+  five-tool environment (git, ripgrep, node, python, postgres built and
+  working) and then fails on `thorn run node@24`: thorn-packages' node recipe
+  passes `--without-lief`, which Node 24's `configure` does not have.
+  `smoke.sh`, `portable.sh`, `embed-example.sh` and `global-cache.sh` were
+  still compiling after 25 minutes each and have not been run to the end.
+  thorn evaluates each recipe in psychoscript with a 5-second budget;
+  blood-rs takes 3-4 s, so a heavily loaded machine can exceed it.
 - `check` resolves names and compiles every function, but it does not check
   types the way Blood does: programs Blood rejects may still run.
 - Linux x86-64 is the tested platform.
