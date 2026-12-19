@@ -129,23 +129,109 @@ pub fn sha256(d: &[u8]) -> [u8; 32] {
 
 pub fn sha512_generic(d: &[u8], is384: bool) -> Vec<u8> {
     const K: [u64; 80] = [
-        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc, 0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b,
-        0xab1c5ed5da6d8118, 0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2, 0x72be5d74f27b896f, 0x80deb1fe3b1696b1,
-        0x9bdc06a725c71235, 0xc19bf174cf692694, 0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65, 0x2de92c6f592b0275,
-        0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5, 0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
-        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70, 0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed,
-        0x53380d139d95b3df, 0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b, 0xa2bfe8a14cf10364, 0xa81a664bbc423001,
-        0xc24b8b70d0f89791, 0xc76c51a30654be30, 0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8, 0x19a4c116b8d2d0c8,
-        0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8, 0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
-        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec, 0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915,
-        0xc67178f2e372532b, 0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178, 0x06f067aa72176fba, 0x0a637dc5a2c898a6,
-        0x113f9804bef90dae, 0x1b710b35131c471b, 0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c, 0x4cc5d4becb3e42b6,
-        0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
     ];
     let mut h: [u64; 8] = if is384 {
-        [0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939, 0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4]
+        [
+            0xcbbb9d5dc1059ed8,
+            0x629a292a367cd507,
+            0x9159015a3070dd17,
+            0x152fecd8f70e5939,
+            0x67332667ffc00b31,
+            0x8eb44a8768581511,
+            0xdb0c2e0d64f98fa7,
+            0x47b5481dbefa4fa4,
+        ]
     } else {
-        [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179]
+        [
+            0x6a09e667f3bcc908,
+            0xbb67ae8584caa73b,
+            0x3c6ef372fe94f82b,
+            0xa54ff53a5f1d36f1,
+            0x510e527fade682d1,
+            0x9b05688c2b3e6c1f,
+            0x1f83d9abfb41bd6b,
+            0x5be0cd19137e2179,
+        ]
     };
     let mut msg = d.to_vec();
     let bitlen = (d.len() as u128) * 8;
@@ -401,8 +487,8 @@ fn ge_encode(p: &Ge) -> [u8; 32] {
 
 /// The group order L, little-endian.
 const ED_L: [u8; 32] = [
-    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0x10,
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0x10,
 ];
 
 fn lt_le(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -567,9 +653,13 @@ fn decode_sym(b: &mut Bits, h: &Huff) -> Result<u16, &'static str> {
     Err("Corrupt")
 }
 
-const LBASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LBASE: [u16; 29] =
+    [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEXT: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DBASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385,
+    24577,
+];
 const DEXT: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
 /// Inflate a raw deflate stream; returns bytes consumed.
@@ -603,7 +693,15 @@ pub fn inflate(d: &[u8], out: &mut Vec<u8>, max: u64) -> Result<usize, &'static 
                 let (lit, dist) = if ty == 1 {
                     let mut l = [0u8; 288];
                     for i in 0..288 {
-                        l[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 };
+                        l[i] = if i < 144 {
+                            8
+                        } else if i < 256 {
+                            9
+                        } else if i < 280 {
+                            7
+                        } else {
+                            8
+                        };
                     }
                     (build_huff(&l), build_huff(&[5u8; 30]))
                 } else {
@@ -1057,10 +1155,26 @@ mod tests {
     fn ed25519() {
         // RFC 8032 test 1, then signatures made by OpenSSL
         let cases = [
-            ("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "", "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
-("3707d59fa756822162637ce241e20bb1776642f86f570f32b4cdf8e1b273febe", "f054e0a4f98f7591042288c957637a54b3a7df56d35a24ef89125972e1d9e577677317ba32", "c87e9ff5ff592f233eb7cc11f4780d70c5d2b943c2351027731449f316f41363ddfb86d55bfea60ed61fa77c0b33bc29855db2e2447472d392be85e8262dd80c"),
-("988f5a3ad33ab1e4591332258a1fbe60342ac0577d94fac0d5ed1403e7dc67b9", "90667b3511940795ef8558e987c3a3a081fe20d17e08de32e14183d62b465acf705367a130f5fc679a7c8580bead9279a772f429428be43ed7cc3160a1e8b33153c64329718687d3d487", "e23499d6af3a9086dff79530dbe2dcda8c8d2e81ed2186ba5a47b59022786949aa2aebd9d34c9556b1ad0746c3a83332ecc2befd49f058673634aef928c3660b"),
-("757ae4f812bb1f4880e15ecf99711107ceadaffa1622618251aef2f0e47a9ef0", "5f428f5ae5b346487633afecd68c5eb0af56dfb5946432807856721eb01acf3e6e1c998411975996b661c0f52f004352cb78cfa3b4ac1bc6132a8f09a4ce5b83f9aa2f6f7dc9b8328f9c36d6f3d242259267620225e213299efeb59400ee97bc4e5c0aac2bd36e6ac9d2d52037f790", "0f64784e6658ee8ce885d5093dd9125d6f67db94a313a42b90359a812a591bb3c6c0bd54de1f92ff39d1abb92fe11ff7dbc85e324a09224691315378dac3c700"),
+            (
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "",
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            ),
+            (
+                "3707d59fa756822162637ce241e20bb1776642f86f570f32b4cdf8e1b273febe",
+                "f054e0a4f98f7591042288c957637a54b3a7df56d35a24ef89125972e1d9e577677317ba32",
+                "c87e9ff5ff592f233eb7cc11f4780d70c5d2b943c2351027731449f316f41363ddfb86d55bfea60ed61fa77c0b33bc29855db2e2447472d392be85e8262dd80c",
+            ),
+            (
+                "988f5a3ad33ab1e4591332258a1fbe60342ac0577d94fac0d5ed1403e7dc67b9",
+                "90667b3511940795ef8558e987c3a3a081fe20d17e08de32e14183d62b465acf705367a130f5fc679a7c8580bead9279a772f429428be43ed7cc3160a1e8b33153c64329718687d3d487",
+                "e23499d6af3a9086dff79530dbe2dcda8c8d2e81ed2186ba5a47b59022786949aa2aebd9d34c9556b1ad0746c3a83332ecc2befd49f058673634aef928c3660b",
+            ),
+            (
+                "757ae4f812bb1f4880e15ecf99711107ceadaffa1622618251aef2f0e47a9ef0",
+                "5f428f5ae5b346487633afecd68c5eb0af56dfb5946432807856721eb01acf3e6e1c998411975996b661c0f52f004352cb78cfa3b4ac1bc6132a8f09a4ce5b83f9aa2f6f7dc9b8328f9c36d6f3d242259267620225e213299efeb59400ee97bc4e5c0aac2bd36e6ac9d2d52037f790",
+                "0f64784e6658ee8ce885d5093dd9125d6f67db94a313a42b90359a812a591bb3c6c0bd54de1f92ff39d1abb92fe11ff7dbc85e324a09224691315378dac3c700",
+            ),
         ];
         for (k, m, s) in cases {
             let (k, m, s) = (unhex(k), unhex(m), unhex(s));

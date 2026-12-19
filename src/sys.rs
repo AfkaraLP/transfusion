@@ -152,11 +152,7 @@ fn write_file_atomic(path: &str, data: &[u8], sync: bool) -> std::io::Result<()>
 
 fn remove_tree(p: &str) -> std::io::Result<()> {
     let md = std::fs::symlink_metadata(p)?;
-    if md.is_dir() {
-        std::fs::remove_dir_all(p)
-    } else {
-        std::fs::remove_file(p)
-    }
+    if md.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }
 }
 
 pub fn normalize(p: &str) -> String {
@@ -225,11 +221,7 @@ fn path_join(a: &str, b: &str) -> String {
     if b.is_empty() {
         return a.to_string();
     }
-    if a.ends_with('/') {
-        format!("{}{}", a, b)
-    } else {
-        format!("{}/{}", a, b)
-    }
+    if a.ends_with('/') { format!("{}{}", a, b) } else { format!("{}/{}", a, b) }
 }
 
 fn path_parent(p: &str) -> Option<String> {
@@ -250,11 +242,7 @@ fn path_file_name(p: &str) -> Option<String> {
         Some(i) => &t[i + 1..],
         None => t,
     };
-    if name.is_empty() || name == "." || name == ".." {
-        None
-    } else {
-        Some(name.to_string())
-    }
+    if name.is_empty() || name == "." || name == ".." { None } else { Some(name.to_string()) }
 }
 
 pub fn mono_ns() -> u64 {
@@ -502,7 +490,12 @@ fn run_cmd(it: &mut Interp, c: &Cmd) -> R<Value> {
     let ev = exit_value(it, status);
     Ok(it.mk_struct(
         "std.sys.Output",
-        vec![("status", ev), ("stdout", Value::Str(Rc::new(so))), ("stderr", Value::Str(Rc::new(se))), ("timed_out", Value::Bool(timed_out))],
+        vec![
+            ("status", ev),
+            ("stdout", Value::Str(Rc::new(so))),
+            ("stderr", Value::Str(Rc::new(se))),
+            ("timed_out", Value::Bool(timed_out)),
+        ],
     ))
 }
 
@@ -576,7 +569,9 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         ))
     });
     nat!(v, "std.sys.home_dir", |it, a, t| Ok(Value::opt(std::env::var("HOME").ok().map(|s| Value::string(s)))));
-    nat!(v, "std.sys.temp_dir", |it, a, t| Ok(Value::string(std::env::var("TMPDIR").ok().filter(|s| !s.is_empty()).unwrap_or("/tmp".into()))));
+    nat!(v, "std.sys.temp_dir", |it, a, t| Ok(Value::string(
+        std::env::var("TMPDIR").ok().filter(|s| !s.is_empty()).unwrap_or("/tmp".into())
+    )));
 
     // ---- Stdio ----
     nat!(v, "svc:std.sys.Stdio.eprintln", |it, a, t| {
@@ -1280,7 +1275,16 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
                 let pid = ch.id();
                 CHILDREN.with(|m| m.borrow_mut().insert(pid, ch));
                 let cv = arg(a, 0).clone();
-                Ok(it.mk_struct("std.sys.PipeChild", vec![("pid", Value::u32(pid)), ("stdin", Value::i32(-1)), ("out_fd", Value::i32(-1)), ("err_fd", Value::i32(-1)), ("cmd", cv)]))
+                Ok(it.mk_struct(
+                    "std.sys.PipeChild",
+                    vec![
+                        ("pid", Value::u32(pid)),
+                        ("stdin", Value::i32(-1)),
+                        ("out_fd", Value::i32(-1)),
+                        ("err_fd", Value::i32(-1)),
+                        ("cmd", cv),
+                    ],
+                ))
             }
             Err(e) => Err(it.from_io(e, &c.program)),
         }
@@ -1309,7 +1313,10 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
             Some(ch) => match ch.wait_with_output() {
                 Ok(o) => {
                     let ev = exit_value(it, o.status);
-                    Ok(it.mk_struct("std.sys.Output", vec![("status", ev), ("stdout", Value::Str(Rc::new(o.stdout))), ("stderr", Value::Str(Rc::new(o.stderr)))]))
+                    Ok(it.mk_struct(
+                        "std.sys.Output",
+                        vec![("status", ev), ("stdout", Value::Str(Rc::new(o.stdout))), ("stderr", Value::Str(Rc::new(o.stderr)))],
+                    ))
                 }
                 Err(e) => Err(it.from_io(e, "")),
             },
@@ -1353,8 +1360,12 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         set_words(it, &mut a[0], &w);
         Ok(Value::i32(r))
     });
-    nat!(v, "svc:std.sys.ProcSys.actions_init", |it, a, t| procsys_words(it, a, 0, 12, |p, _| unsafe { libc::posix_spawn_file_actions_init(p as *mut _) }));
-    nat!(v, "svc:std.sys.ProcSys.actions_destroy", |it, a, t| procsys_words(it, a, 0, 12, |p, _| unsafe { libc::posix_spawn_file_actions_destroy(p as *mut _) }));
+    nat!(v, "svc:std.sys.ProcSys.actions_init", |it, a, t| procsys_words(it, a, 0, 12, |p, _| unsafe {
+        libc::posix_spawn_file_actions_init(p as *mut _)
+    }));
+    nat!(v, "svc:std.sys.ProcSys.actions_destroy", |it, a, t| procsys_words(it, a, 0, 12, |p, _| unsafe {
+        libc::posix_spawn_file_actions_destroy(p as *mut _)
+    }));
     nat!(v, "svc:std.sys.ProcSys.actions_dup", |it, a, t| procsys_words(it, a, 0, 12, |p, a| unsafe {
         libc::posix_spawn_file_actions_adddup2(p as *mut _, int(a, 1).unwrap_or(0) as i32, int(a, 2).unwrap_or(0) as i32)
     }));
@@ -1364,7 +1375,13 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     nat!(v, "svc:std.sys.ProcSys.actions_open", |it, a, t| {
         let path = cpath(&st(a, 2)?);
         procsys_words(it, a, 0, 12, |p, a| unsafe {
-            libc::posix_spawn_file_actions_addopen(p as *mut _, int(a, 1).unwrap_or(0) as i32, path.as_ptr(), int(a, 3).unwrap_or(0) as i32, u(a, 4).unwrap_or(0) as libc::mode_t)
+            libc::posix_spawn_file_actions_addopen(
+                p as *mut _,
+                int(a, 1).unwrap_or(0) as i32,
+                path.as_ptr(),
+                int(a, 3).unwrap_or(0) as i32,
+                u(a, 4).unwrap_or(0) as libc::mode_t,
+            )
         })
     });
     nat!(v, "svc:std.sys.ProcSys.actions_dir", |it, a, t| {
@@ -1378,8 +1395,12 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         }
         Ok(r)
     });
-    nat!(v, "svc:std.sys.ProcSys.attrs_init", |it, a, t| procsys_words(it, a, 0, 48, |p, _| unsafe { libc::posix_spawnattr_init(p as *mut _) }));
-    nat!(v, "svc:std.sys.ProcSys.attrs_destroy", |it, a, t| procsys_words(it, a, 0, 48, |p, _| unsafe { libc::posix_spawnattr_destroy(p as *mut _) }));
+    nat!(v, "svc:std.sys.ProcSys.attrs_init", |it, a, t| procsys_words(it, a, 0, 48, |p, _| unsafe {
+        libc::posix_spawnattr_init(p as *mut _)
+    }));
+    nat!(v, "svc:std.sys.ProcSys.attrs_destroy", |it, a, t| procsys_words(it, a, 0, 48, |p, _| unsafe {
+        libc::posix_spawnattr_destroy(p as *mut _)
+    }));
     nat!(v, "svc:std.sys.ProcSys.attrs_flags", |it, a, t| procsys_words(it, a, 0, 48, |p, a| unsafe {
         libc::posix_spawnattr_setflags(p as *mut _, int(a, 1).unwrap_or(0) as libc::c_short)
     }));
@@ -1431,9 +1452,23 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         let cpath_ = cpath(&path);
         let mut pid: libc::pid_t = 0;
         let r = if path.contains('/') {
-            libc::posix_spawn(&mut pid, cpath_.as_ptr(), ap, tp, argvp.as_ptr() as *const *mut libc::c_char, envp.as_ptr() as *const *mut libc::c_char)
+            libc::posix_spawn(
+                &mut pid,
+                cpath_.as_ptr(),
+                ap,
+                tp,
+                argvp.as_ptr() as *const *mut libc::c_char,
+                envp.as_ptr() as *const *mut libc::c_char,
+            )
         } else {
-            libc::posix_spawnp(&mut pid, cpath_.as_ptr(), ap, tp, argvp.as_ptr() as *const *mut libc::c_char, envp.as_ptr() as *const *mut libc::c_char)
+            libc::posix_spawnp(
+                &mut pid,
+                cpath_.as_ptr(),
+                ap,
+                tp,
+                argvp.as_ptr() as *const *mut libc::c_char,
+                envp.as_ptr() as *const *mut libc::c_char,
+            )
         };
         if r != 0 {
             return Err(it.errno_err(r));
@@ -1445,7 +1480,11 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         let mut st: i32 = 0;
         let (pid, flags) = (int(a, 0)? as i32, int(a, 2)? as i32);
         // a wait that can block lets other tasks run meanwhile
-        let r = if flags & libc::WNOHANG != 0 { libc::waitpid(pid, &mut st, flags) } else { crate::gil::blocking(|| libc::waitpid(pid, &mut st, flags)) };
+        let r = if flags & libc::WNOHANG != 0 {
+            libc::waitpid(pid, &mut st, flags)
+        } else {
+            crate::gil::blocking(|| libc::waitpid(pid, &mut st, flags))
+        };
         if r < 0 {
             return Err(it.errno_err(errno()));
         }
@@ -1453,7 +1492,9 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         Ok(Value::i32(r))
     });
     nat!(v, "svc:std.sys.ProcSys.kill", |it, a, t| Ok(Value::i32(unsafe { libc::kill(int(a, 0)? as i32, int(a, 1)? as i32) })));
-    nat!(v, "svc:std.sys.ProcSys.signal", |it, a, t| Ok(Value::u64(unsafe { libc::signal(int(a, 0)? as i32, u(a, 1)? as libc::sighandler_t) } as u64)));
+    nat!(v, "svc:std.sys.ProcSys.signal", |it, a, t| Ok(Value::u64(unsafe {
+        libc::signal(int(a, 0)? as i32, u(a, 1)? as libc::sighandler_t)
+    } as u64)));
     nat!(v, "svc:std.sys.ProcSys.pipe", |it, a, t| unsafe {
         let mut fds = [0i32; 2];
         if libc::pipe(fds.as_mut_ptr()) != 0 {
@@ -1504,8 +1545,20 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
                 tv_sec: it.sfield(&ts, "sec").as_int().unwrap_or(0) as i64,
                 tv_usec: (it.sfield(&ts, "nsec").as_int().unwrap_or(0) / 1000) as i64,
             };
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &tv as *const _ as *const libc::c_void, std::mem::size_of::<libc::timeval>() as u32);
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, &tv as *const _ as *const libc::c_void, std::mem::size_of::<libc::timeval>() as u32);
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as u32,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDTIMEO,
+                &tv as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as u32,
+            );
         }
         let mut sa: libc::sockaddr_in = std::mem::zeroed();
         sa.sin_family = libc::AF_INET as u16;
@@ -1684,7 +1737,9 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
         Ok(Value::u64(n as u64))
     });
     nat!(v, "svc:std.sys.Poll.close", |it, a, t| Ok(Value::Unit));
-    nat!(v, "svc:std.sys.Tty.winsize", |it, a, t| Ok(it.mk_struct("std.sys.Winsize", vec![("rows", Value::Int(24, IntTy::U16)), ("cols", Value::Int(80, IntTy::U16))])));
+    nat!(v, "svc:std.sys.Tty.winsize", |it, a, t| Ok(
+        it.mk_struct("std.sys.Winsize", vec![("rows", Value::Int(24, IntTy::U16)), ("cols", Value::Int(80, IntTy::U16))])
+    ));
     nat!(v, "svc:std.sys.Tty.raw_mode", |it, a, t| Ok(it.mk_struct("std.sys.TtyMode", vec![])));
     nat!(v, "svc:std.sys.Tty.restore", |it, a, t| Ok(Value::Unit));
 
@@ -1703,9 +1758,15 @@ pub fn register(v: &mut Vec<(&'static str, NativeFn)>) {
     nat!(v, "std.sync.Shared.new", |it, a, t| Ok(Value::Native(Rc::new(RefCell::new(NativeObj::Shared(arg(a, 0).clone()))))));
     nat!(v, "std.sync.Shared.with_mutex", |it, a, t| with_shared(it, a));
     nat!(v, "std.sync.Shared.with", |it, a, t| with_shared(it, a));
-    nat!(v, "std.sync.Channel.unbounded", |it, a, t| Ok(Value::Native(Rc::new(RefCell::new(NativeObj::Channel(Default::default(), false))))));
+    nat!(v, "std.sync.Channel.unbounded", |it, a, t| Ok(Value::Native(Rc::new(RefCell::new(NativeObj::Channel(
+        Default::default(),
+        false
+    ))))));
     nat!(v, "std.sync.Channel.bounded", |it, a, t| Ok(Value::Native(Rc::new(RefCell::new(NativeObj::Channel(Default::default(), false))))));
-    nat!(v, "std.sync.WaitFlag.new", |it, a, t| Ok(Value::Native(Rc::new(RefCell::new(NativeObj::Other("flag".into(), Value::Bool(false)))))));
+    nat!(v, "std.sync.WaitFlag.new", |it, a, t| Ok(Value::Native(Rc::new(RefCell::new(NativeObj::Other(
+        "flag".into(),
+        Value::Bool(false)
+    ))))));
     nat!(v, "std.tasks.Task.join", |it, a, t| task_join(it, arg(a, 0)));
     nat!(v, "std.hot.box_new_shared", |it, a, t| {
         let h = it.hot_next;
@@ -1935,7 +1996,13 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
         }
     };
     if kind == "channel" && std::env::var_os("BLOOD_TRACE_CHAN").is_some() {
-        eprintln!("[{:?}] chan {:p} {} (in {})", std::thread::current().id(), Rc::as_ptr(&cell), name, it.stack.last().map(|f| it.prog.fns[*f as usize].name.clone()).unwrap_or_default());
+        eprintln!(
+            "[{:?}] chan {:p} {} (in {})",
+            std::thread::current().id(),
+            Rc::as_ptr(&cell),
+            name,
+            it.stack.last().map(|f| it.prog.fns[*f as usize].name.clone()).unwrap_or_default()
+        );
     }
     match (kind, name) {
         ("task", "join") => task_join(it, recv),
@@ -1961,20 +2028,20 @@ pub fn native_obj_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut 
             Ok(Value::Enum(Rc::new(EnumObj { ty: RESULT_ID, var: 0, fields: vec![Value::Unit] })))
         }
         ("channel", "recv") => {
-          let since = std::time::Instant::now();
-          let mut told = false;
-          loop {
-            it.trace_wait("channel recv", since, &mut told);
-            let r = if let NativeObj::Channel(q, closed) = &mut *cell.borrow_mut() { (q.pop_front(), *closed) } else { (None, true) };
-            match r {
-                (Some(v), _) => return Ok(v),
-                (None, false) if crate::gil::wait(None) => continue,
-                (None, _) => {
-                    let e = it.mk_struct("std.sync.ChannelClosed", vec![]);
-                    return fail(e);
+            let since = std::time::Instant::now();
+            let mut told = false;
+            loop {
+                it.trace_wait("channel recv", since, &mut told);
+                let r = if let NativeObj::Channel(q, closed) = &mut *cell.borrow_mut() { (q.pop_front(), *closed) } else { (None, true) };
+                match r {
+                    (Some(v), _) => return Ok(v),
+                    (None, false) if crate::gil::wait(None) => continue,
+                    (None, _) => {
+                        let e = it.mk_struct("std.sync.ChannelClosed", vec![]);
+                        return fail(e);
+                    }
                 }
             }
-          }
         }
         ("channel", "try_recv") => {
             let r = if let NativeObj::Channel(q, _) = &mut *cell.borrow_mut() { q.pop_front() } else { None };

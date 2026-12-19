@@ -384,11 +384,7 @@ impl Program {
             TypeExpr::Infer => RType::Any,
             TypeExpr::Slice(inner) | TypeExpr::Array(inner, _) => {
                 let it = self.resolve_type(ns, inner);
-                if it == RType::Int(IntTy::U8) {
-                    RType::Bytes
-                } else {
-                    RType::List(Box::new(it))
-                }
+                if it == RType::Int(IntTy::U8) { RType::Bytes } else { RType::List(Box::new(it)) }
             }
             TypeExpr::Tuple(ts) => {
                 if ts.is_empty() {
@@ -544,7 +540,8 @@ impl Program {
                 if let Some(prefix) = pat.strip_suffix("/*") {
                     let dir = root.join(prefix);
                     if let Ok(rd) = std::fs::read_dir(&dir) {
-                        let mut ds: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.join("package.blood").exists()).collect();
+                        let mut ds: Vec<PathBuf> =
+                            rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.join("package.blood").exists()).collect();
                         ds.sort();
                         members.extend(ds);
                     }

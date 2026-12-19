@@ -30,18 +30,8 @@ pub struct Parser {
     no_struct: bool,
 }
 
-const BINOP_LEVELS: &[&[&str]] = &[
-    &["??"],
-    &["||"],
-    &["&&"],
-    &["==", "!=", "<", ">", "<=", ">="],
-    &["|"],
-    &["^"],
-    &["&"],
-    &["<<", ">>"],
-    &["+", "-"],
-    &["*", "/", "%"],
-];
+const BINOP_LEVELS: &[&[&str]] =
+    &[&["??"], &["||"], &["&&"], &["==", "!=", "<", ">", "<=", ">="], &["|"], &["^"], &["&"], &["<<", ">>"], &["+", "-"], &["*", "/", "%"]];
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Parser {
@@ -106,11 +96,7 @@ impl Parser {
         }
     }
     fn expect(&mut self, p: &str) -> PResult<()> {
-        if self.eat(p) {
-            Ok(())
-        } else {
-            self.err(format!("expected `{}`", p))
-        }
+        if self.eat(p) { Ok(()) } else { self.err(format!("expected `{}`", p)) }
     }
     /// Consume a single '>' possibly splitting '>>', '>=', '>>='.
     fn eat_gt(&mut self) -> bool {
@@ -143,9 +129,6 @@ impl Parser {
     fn is_ident(&self, s: &str) -> bool {
         self.split == 0 && matches!(self.tok(), Tok::Ident(x) if x == s)
     }
-    fn is_ident_at(&self, n: usize, s: &str) -> bool {
-        matches!(self.tok_at(n), Tok::Ident(x) if x == s)
-    }
     fn eat_ident(&mut self, s: &str) -> bool {
         if self.is_ident(s) {
             self.advance();
@@ -168,11 +151,7 @@ impl Parser {
         if self.split > 0 {
             return None;
         }
-        if let Tok::Ident(s) = self.tok() {
-            Some(s.clone())
-        } else {
-            None
-        }
+        if let Tok::Ident(s) = self.tok() { Some(s.clone()) } else { None }
     }
     fn at_eof(&self) -> bool {
         matches!(self.tok(), Tok::Eof)
@@ -226,9 +205,7 @@ impl Parser {
                 self.nl_stack.push(false);
                 while !self.is_punct(")") {
                     // key = value | key: value | value
-                    let name = if matches!(self.tok(), Tok::Ident(_))
-                        && (self.is_punct_at(1, "=") || self.is_punct_at(1, ":"))
-                    {
+                    let name = if matches!(self.tok(), Tok::Ident(_)) && (self.is_punct_at(1, "=") || self.is_punct_at(1, ":")) {
                         let n = self.ident()?;
                         self.advance();
                         Some(n)
@@ -351,7 +328,7 @@ impl Parser {
         }
     }
 
-    fn fn_decl(&mut self, attrs: Vec<Attr>, in_service: bool) -> PResult<FnDecl> {
+    fn fn_decl(&mut self, attrs: Vec<Attr>, _in_service: bool) -> PResult<FnDecl> {
         let line = self.line();
         let name = self.path()?;
         // generic params (std-only, tolerate)
@@ -628,14 +605,7 @@ impl Parser {
             self.nl_stack.pop();
             self.expect("}")?;
             self.skip_semis();
-            return Ok(LayerDecl {
-                name,
-                params,
-                implements: vec![],
-                needs: vec![],
-                body: LayerBody::Bundle(members),
-                attrs,
-            });
+            return Ok(LayerDecl { name, params, implements: vec![], needs: vec![], body: LayerBody::Bundle(members), attrs });
         }
         let mut implements = vec![];
         if self.eat(":") {
@@ -886,7 +856,10 @@ impl Parser {
     }
 
     fn range_end_follows(&self) -> bool {
-        self.is_punct("]") || self.is_punct(")") || self.is_punct(",") || self.is_punct("}")
+        self.is_punct("]")
+            || self.is_punct(")")
+            || self.is_punct(",")
+            || self.is_punct("}")
             || (self.is_punct("{") && self.no_struct)
             || (self.nl_before() && self.nl_significant())
     }
@@ -1007,24 +980,26 @@ impl Parser {
             if self.is_ident("mut") && !self.is_punct_at(1, ",") && !self.is_punct_at(1, ")") && !self.is_punct_at(1, "|") {
                 self.advance();
                 mode = Mode::Mut;
-            } else if self.is_ident("move") && !self.is_punct_at(1, ",") && !self.is_punct_at(1, ")") && !self.is_punct_at(1, "|") && !self.is_punct_at(1, "||") {
+            } else if self.is_ident("move")
+                && !self.is_punct_at(1, ",")
+                && !self.is_punct_at(1, ")")
+                && !self.is_punct_at(1, "|")
+                && !self.is_punct_at(1, "||")
+            {
                 self.advance();
                 mode = Mode::Move;
             } else if self.is_ident("ref") && matches!(self.tok_at(1), Tok::Ident(_)) {
                 self.advance();
                 mode = Mode::Ref;
             }
-            let name = if mode == Mode::Plain
-                && matches!(self.tok(), Tok::Ident(_))
-                && self.is_punct_at(1, ":")
-                && !self.is_punct_at(1, "::")
-            {
-                let n = self.ident()?;
-                self.advance();
-                Some(n)
-            } else {
-                None
-            };
+            let name =
+                if mode == Mode::Plain && matches!(self.tok(), Tok::Ident(_)) && self.is_punct_at(1, ":") && !self.is_punct_at(1, "::") {
+                    let n = self.ident()?;
+                    self.advance();
+                    Some(n)
+                } else {
+                    None
+                };
             let expr = self.expr()?;
             args.push(Arg { mode, name, expr });
             if !self.eat(",") {
@@ -1722,7 +1697,8 @@ impl Parser {
             match self.struct_pat_body() {
                 Ok(p) => {
                     if cond && self.no_struct {
-                        let ok = self.is_punct("{") || self.is_punct("&&") || self.is_punct("||") || self.is_punct(")") || self.is_punct("=");
+                        let ok =
+                            self.is_punct("{") || self.is_punct("&&") || self.is_punct("||") || self.is_punct(")") || self.is_punct("=");
                         if !ok {
                             self.restore(st);
                             self.nl_stack.truncate(depth);
@@ -1795,8 +1771,8 @@ fn is_pathlike(e: &Expr) -> bool {
 
 fn op_static(op: &str) -> &'static str {
     for p in [
-        "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "-", "!", "~", "+", "*", "/", "%", "==", "!=",
-        "<", ">", "<=", ">=", "&&", "||", "&", "|", "^", "<<", ">>", "??",
+        "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "-", "!", "~", "+", "*", "/", "%", "==", "!=", "<", ">", "<=",
+        ">=", "&&", "||", "&", "|", "^", "<<", ">>", "??",
     ] {
         if p == op {
             return p;

@@ -169,11 +169,7 @@ fn targ_is_u8(t: &[RType]) -> bool {
 }
 
 fn new_seq(t: &[RType]) -> Value {
-    if targ_is_u8(t) {
-        Value::bytes(vec![])
-    } else {
-        Value::list(vec![])
-    }
+    if targ_is_u8(t) { Value::bytes(vec![]) } else { Value::list(vec![]) }
 }
 
 fn filled(t: &[RType], n: u64, v: Value) -> Value {
@@ -208,20 +204,12 @@ pub fn fmt_json_f64(x: f64) -> String {
     let a = x.abs();
     if a >= 1e-5 && a < 1e16 {
         let s = format!("{}", x);
-        if s.contains('.') {
-            s
-        } else {
-            format!("{}.0", s)
-        }
+        if s.contains('.') { s } else { format!("{}.0", s) }
     } else {
         let s = format!("{:e}", x);
         // rust gives 1e16, 1.5e-10
         let (m, e) = s.split_once('e').unwrap();
-        if e.starts_with('-') {
-            format!("{}e{}", m, e)
-        } else {
-            format!("{}e+{}", m, e)
-        }
+        if e.starts_with('-') { format!("{}e{}", m, e) } else { format!("{}e+{}", m, e) }
     }
 }
 
@@ -372,19 +360,11 @@ pub fn natives() -> Vec<(&'static str, NativeFn)> {
     nat!(v, "std.text.contains", |it, a, t| Ok(Value::Bool(find_sub(&bs(a, 0)?, &bs(a, 1)?, 0).is_some())));
     nat!(v, "std.text.strip_prefix", |it, a, t| {
         let (s, p) = (bs(a, 0)?, bs(a, 1)?);
-        if s.starts_with(&p) {
-            Ok(Value::some(Value::Str(Rc::new(s[p.len()..].to_vec()))))
-        } else {
-            Ok(Value::none())
-        }
+        if s.starts_with(&p) { Ok(Value::some(Value::Str(Rc::new(s[p.len()..].to_vec())))) } else { Ok(Value::none()) }
     });
     nat!(v, "std.text.strip_suffix", |it, a, t| {
         let (s, p) = (bs(a, 0)?, bs(a, 1)?);
-        if s.ends_with(&p) {
-            Ok(Value::some(Value::Str(Rc::new(s[..s.len() - p.len()].to_vec()))))
-        } else {
-            Ok(Value::none())
-        }
+        if s.ends_with(&p) { Ok(Value::some(Value::Str(Rc::new(s[..s.len() - p.len()].to_vec())))) } else { Ok(Value::none()) }
     });
     nat!(v, "std.text.lines", |it, a, t| {
         let s = bs(a, 0)?;
@@ -474,9 +454,46 @@ pub fn natives() -> Vec<(&'static str, NativeFn)> {
     nat!(v, "std.f64.from_bits", |it, a, t| Ok(Value::F64(f64::from_bits(u(a, 0)?))));
     nat!(v, "std.f32.from_bits", |it, a, t| Ok(Value::F32(f32::from_bits(u(a, 0)? as u32))));
     for name in [
-        "is_nan", "is_finite", "is_infinite", "max", "min", "floor", "ceil", "round", "trunc", "fract", "sqrt", "cbrt", "exp", "exp2", "ln",
-        "log2", "log10", "pow", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "tanh", "sinh", "cosh", "abs", "to_bits",
-        "signum", "copysign", "powi", "expm1", "ln_1p", "asinh", "acosh", "atanh", "mul_add",
+        "is_nan",
+        "is_finite",
+        "is_infinite",
+        "max",
+        "min",
+        "floor",
+        "ceil",
+        "round",
+        "trunc",
+        "fract",
+        "sqrt",
+        "cbrt",
+        "exp",
+        "exp2",
+        "ln",
+        "log2",
+        "log10",
+        "pow",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "atan2",
+        "hypot",
+        "tanh",
+        "sinh",
+        "cosh",
+        "abs",
+        "to_bits",
+        "signum",
+        "copysign",
+        "powi",
+        "expm1",
+        "ln_1p",
+        "asinh",
+        "acosh",
+        "atanh",
+        "mul_add",
     ] {
         let _ = name;
     }
@@ -497,9 +514,48 @@ pub fn natives() -> Vec<(&'static str, NativeFn)> {
         };
     }
     fstatic!(
-        "is_nan", "is_finite", "is_infinite", "max", "min", "floor", "ceil", "round", "trunc", "fract", "sqrt", "cbrt", "exp", "exp2", "ln",
-        "log2", "log10", "pow", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "tanh", "sinh", "cosh", "abs", "to_bits",
-        "signum", "copysign", "powi", "expm1", "ln_1p", "asinh", "acosh", "atanh", "mul_add", "log", "is_sign_negative"
+        "is_nan",
+        "is_finite",
+        "is_infinite",
+        "max",
+        "min",
+        "floor",
+        "ceil",
+        "round",
+        "trunc",
+        "fract",
+        "sqrt",
+        "cbrt",
+        "exp",
+        "exp2",
+        "ln",
+        "log2",
+        "log10",
+        "pow",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "atan2",
+        "hypot",
+        "tanh",
+        "sinh",
+        "cosh",
+        "abs",
+        "to_bits",
+        "signum",
+        "copysign",
+        "powi",
+        "expm1",
+        "ln_1p",
+        "asinh",
+        "acosh",
+        "atanh",
+        "mul_add",
+        "log",
+        "is_sign_negative"
     );
 
     // enc / hash / crypto
@@ -790,11 +846,7 @@ fn case_char(c: u32, upper: bool) -> u32 {
         Some(ch) => {
             let mut it: Box<dyn Iterator<Item = char>> = if upper { Box::new(ch.to_uppercase()) } else { Box::new(ch.to_lowercase()) };
             let first = it.next().unwrap_or(ch);
-            if it.next().is_some() {
-                c
-            } else {
-                first as u32
-            }
+            if it.next().is_some() { c } else { first as u32 }
         }
         None => c,
     }
@@ -850,12 +902,7 @@ pub fn splitn(s: &[u8], sep: &[u8], n: usize) -> Value {
 }
 
 pub fn split_ws(s: &[u8]) -> Value {
-    Value::list(
-        s.split(|c| c.is_ascii_whitespace())
-            .filter(|p| !p.is_empty())
-            .map(|p| Value::Str(Rc::new(p.to_vec())))
-            .collect(),
-    )
+    Value::list(s.split(|c| c.is_ascii_whitespace()).filter(|p| !p.is_empty()).map(|p| Value::Str(Rc::new(p.to_vec()))).collect())
 }
 
 pub fn trim(s: &[u8], start: bool, end: bool) -> &[u8] {
@@ -1020,7 +1067,9 @@ fn cli_parse_as(it: &mut Interp, a: &mut Vec<Value>, t: &[RType]) -> R<Value> {
                 None => {
                     let p = it.mk_variant("cli.Problem", "Unexpected", vec![Value::string(w.clone())]);
                     let kind = it.mk_variant("cli.UsageKind", "Error", vec![p]);
-                    return Err(Ctrl::Fail(it.mk_struct("cli.Usage", vec![("kind", kind), ("message", Value::string(format!("unexpected argument {}", w)))])));
+                    return Err(Ctrl::Fail(
+                        it.mk_struct("cli.Usage", vec![("kind", kind), ("message", Value::string(format!("unexpected argument {}", w)))]),
+                    ));
                 }
             },
             Some(name) => {

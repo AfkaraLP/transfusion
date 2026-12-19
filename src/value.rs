@@ -410,11 +410,7 @@ impl<'a> std::fmt::Debug for DebugKey<'a> {
 }
 
 pub fn int_val(bits: u64, t: IntTy) -> i128 {
-    if t.signed() {
-        bits as i64 as i128
-    } else {
-        bits as i128
-    }
+    if t.signed() { bits as i64 as i128 } else { bits as i128 }
 }
 
 /// Format a float the way Rust's `{}` Display does (shortest round-trip, no exponent).

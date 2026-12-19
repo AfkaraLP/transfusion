@@ -103,7 +103,9 @@ pub fn encode(it: &Interp, v: &Value, out: &mut Vec<u8>) {
             let mut first = true;
             for (i, f) in sd.fields.iter().enumerate() {
                 let x = &o.fields[i];
-                if (attr_flag(&f.attrs, "omit_empty") && is_empty_val(x)) || matches!(x, Value::Tag(OPTION_ID, 1)) && attr_flag(&f.attrs, "omit_none") {
+                if (attr_flag(&f.attrs, "omit_empty") && is_empty_val(x))
+                    || matches!(x, Value::Tag(OPTION_ID, 1)) && attr_flag(&f.attrs, "omit_none")
+                {
                     continue;
                 }
                 if !first {
@@ -410,7 +412,9 @@ pub fn parse_all(d: &[u8]) -> Result<J, (usize, String)> {
 }
 
 fn bad(it: &mut Interp, at: usize, field: &str, msg: &str) -> Ctrl {
-    Ctrl::Fail(it.mk_struct("std.json.Bad", vec![("at", Value::u64(at as u64)), ("field", Value::str(field)), ("message", Value::str(msg))]))
+    Ctrl::Fail(
+        it.mk_struct("std.json.Bad", vec![("at", Value::u64(at as u64)), ("field", Value::str(field)), ("message", Value::str(msg))]),
+    )
 }
 
 pub fn j_to_dynamic(it: &mut Interp, j: &J) -> Value {

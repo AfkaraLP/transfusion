@@ -1,10 +1,9 @@
-
 use crate::interp::*;
 use crate::program::*;
+use crate::value::*;
 use crate::{compile, ffi, gil, interp, program, wasm};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use crate::value::*;
 
 const VERSION: &str = "blood 0.0.2 (blood-rs interpreter)";
 const MAGIC: &[u8; 16] = b"BLOODRS-BUNDLE01";
@@ -195,11 +194,10 @@ fn load_deps(prog: &mut Program) -> Result<(), String> {
                     continue;
                 }
                 let needle = format!("{}.", n);
-                let used = prog.packages.iter().any(|p| {
-                    p.files.iter().any(|f| {
-                        std::fs::read_to_string(f).map(|t| mentions(&t, &needle)).unwrap_or(false)
-                    })
-                });
+                let used = prog
+                    .packages
+                    .iter()
+                    .any(|p| p.files.iter().any(|f| std::fs::read_to_string(f).map(|t| mentions(&t, &needle)).unwrap_or(false)));
                 if used {
                     prog.load_package(&store.join(&n))?;
                     added = true;
@@ -363,7 +361,11 @@ fn cmd_test(root: &Path, filter: Option<String>, files: Vec<String>) -> i32 {
                 eprintln!("  compile: {}", e);
             }
         }
-        let seeds: Vec<Vec<Value>> = if cf.params.is_empty() { vec![vec![]] } else { (0..3u64).map(|s| cf.params.iter().map(|_| Value::u64(s)).collect()).collect() };
+        let seeds: Vec<Vec<Value>> = if cf.params.is_empty() {
+            vec![vec![]]
+        } else {
+            (0..3u64).map(|s| cf.params.iter().map(|_| Value::u64(s)).collect()).collect()
+        };
         let mut ok = true;
         let mut msg = String::new();
         let t0 = std::time::Instant::now();
@@ -945,7 +947,9 @@ fn main_inner() -> i32 {
             run_entry(prog, &entry, rest, &[])
         }
         _ => {
-            eprintln!("usage: blood [--db STORE] [--version|load [DIR]|check|test [-k NAME] [FILE]|build ENTRY [--target wasm32-unknown-unknown] -o OUT|run [ENTRY] [ARGS]]");
+            eprintln!(
+                "usage: blood [--db STORE] [--version|load [DIR]|check|test [-k NAME] [FILE]|build ENTRY [--target wasm32-unknown-unknown] -o OUT|run [ENTRY] [ARGS]]"
+            );
             2
         }
     }

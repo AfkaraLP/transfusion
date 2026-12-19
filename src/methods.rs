@@ -91,15 +91,6 @@ pub fn copy_within(v: &mut Value, to: usize, from: usize, n: usize) -> R<Value> 
     Ok(Value::Unit)
 }
 
-fn seq_len(v: &Value) -> Option<usize> {
-    match v {
-        Value::Str(s) | Value::Bytes(s) | Value::CStr(s) => Some(s.len()),
-        Value::List(l) | Value::Tuple(l) => Some(l.len()),
-        Value::Map(m) => Some(m.len()),
-        _ => None,
-    }
-}
-
 fn idx(a: &[Value], i: usize, len: usize) -> R<usize> {
     let x = int(a, i)?;
     if x < 0 || x as usize >= len {
@@ -317,7 +308,7 @@ fn int_method(it: &mut Interp, v: i128, t: IntTy, name: &str, a: &mut Vec<Value>
     }
 }
 
-fn float_method(it: &mut Interp, f: f64, is32: bool, name: &str, a: &mut Vec<Value>) -> R<Value> {
+fn float_method(_it: &mut Interp, f: f64, is32: bool, name: &str, a: &mut Vec<Value>) -> R<Value> {
     let mk = |x: f64| if is32 { Value::F32(x as f32) } else { Value::F64(x) };
     Ok(match name {
         "to_u8" => float_to_int(f, IntTy::U8),
@@ -545,19 +536,11 @@ fn str_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut Vec<Value>,
         "parse_f64" => return parse_f64(it, &s.to_vec()),
         "strip_prefix" => {
             let p = bs(a, 0)?;
-            if s.starts_with(&p) {
-                Value::some(mk(&s[p.len()..]))
-            } else {
-                Value::none()
-            }
+            if s.starts_with(&p) { Value::some(mk(&s[p.len()..])) } else { Value::none() }
         }
         "strip_suffix" => {
             let p = bs(a, 0)?;
-            if s.ends_with(&p) {
-                Value::some(mk(&s[..s.len() - p.len()]))
-            } else {
-                Value::none()
-            }
+            if s.ends_with(&p) { Value::some(mk(&s[..s.len() - p.len()])) } else { Value::none() }
         }
         "into_vec" => Value::bytes(s.to_vec()),
         _ => return no_method(it, recv, name, line),
@@ -753,11 +736,7 @@ fn bytes_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut Vec<Value
         }
         "remove" => {
             let i = idx(a, 0, s.len())?;
-            if let Value::Bytes(v) = recv {
-                Value::u8(Rc::make_mut(v).remove(i))
-            } else {
-                Value::Unit
-            }
+            if let Value::Bytes(v) = recv { Value::u8(Rc::make_mut(v).remove(i)) } else { Value::Unit }
         }
         "drop_front" => {
             let n = (u(a, 0)? as usize).min(s.len());
@@ -965,11 +944,7 @@ fn list_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut Vec<Value>
         }
         "get_cloned" | "get_opt" | "try_get" => {
             let i = int(a, 0)?;
-            if i < 0 || i as usize >= len {
-                Value::none()
-            } else {
-                Value::some(r!()[i as usize].clone())
-            }
+            if i < 0 || i as usize >= len { Value::none() } else { Value::some(r!()[i as usize].clone()) }
         }
         "set" => {
             let i = idx(a, 0, len)?;
@@ -1153,7 +1128,9 @@ fn map_method(it: &mut Interp, recv: &mut Value, name: &str, a: &mut Vec<Value>,
         "remove" => Value::opt(m!().remove(&a[0])),
         "keys" | "keys_view" | "iter" | "to_vec" | "items" => Value::list(r!().keys.clone()),
         "values" | "values_view" => Value::list(r!().vals.clone()),
-        "entries" => Value::list(r!().keys.iter().zip(r!().vals.iter()).map(|(k, v)| Value::Tuple(Rc::new(vec![k.clone(), v.clone()]))).collect()),
+        "entries" => {
+            Value::list(r!().keys.iter().zip(r!().vals.iter()).map(|(k, v)| Value::Tuple(Rc::new(vec![k.clone(), v.clone()]))).collect())
+        }
         "clear" => {
             *m!() = MapObj::default();
             Value::Unit

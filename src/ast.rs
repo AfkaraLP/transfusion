@@ -53,7 +53,12 @@ pub enum LazyBody {
     Empty,
     Ready(Rc<Block>),
     /// Tokens `start..end` of `toks` are the braces and everything between them.
-    Pending { toks: Rc<Vec<crate::lexer::Token>>, start: usize, end: usize, path: Rc<str> },
+    Pending {
+        toks: Rc<Vec<crate::lexer::Token>>,
+        start: usize,
+        end: usize,
+        path: Rc<str>,
+    },
     Failed(String),
 }
 
@@ -284,8 +289,8 @@ pub enum ExprKind {
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Assign(&'static str, Box<Expr>, Box<Expr>),
     Is(Box<Expr>, Box<Pat>),
-    Try(Box<Expr>),        // postfix ?
-    Default(Box<Expr>, Box<Expr>), // a ?? b
+    Try(Box<Expr>),                                               // postfix ?
+    Default(Box<Expr>, Box<Expr>),                                // a ?? b
     StructLit(Box<Expr>, Vec<(String, Expr)>, Option<Box<Expr>>), // path expr, fields, ..base
     DotStructLit(String, Vec<(String, Expr)>),
     Array(Vec<Expr>),

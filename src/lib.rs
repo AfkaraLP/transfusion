@@ -1,5 +1,6 @@
 //! blood-rs: an interpreter for the Blood language, and the runtime of the programs it builds.
 pub mod ast;
+pub mod cli;
 pub mod codec;
 pub mod compile;
 pub mod ffi;
@@ -8,17 +9,16 @@ pub mod interp;
 pub mod ir;
 pub mod json;
 pub mod lexer;
-pub mod net;
 pub mod methods;
+pub mod net;
 pub mod parser;
 pub mod prelude;
-pub mod wasm;
 pub mod program;
-pub mod stdlib;
 pub mod simd;
+pub mod stdlib;
 pub mod sys;
 pub mod value;
-pub mod cli;
+pub mod wasm;
 
 use std::sync::OnceLock;
 

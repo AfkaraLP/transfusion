@@ -174,14 +174,24 @@ fn encode(c: &CTy, v: &Value, buf: &mut [u8], off: usize, keep: &mut Vec<CString
     match c {
         CTy::Int(_, s) => put_int(buf, off, *s, v.as_int().unwrap_or(0) as u64),
         CTy::Bool => buf[off] = matches!(v, Value::Bool(true)) as u8,
-        CTy::F64 => put_int(buf, off, 8, match v {
-            Value::F64(f) => f.to_bits(),
-            _ => 0,
-        }),
-        CTy::F32 => put_int(buf, off, 4, match v {
-            Value::F32(f) => f.to_bits() as u64,
-            _ => 0,
-        }),
+        CTy::F64 => put_int(
+            buf,
+            off,
+            8,
+            match v {
+                Value::F64(f) => f.to_bits(),
+                _ => 0,
+            },
+        ),
+        CTy::F32 => put_int(
+            buf,
+            off,
+            4,
+            match v {
+                Value::F32(f) => f.to_bits() as u64,
+                _ => 0,
+            },
+        ),
         CTy::Ptr => {
             let p = match v {
                 Value::Str(b) | Value::CStr(b) | Value::Bytes(b) => {
@@ -257,14 +267,17 @@ fn decode(c: &CTy, old: &Value, buf: &[u8], off: usize) -> Value {
             };
             Value::Struct(Rc::new(Obj {
                 ty: *sid,
-                fields: fields.iter().enumerate().map(|(i, (fc, fo))| decode(fc, olds.get(i).unwrap_or(&Value::Unit), buf, off + fo)).collect(),
+                fields: fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (fc, fo))| decode(fc, olds.get(i).unwrap_or(&Value::Unit), buf, off + fo))
+                    .collect(),
             }))
         }
     }
 }
 
 enum Back {
-    None,
     Bytes(usize, Vec<u8>),
     Struct(usize, CTy, Vec<u8>),
 }
@@ -280,7 +293,6 @@ fn is_u8_slice(t: &TypeExpr) -> bool {
         _ => false,
     }
 }
-
 
 pub fn call_extern(it: &mut Interp, ns: &[String], decl: &FnDecl, sym: &str, args: &mut Vec<Value>) -> R<Value> {
     let fp = match it.ffi.lookup(sym) {
@@ -331,7 +343,8 @@ pub fn call_extern(it: &mut Interp, ns: &[String], decl: &FnDecl, sym: &str, arg
             let last = path.last().unwrap().as_str();
             if last == "Vec" && targs.first().map(|t| is_named(t, &["str"])).unwrap_or(false) {
                 let ss = strs(&[v.clone()], 0).unwrap_or_default();
-                let cs: Vec<CString> = ss.iter().map(|s| CString::new(s.bytes().filter(|c| *c != 0).collect::<Vec<u8>>()).unwrap()).collect();
+                let cs: Vec<CString> =
+                    ss.iter().map(|s| CString::new(s.bytes().filter(|c| *c != 0).collect::<Vec<u8>>()).unwrap()).collect();
                 let mut ps: Vec<*const libc::c_char> = cs.iter().map(|c| c.as_ptr()).collect();
                 ps.push(std::ptr::null());
                 raw.push(ps.as_ptr() as u64);
@@ -396,10 +409,38 @@ pub fn call_extern(it: &mut Interp, ns: &[String], decl: &FnDecl, sym: &str, arg
     raw.resize(24, 0);
     unsafe { *libc::__errno_location() = 0 };
     // extra integer arguments past the callee's arity are harmless in the SysV ABI
-    type F24 = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    type F24 = unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+    ) -> u64;
     let f: F24 = unsafe { std::mem::transmute(fp) };
     let r = unsafe {
-        f(raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23])
+        f(
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14],
+            raw[15], raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        )
     };
     let err = unsafe { *libc::__errno_location() };
     // write back mut params
@@ -426,7 +467,6 @@ pub fn call_extern(it: &mut Interp, ns: &[String], decl: &FnDecl, sym: &str, arg
                 let old = args[i].clone();
                 args[i] = decode(&c, &old, &buf, 0);
             }
-            Back::None => {}
         }
     }
     drop(keep_c);
@@ -485,9 +525,9 @@ pub fn build_c_sources(it: &mut Interp, pkg_dir: &std::path::Path, sources: &[St
     if sources.is_empty() {
         return Err("no sources".into());
     }
-    let cache = std::env::var("XDG_CACHE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or("/tmp".into())).join(".cache")
-    });
+    let cache = std::env::var("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or("/tmp".into())).join(".cache"));
     let dir = cache.join("blood-rs");
     let _ = std::fs::create_dir_all(&dir);
     let mut key = String::new();

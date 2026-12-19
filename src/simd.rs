@@ -228,8 +228,20 @@ pub fn binop(op: crate::ir::BinOp, a: &Value, b: &Value) -> R<Value> {
                 Add => p.wrapping_add(q) & m,
                 Sub => p.wrapping_sub(q) & m,
                 Mul => p.wrapping_mul(q) & m,
-                Div => if q == 0 { 0 } else { p / q },
-                Rem => if q == 0 { 0 } else { p % q },
+                Div => {
+                    if q == 0 {
+                        0
+                    } else {
+                        p / q
+                    }
+                }
+                Rem => {
+                    if q == 0 {
+                        0
+                    } else {
+                        p % q
+                    }
+                }
                 BitAnd => p & q,
                 BitOr => p | q,
                 BitXor => p ^ q,

@@ -50,7 +50,18 @@ pub fn expr_path(e: &Expr) -> Option<Vec<String>> {
 
 impl<'p> Compiler<'p> {
     pub fn new(prog: &'p Program, ns: Vec<String>, file: Rc<str>) -> Compiler<'p> {
-        Compiler { prog, ns, scopes: vec![vec![]], or_binds: None, nslots: 0, layer_vars: vec![], wrap: false, errors: vec![], file, loop_state: vec![] }
+        Compiler {
+            prog,
+            ns,
+            scopes: vec![vec![]],
+            or_binds: None,
+            nslots: 0,
+            layer_vars: vec![],
+            wrap: false,
+            errors: vec![],
+            file,
+            loop_state: vec![],
+        }
     }
 
     fn err(&mut self, line: u32, msg: impl Into<String>) -> Node {
@@ -128,10 +139,7 @@ impl<'p> Compiler<'p> {
             }
         };
         let ret = c.rtype(&decl.ret);
-        (
-            CompiledFn { name: Rc::from(f.name.as_str()), nslots: c.nslots, params, ret, body, requires, wrap: c.wrap },
-            c.errors,
-        )
+        (CompiledFn { name: Rc::from(f.name.as_str()), nslots: c.nslots, params, ret, body, requires, wrap: c.wrap }, c.errors)
     }
 
     pub fn compile_test(prog: &Program, tid: usize) -> (CompiledFn, Vec<String>) {
@@ -143,7 +151,10 @@ impl<'p> Compiler<'p> {
             params.push((s, p.mode, c.rtype(&p.ty)));
         }
         let body = c.block(&t.decl.body);
-        (CompiledFn { name: Rc::from(t.name.as_str()), nslots: c.nslots, params, ret: RType::Any, body, requires: vec![], wrap: false }, c.errors)
+        (
+            CompiledFn { name: Rc::from(t.name.as_str()), nslots: c.nslots, params, ret: RType::Any, body, requires: vec![], wrap: false },
+            c.errors,
+        )
     }
 
     pub fn compile_layer_init(prog: &Program, lid: u32) -> (LayerInit, Vec<String>) {
@@ -434,11 +445,9 @@ impl<'p> Compiler<'p> {
             ExprKind::Generic(inner, _) => self.expr(inner),
             ExprKind::Call(callee, args) => self.call(callee, args, line),
             ExprKind::Index(b, i) => Node::Index(Box::new(self.expr(b)), Box::new(self.expr(i))),
-            ExprKind::Range(lo, hi, incl) => Node::Range(
-                lo.as_ref().map(|x| Box::new(self.expr(x))),
-                hi.as_ref().map(|x| Box::new(self.expr(x))),
-                *incl,
-            ),
+            ExprKind::Range(lo, hi, incl) => {
+                Node::Range(lo.as_ref().map(|x| Box::new(self.expr(x))), hi.as_ref().map(|x| Box::new(self.expr(x))), *incl)
+            }
             ExprKind::Unary(op, inner) => {
                 if *op == "-" {
                     if let ExprKind::Int(v, s) = &inner.kind {
@@ -776,8 +785,7 @@ impl<'p> Compiler<'p> {
                         (ItemRef::Enum(en), 1) => {
                             let ed = &self.prog.enums[en as usize];
                             if let Some(&vi) = ed.var_idx.get(&intern(&rest[0])) {
-                                let fs: Vec<(usize, Node)> =
-                                    args.iter().enumerate().map(|(i, a)| (i, self.expr(&a.expr))).collect();
+                                let fs: Vec<(usize, Node)> = args.iter().enumerate().map(|(i, a)| (i, self.expr(&a.expr))).collect();
                                 return Node::VariantLit(en, vi as u32, fs);
                             }
                             return self.err(line, format!("unknown variant {}", path.join(".")));
@@ -842,7 +850,10 @@ impl<'p> Compiler<'p> {
                     if let Some(pkg) = self.prog.file_package.get(&*self.file) {
                         if *pkg != sd.package {
                             let sname = sd.name.clone();
-                            return self.err(line, format!("priv struct literal: {} has private fields, so only package {} can build it", sname, sd.package));
+                            return self.err(
+                                line,
+                                format!("priv struct literal: {} has private fields, so only package {} can build it", sname, sd.package),
+                            );
                         }
                     }
                 }

@@ -91,11 +91,7 @@ impl Ty {
         matches!(self, Ty::Int(_) | Ty::IntLit)
     }
     fn concrete(&self) -> Option<Ty> {
-        if self.is_lit() || *self == Ty::Never {
-            None
-        } else {
-            Some(self.clone())
-        }
+        if self.is_lit() || *self == Ty::Never { None } else { Some(self.clone()) }
     }
 }
 
@@ -458,12 +454,6 @@ impl Wasm {
         let s = Rc::new(Sig { params, ret });
         self.sigs.insert(fid, s.clone());
         Ok(s)
-    }
-
-    /// The wasm parameter and result types of a Blood function: an aggregate result comes back through a
-    /// leading address parameter; `mut` parameters other than slices are addresses.
-    fn abi(&mut self, sig: &Sig) -> (Vec<u8>, Vec<u8>) {
-        self.abi_of(&sig.params, &sig.ret, false)
     }
 
     /// The wasm signature of a function; a closure takes its environment after the result address.
@@ -1120,7 +1110,13 @@ impl<'w> Fx<'w> {
         let t = r?;
         // literal-only expressions keep their literal type so callers can retype them
         let t = if self.is_literal(e) && want.and_then(|w| w.concrete()).is_none() {
-            if t.is_float() { Ty::FloatLit } else if t.is_int() { Ty::IntLit } else { t }
+            if t.is_float() {
+                Ty::FloatLit
+            } else if t.is_int() {
+                Ty::IntLit
+            } else {
+                t
+            }
         } else {
             t
         };
@@ -1312,10 +1308,9 @@ impl<'w> Fx<'w> {
             }
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Move(x) | ExprKind::Attributed(_, x) => self.use_in(name, x),
             ExprKind::Block(b) | ExprKind::Loop(b, _) => self.use_in_block(name, b),
-            ExprKind::If(c, t, els) => self
-                .use_in(name, c)
-                .or_else(|| self.use_in_block(name, t))
-                .or_else(|| els.as_ref().and_then(|x| self.use_in(name, x))),
+            ExprKind::If(c, t, els) => {
+                self.use_in(name, c).or_else(|| self.use_in_block(name, t)).or_else(|| els.as_ref().and_then(|x| self.use_in(name, x)))
+            }
             ExprKind::While(c, b, _) => self.use_in(name, c).or_else(|| self.use_in_block(name, b)),
             ExprKind::For(pat, _, it, b, _) => {
                 if let Some(t) = self.use_in(name, it) {
@@ -1416,11 +1411,7 @@ impl<'w> Fx<'w> {
                     Value::Tag(_, var) => *var as u64,
                     _ => return err(line, format!("constant {:?} is not an integer", v)),
                 };
-                if it.bits() == 64 {
-                    self.i64c(bits as i64)
-                } else {
-                    self.i32c(bits as u32 as i32)
-                }
+                if it.bits() == 64 { self.i64c(bits as i64) } else { self.i32c(bits as u32 as i32) }
             }
             Ty::F32 => {
                 let f = match v {
@@ -1609,16 +1600,6 @@ impl<'w> Fx<'w> {
                 }
             }
             _ => err(line, format!("no field {} on {:?}", f, t)),
-        }
-    }
-
-    /// Whether `e` names memory that can be written (a variable, or a field or element of one).
-    fn is_place(&self, e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Ident(n) => self.find(n).is_some(),
-            ExprKind::Field(b, _) | ExprKind::Index(b, _) => self.is_place(b),
-            ExprKind::Move(x) => self.is_place(x),
-            _ => false,
         }
     }
 
@@ -2164,7 +2145,11 @@ impl<'w> Fx<'w> {
                 return Ok(Ty::Bool);
             }
             "<<" | ">>" => {
-                let t = if self.is_literal(a) { want.filter(|t| t.is_int()).cloned().unwrap_or(Ty::Int(IntTy::I64)) } else { settle(self.ty(a, want)?) };
+                let t = if self.is_literal(a) {
+                    want.filter(|t| t.is_int()).cloned().unwrap_or(Ty::Int(IntTy::I64))
+                } else {
+                    settle(self.ty(a, want)?)
+                };
                 self.expr(a, Some(&t))?;
                 let rt = if self.is_literal(b) { t.clone() } else { settle(self.ty(b, None)?) };
                 self.expr(b, Some(&rt))?;
@@ -2265,16 +2250,40 @@ impl<'w> Fx<'w> {
                         ("+", false) => 0x6a,
                         ("-", false) => 0x6b,
                         ("*", false) => 0x6c,
-                        ("/", false) => if sg { 0x6d } else { 0x6e },
-                        ("%", false) => if sg { 0x6f } else { 0x70 },
+                        ("/", false) => {
+                            if sg {
+                                0x6d
+                            } else {
+                                0x6e
+                            }
+                        }
+                        ("%", false) => {
+                            if sg {
+                                0x6f
+                            } else {
+                                0x70
+                            }
+                        }
                         ("&", false) => 0x71,
                         ("|", false) => 0x72,
                         ("^", false) => 0x73,
                         ("+", true) => 0x7c,
                         ("-", true) => 0x7d,
                         ("*", true) => 0x7e,
-                        ("/", true) => if sg { 0x7f } else { 0x80 },
-                        ("%", true) => if sg { 0x81 } else { 0x82 },
+                        ("/", true) => {
+                            if sg {
+                                0x7f
+                            } else {
+                                0x80
+                            }
+                        }
+                        ("%", true) => {
+                            if sg {
+                                0x81
+                            } else {
+                                0x82
+                            }
+                        }
                         ("&", true) => 0x83,
                         ("|", true) => 0x84,
                         ("^", true) => 0x85,
@@ -2841,7 +2850,15 @@ impl<'w> Fx<'w> {
         Ok(result)
     }
 
-    fn gen_let(&mut self, pat: &Pat, te: Option<&TypeExpr>, init: Option<&Expr>, els: Option<&Block>, rest: &[Stmt], line: u32) -> CResult<()> {
+    fn gen_let(
+        &mut self,
+        pat: &Pat,
+        te: Option<&TypeExpr>,
+        init: Option<&Expr>,
+        els: Option<&Block>,
+        rest: &[Stmt],
+        line: u32,
+    ) -> CResult<()> {
         let ns = self.ns.clone();
         let declared = match te {
             Some(te) => Some(self.w.resolve_type(&ns, te, line)?),
@@ -3059,11 +3076,6 @@ impl<'w> Fx<'w> {
             Res::Mem(d) => self.gen_into(e, t, d)?,
         }
         Ok(())
-    }
-
-    fn branch_block(&mut self, b: &Rc<Block>, t: &Ty, res: Res) -> CResult<()> {
-        let e = Expr::new(ExprKind::Block(b.clone()), 0);
-        self.branch(&e, t, res)
     }
 
     fn finish(&mut self, t: &Ty, res: Res, dest: Option<Dest>) -> CResult<Ty> {
@@ -3779,6 +3791,7 @@ enum VArgs<'a> {
 
 /// What a call's argument is: a source expression, or the receiver already evaluated.
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // the mode is kept for borrowed (`mut`) arguments
 enum CallArg<'a> {
     Expr(&'a Expr, Mode),
 }
@@ -3846,7 +3859,8 @@ impl<'w> Fx<'w> {
                 let t = Ty::Struct(sid);
                 let l = self.w.struct_layout(sid)?;
                 let d = self.agg_dest(&t, dest)?;
-                let fields: Vec<(String, Expr)> = args.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| l.names[i].clone()), a.expr.clone())).collect();
+                let fields: Vec<(String, Expr)> =
+                    args.iter().enumerate().map(|(i, a)| (a.name.clone().unwrap_or_else(|| l.names[i].clone()), a.expr.clone())).collect();
                 self.struct_into(sid, &fields, None, d, line)?;
                 self.agg_result(&t, d, dest)
             }
@@ -4003,7 +4017,8 @@ impl<'w> Fx<'w> {
         }
         // numeric methods: the receiver's type, or for a literal the context's
         let t = if rt.is_lit() {
-            let other = args.first().and_then(|a| if self.is_literal(&a.expr) { None } else { self.try_ty(&a.expr) }).and_then(|t| t.concrete());
+            let other =
+                args.first().and_then(|a| if self.is_literal(&a.expr) { None } else { self.try_ty(&a.expr) }).and_then(|t| t.concrete());
             match (other, want.and_then(|w| w.concrete())) {
                 (Some(t), _) => t,
                 (None, Some(w)) if (w.is_float() || w.is_int()) && !m.starts_with("to_") => w,
@@ -4110,7 +4125,7 @@ impl<'w> Fx<'w> {
         };
         let vt = if f64_ { F64 } else { F32 };
         let o = |a: u8, b: u8| if f64_ { a } else { b };
-        let mut push = |fx: &mut Self, k: usize| -> CResult<()> {
+        let push = |fx: &mut Self, k: usize| -> CResult<()> {
             let e = xs.get(k).copied().ok_or_else(|| format!("line {}: {} needs more arguments", line, m))?;
             let g = fx.expr(e, Some(t))?;
             if g.is_int() && !g.is_lit() {
@@ -4162,7 +4177,11 @@ impl<'w> Fx<'w> {
                 let tr = self.local(vt);
                 self.tee(tr);
                 self.get(tr);
-                if f64_ { self.f64c(1.0) } else { self.f32c(1.0) }
+                if f64_ {
+                    self.f64c(1.0)
+                } else {
+                    self.f32c(1.0)
+                }
                 self.get(x);
                 self.op(o(0xa6, 0x98));
                 self.op(o(0xa0, 0x92));
@@ -4170,7 +4189,11 @@ impl<'w> Fx<'w> {
                 self.get(tr);
                 self.op(o(0xa1, 0x93));
                 self.op(o(0x99, 0x8b));
-                if f64_ { self.f64c(0.5) } else { self.f32c(0.5) }
+                if f64_ {
+                    self.f64c(0.5)
+                } else {
+                    self.f32c(0.5)
+                }
                 // |x - trunc(x)| < 0.5 keeps trunc(x)
                 self.op(o(0x63, 0x5d));
                 self.op(0x1b);
@@ -4189,7 +4212,11 @@ impl<'w> Fx<'w> {
                 push(self, 0)?;
                 let x = self.local(vt);
                 self.tee(x);
-                if f64_ { self.f64c(1.0) } else { self.f32c(1.0) }
+                if f64_ {
+                    self.f64c(1.0)
+                } else {
+                    self.f32c(1.0)
+                }
                 self.get(x);
                 self.op(o(0xa6, 0x98));
                 self.get(x);
@@ -4213,13 +4240,21 @@ impl<'w> Fx<'w> {
                         self.get(x);
                         self.get(x);
                         self.op(o(0xa1, 0x93));
-                        if f64_ { self.f64c(0.0) } else { self.f32c(0.0) }
+                        if f64_ {
+                            self.f64c(0.0)
+                        } else {
+                            self.f32c(0.0)
+                        }
                         self.op(o(0x61, 0x5b));
                     }
                     "is_infinite" => {
                         self.get(x);
                         self.op(o(0x99, 0x8b));
-                        if f64_ { self.f64c(f64::INFINITY) } else { self.f32c(f32::INFINITY) }
+                        if f64_ {
+                            self.f64c(f64::INFINITY)
+                        } else {
+                            self.f32c(f32::INFINITY)
+                        }
                         self.op(o(0x61, 0x5b));
                     }
                     _ => {
@@ -4257,7 +4292,8 @@ impl<'w> Fx<'w> {
             }
             _ => {
                 let (lib, n) = match m {
-                    "sin" | "cos" | "tan" | "exp" | "exp2" | "expm1" | "ln" | "log2" | "log10" | "ln_1p" | "atan" | "asin" | "acos" | "tanh" | "sinh" | "cosh" | "cbrt" => (m, 1),
+                    "sin" | "cos" | "tan" | "exp" | "exp2" | "expm1" | "ln" | "log2" | "log10" | "ln_1p" | "atan" | "asin" | "acos"
+                    | "tanh" | "sinh" | "cosh" | "cbrt" => (m, 1),
                     "pow" | "powf" => ("pow", 2),
                     "atan2" | "hypot" | "log" => (m, 2),
                     _ => return err(line, format!("no method {} on {:?}", m, t)),
@@ -4283,7 +4319,13 @@ impl<'w> Fx<'w> {
         self.get(a);
         self.get(a);
         self.get(b);
-        self.op(if min { if f64_ { 0xa4 } else { 0x96 } } else if f64_ { 0xa5 } else { 0x97 });
+        self.op(if min {
+            if f64_ { 0xa4 } else { 0x96 }
+        } else if f64_ {
+            0xa5
+        } else {
+            0x97
+        });
         self.get(b);
         self.get(b);
         self.op(if f64_ { 0x62 } else { 0x5c });
@@ -4896,7 +4938,8 @@ pub fn build(prog: Rc<Program>, entry: &str) -> Result<Vec<u8>, String> {
                     t => ty_name(t),
                 }
             };
-            let ps: Vec<String> = sig.params.iter().map(|(_, t, m)| format!("{}{}", if *m == Mode::Mut { "mut " } else { "" }, kind(t))).collect();
+            let ps: Vec<String> =
+                sig.params.iter().map(|(_, t, m)| format!("{}{}", if *m == Mode::Mut { "mut " } else { "" }, kind(t))).collect();
             out.push_str(&format!("{}|{}|{}\n", name, ps.join(","), kind(&sig.ret)));
         }
         let _ = std::fs::write(path, out);
@@ -4959,7 +5002,17 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
                 }
             }
         }
-        Field(x, _) | OptField(x, _) | Generic(x, _) | Unary(_, x) | Try(x) | Fail(x) | TryExpr(x) | Move(x) | Cast(x, _) | Attributed(_, x) | Is(x, _) => walk_expr(x, f),
+        Field(x, _)
+        | OptField(x, _)
+        | Generic(x, _)
+        | Unary(_, x)
+        | Try(x)
+        | Fail(x)
+        | TryExpr(x)
+        | Move(x)
+        | Cast(x, _)
+        | Attributed(_, x)
+        | Is(x, _) => walk_expr(x, f),
         Call(c, args) => {
             walk_expr(c, f);
             for a in args {

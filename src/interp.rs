@@ -57,9 +57,11 @@ pub static PROF_TICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 pub fn start_profiler() {
     if std::env::var_os("BLOOD_PROF").is_some() {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            PROF_TICK.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                PROF_TICK.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         });
     }
 }
@@ -696,11 +698,7 @@ impl Interp {
         if let Some(t) = self.method_cache.get(&(key.0, key.1, m)) {
             return *t;
         }
-        let tname = if key.0 == KEY_STRUCT {
-            &self.prog.structs[key.1 as usize].name
-        } else {
-            &self.prog.enums[key.1 as usize].name
-        };
+        let tname = if key.0 == KEY_STRUCT { &self.prog.structs[key.1 as usize].name } else { &self.prog.enums[key.1 as usize].name };
         let full = format!("{}.{}", tname, sym_str(m));
         let t = match self.prog.items.get(&full) {
             Some(ItemRef::Fn(f)) => MethodTarget::Fn(*f),
@@ -1101,32 +1099,30 @@ fn navigate<'a>(prog: &Program, mut v: &'a mut Value, keys: &[PathKey], _elems: 
                     _ => unreachable!(),
                 }
             }
-            PathKey::Index(i) => {
-                match v {
-                    Value::List(l) => {
-                        let ix = match i.as_int() {
-                            Some(x) => x,
-                            None => return trap("non-integer index"),
-                        };
-                        let l = Rc::make_mut(l);
-                        if ix < 0 || ix as usize >= l.len() {
-                            return trap(format!("index out of bounds: the len is {} but the index is {}", l.len(), ix));
-                        }
-                        &mut l[ix as usize]
+            PathKey::Index(i) => match v {
+                Value::List(l) => {
+                    let ix = match i.as_int() {
+                        Some(x) => x,
+                        None => return trap("non-integer index"),
+                    };
+                    let l = Rc::make_mut(l);
+                    if ix < 0 || ix as usize >= l.len() {
+                        return trap(format!("index out of bounds: the len is {} but the index is {}", l.len(), ix));
                     }
-                    Value::Map(m) => {
-                        let m = Rc::make_mut(m);
-                        if m.get(i).is_none() {
-                            return trap("map key not found");
-                        }
-                        m.get_mut(i).unwrap()
-                    }
-                    Value::Bytes(_) | Value::Str(_) | Value::CStr(_) => {
-                        return trap("BYTES_INDEX");
-                    }
-                    _ => return trap(format!("cannot index into {}", v.kind_name())),
+                    &mut l[ix as usize]
                 }
-            }
+                Value::Map(m) => {
+                    let m = Rc::make_mut(m);
+                    if m.get(i).is_none() {
+                        return trap("map key not found");
+                    }
+                    m.get_mut(i).unwrap()
+                }
+                Value::Bytes(_) | Value::Str(_) | Value::CStr(_) => {
+                    return trap("BYTES_INDEX");
+                }
+                _ => return trap(format!("cannot index into {}", v.kind_name())),
+            },
         };
     }
     Ok(v)
@@ -1214,7 +1210,12 @@ impl Interp {
                 Value::Simd(v) => Ok(crate::simd::not(&v)),
                 Value::Bool(b) => Ok(Value::Bool(!b)),
                 Value::Int(b, t) => Ok(Value::Int(t.wrap(!(int_val(b, t))), t)),
-                other => trap(format!("cannot apply ! to {} ({}) frame={:?}", other.kind_name(), self.debug_value(&other), self.frames[self.cur].iter().map(|v| self.debug_value(v).chars().take(40).collect::<String>()).collect::<Vec<_>>())),
+                other => trap(format!(
+                    "cannot apply ! to {} ({}) frame={:?}",
+                    other.kind_name(),
+                    self.debug_value(&other),
+                    self.frames[self.cur].iter().map(|v| self.debug_value(v).chars().take(40).collect::<String>()).collect::<Vec<_>>()
+                )),
             },
             Node::BitNot(x) => match self.eval(x)? {
                 Value::Int(b, t) => Ok(Value::Int(t.wrap(!(int_val(b, t))), t)),
@@ -1527,11 +1528,7 @@ impl Interp {
             Node::Defer(_) | Node::Errdefer(_) => Ok(Value::Unit),
             Node::Assert(c, line, file) => {
                 let v = self.eval(c)?;
-                if truthy(&v)? {
-                    Ok(Value::Unit)
-                } else {
-                    trap(format!("assertion failed at {}:{}", file, line))
-                }
+                if truthy(&v)? { Ok(Value::Unit) } else { trap(format!("assertion failed at {}:{}", file, line)) }
             }
             Node::Closure(def) => Ok(Value::Closure(Rc::new(ClosureVal {
                 def: def.clone(),
@@ -2352,12 +2349,12 @@ impl Interp {
         for (sel, p) in fields {
             let fv = match sel {
                 FieldSel::Pos(i) => d.1.get(*i).map(|x| x.1.clone()),
-                FieldSel::Named(n) => d
-                    .1
-                    .iter()
-                    .enumerate()
-                    .find(|(i, x)| x.0 == Some(*n) || (x.0.is_none() && vd.fields.get(*i).map(|f| f.name) == Some(*n)))
-                    .map(|(_, x)| x.1.clone()),
+                FieldSel::Named(n) => {
+                    d.1.iter()
+                        .enumerate()
+                        .find(|(i, x)| x.0 == Some(*n) || (x.0.is_none() && vd.fields.get(*i).map(|f| f.name) == Some(*n)))
+                        .map(|(_, x)| x.1.clone())
+                }
             };
             match fv {
                 Some(fv) => {
@@ -2693,11 +2690,7 @@ pub fn default_for(prog: &Program, t: &RType) -> Value {
         }
         RType::Enum(en) => {
             let ed = &prog.enums[*en as usize];
-            if ed.variants.first().map(|v| v.fields.is_empty()).unwrap_or(false) {
-                Value::Tag(*en, 0)
-            } else {
-                Value::Unit
-            }
+            if ed.variants.first().map(|v| v.fields.is_empty()).unwrap_or(false) { Value::Tag(*en, 0) } else { Value::Unit }
         }
         _ => Value::Unit,
     }
@@ -2866,7 +2859,11 @@ pub fn binop(prog: &Program, op: BinOp, a: &Value, b: &Value, wrap: bool) -> R<V
                 },
                 Div | Rem => {
                     if yi == 0 {
-                        return trap(if op == Div { "attempt to divide by zero" } else { "attempt to calculate the remainder with a divisor of zero" });
+                        return trap(if op == Div {
+                            "attempt to divide by zero"
+                        } else {
+                            "attempt to calculate the remainder with a divisor of zero"
+                        });
                     }
                     let q = if op == Div { xi / yi } else { xi % yi };
                     q
@@ -2952,7 +2949,8 @@ pub fn values_eq(prog: &Program, a: &Value, b: &Value) -> bool {
         }
         (Value::Tag(t1, v1), Value::Tag(t2, v2)) => {
             (t1 == t2 && v1 == v2)
-                || (t1 != t2 && prog.enums[*t1 as usize].variants[*v1 as usize].name == prog.enums[*t2 as usize].variants[*v2 as usize].name)
+                || (t1 != t2
+                    && prog.enums[*t1 as usize].variants[*v1 as usize].name == prog.enums[*t2 as usize].variants[*v2 as usize].name)
         }
         (Value::Enum(x), Value::Enum(y)) => {
             x.ty == y.ty && x.var == y.var && x.fields.iter().zip(y.fields.iter()).all(|(p, q)| values_eq(prog, p, q))

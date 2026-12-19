@@ -5,7 +5,7 @@ use crate::interp::*;
 use crate::program::*;
 use crate::stdlib::*;
 use crate::value::*;
-use std::ffi::{c_char, c_int, c_long, c_void, CString};
+use std::ffi::{CString, c_char, c_int, c_long, c_void};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
@@ -156,7 +156,18 @@ fn complete(buf: &[u8]) -> bool {
 }
 
 /// Try each address in turn until one completes the exchange; a reset or refused connection moves on.
-fn exchange(tls: bool, sni: &str, addrs: &[String], port: u16, wire: &[u8], deadline: Instant, max: usize, pem: &[u8], system: bool, head_only: bool) -> Result<Vec<u8>, Fail> {
+fn exchange(
+    tls: bool,
+    sni: &str,
+    addrs: &[String],
+    port: u16,
+    wire: &[u8],
+    deadline: Instant,
+    max: usize,
+    pem: &[u8],
+    system: bool,
+    head_only: bool,
+) -> Result<Vec<u8>, Fail> {
     let mut last = Fail::Io(std::io::Error::from_raw_os_error(libc::EHOSTUNREACH));
     for a in addrs {
         match exchange_one(tls, sni, std::slice::from_ref(a), port, wire, deadline, max, pem, system, head_only) {
@@ -169,7 +180,18 @@ fn exchange(tls: bool, sni: &str, addrs: &[String], port: u16, wire: &[u8], dead
     Err(last)
 }
 
-fn exchange_one(tls: bool, sni: &str, addrs: &[String], port: u16, wire: &[u8], deadline: Instant, max: usize, pem: &[u8], system: bool, head_only: bool) -> Result<Vec<u8>, Fail> {
+fn exchange_one(
+    tls: bool,
+    sni: &str,
+    addrs: &[String],
+    port: u16,
+    wire: &[u8],
+    deadline: Instant,
+    max: usize,
+    pem: &[u8],
+    system: bool,
+    head_only: bool,
+) -> Result<Vec<u8>, Fail> {
     let left = || deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
     let mut last: Option<std::io::Error> = None;
     let mut stream = None;
@@ -195,7 +217,7 @@ fn exchange_one(tls: bool, sni: &str, addrs: &[String], port: u16, wire: &[u8], 
                 Some(e) if e.kind() == std::io::ErrorKind::TimedOut => Fail::Timeout,
                 Some(e) => Fail::Io(e),
                 None => Fail::Io(std::io::Error::from_raw_os_error(libc::EHOSTUNREACH)),
-            })
+            });
         }
     };
     let _ = stream.set_nodelay(true);
@@ -315,7 +337,7 @@ fn exchange_one(tls: bool, sni: &str, addrs: &[String], port: u16, wire: &[u8], 
             }
             let e = (s.SSL_get_error)(ssl, n);
             match e {
-                6 => break,                       // closed cleanly
+                6 => break,                    // closed cleanly
                 5 if !out.is_empty() => break, // peer hung up without close_notify
                 2 | 3 => return Err(Fail::Timeout),
                 _ => {
