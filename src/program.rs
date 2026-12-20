@@ -6,6 +6,8 @@ use crate::value::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+const PRELUDE_FILE: &str = "<prelude>";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ItemRef {
     Fn(u32),
@@ -89,6 +91,7 @@ pub struct ConstDef {
     pub name: String,
     pub ns: Vec<String>,
     pub decl: ConstDecl,
+    pub file: Rc<str>,
     /// Set once, by whichever task evaluates it first; read without locking.
     pub value: std::sync::OnceLock<Value>,
     /// The threads evaluating it: a second visit from one of them is a cycle.
@@ -174,7 +177,7 @@ impl Program {
             }
         }
         // builtin enums with fixed ids
-        p.load_source("<prelude>", crate::prelude::PRELUDE.as_bytes(), "std");
+        p.load_source(PRELUDE_FILE, crate::prelude::PRELUDE.as_bytes(), "std");
         p
     }
 
@@ -203,11 +206,6 @@ impl Program {
         let parts: Vec<&str> = name.split('.').collect();
         for i in 1..parts.len() {
             self.namespaces.insert(parts[..i].join("."));
-        }
-        if let Some(prev) = self.items.get(&name) {
-            // tests and duplicate std decls: keep first unless prev is a builtin placeholder
-            let _ = prev;
-            // later definitions override (allows prelude override)
         }
         self.items.insert(name, r);
     }
@@ -275,11 +273,22 @@ impl Program {
             Item::Const(c) => {
                 let full = self.full_name(ns, &c.name);
                 let name = join(&full);
+                if let Some(&ItemRef::Const(id)) = self.items.get(&name) {
+                    let prev = &self.consts[id as usize];
+                    if prev.file.as_ref() != PRELUDE_FILE {
+                        self.errors.push(format!(
+                            "{file}:{}: duplicate constant `{name}` (first defined at {}:{})",
+                            c.line, prev.file, prev.decl.line
+                        ));
+                        return;
+                    }
+                }
                 let id = self.consts.len() as u32;
                 self.consts.push(ConstDef {
                     name: name.clone(),
                     ns: ns.to_vec(),
                     decl: c,
+                    file: file.clone(),
                     value: std::sync::OnceLock::new(),
                     evaluating: RefCell::new(Vec::new()),
                 });
@@ -717,4 +726,51 @@ pub fn package_deps(dir: &Path) -> Vec<(String, Option<String>)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_constant_across_files_reports_both_declarations() {
+        let mut p = Program::default();
+        p.load_source("draw.blood", b"namespace bonk\nconst DETAIL: u32 =\n    0x425576", "bonk");
+        let original = p.items["bonk.DETAIL"];
+        p.load_source("menu.blood", b"namespace bonk\n\nconst DETAIL: i32 = 200", "bonk");
+
+        assert_eq!(p.errors, ["menu.blood:3: duplicate constant `bonk.DETAIL` (first defined at draw.blood:2)"]);
+        assert_eq!(p.items["bonk.DETAIL"], original);
+    }
+
+    #[test]
+    fn duplicate_constant_uses_the_full_name() {
+        let mut p = Program::default();
+        p.load_source("draw.blood", b"namespace bonk\nconst DETAIL = 1\nconst bonk.DETAIL = 2", "bonk");
+
+        assert_eq!(p.errors, ["draw.blood:3: duplicate constant `bonk.DETAIL` (first defined at draw.blood:2)"]);
+    }
+
+    #[test]
+    fn constants_can_share_a_name_in_different_namespaces() {
+        let mut p = Program::default();
+        p.load_source("draw.blood", b"namespace draw\nconst DETAIL = 1", "bonk");
+        p.load_source("menu.blood", b"namespace menu\nconst DETAIL = 2", "bonk");
+
+        assert!(p.errors.is_empty());
+        assert_ne!(p.items["draw.DETAIL"], p.items["menu.DETAIL"]);
+    }
+
+    #[test]
+    fn prelude_constants_can_be_overridden() {
+        let mut p = Program::new();
+        let original = p.items["std.os.EPERM"];
+        p.load_source("os.blood", b"namespace std.os\nconst EPERM: i32 = 42", "std");
+
+        assert!(p.errors.is_empty());
+        assert_ne!(p.items["std.os.EPERM"], original);
+
+        p.load_source("other.blood", b"namespace std.os\nconst EPERM: i32 = 43", "std");
+        assert_eq!(p.errors, ["other.blood:2: duplicate constant `std.os.EPERM` (first defined at os.blood:2)"]);
+    }
 }

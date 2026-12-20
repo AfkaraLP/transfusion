@@ -152,6 +152,7 @@ pub struct ConstDecl {
     pub name: Vec<String>,
     pub ty: Option<TypeExpr>,
     pub value: Expr,
+    pub line: u32,
 }
 
 #[derive(Clone, Debug)]
