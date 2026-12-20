@@ -260,12 +260,13 @@ impl Parser {
             }
             "const" | "static" => {
                 self.advance();
+                let line = self.line();
                 let name = self.path()?;
                 let ty = if self.eat(":") { Some(self.ty()?) } else { None };
                 self.expect("=")?;
                 let value = self.expr()?;
                 self.skip_semis();
-                Ok(Item::Const(ConstDecl { name, ty, value }))
+                Ok(Item::Const(ConstDecl { name, ty, value, line }))
             }
             "service" => {
                 self.advance();
