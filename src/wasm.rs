@@ -1618,7 +1618,7 @@ impl<'w> Fx<'w> {
             ExprKind::Field(b, f) => {
                 if self.value_root(b) {
                     let bt = self.ty(b, None)?;
-                    if let Ty::Struct(_) = bt {
+                    if let Ty::Struct(_) | Ty::Tuple(_) = bt {
                         let (bt, bd) = self.mem_of(b, None)?;
                         return self.field_of(&bt, bd, f, e.line);
                     }
@@ -1844,7 +1844,8 @@ impl<'w> Fx<'w> {
                         Ok(Ty::Int(IntTy::U64))
                     }
                     _ => {
-                        let (ft, d) = self.mem_of(e, want)?;
+                        let (bt, bd) = self.mem_of(b, None)?;
+                        let (ft, d) = self.field_of(&bt, bd, f, line)?;
                         self.load_from(&ft, d)?;
                         Ok(ft)
                     }
@@ -5239,5 +5240,30 @@ impl<'w> Fx<'w> {
             }
         }
         Ok(ret.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_start(body: &str) -> CResult<Vec<u8>> {
+        let mut prog = Program::new();
+        let src = format!("namespace game\n\n@export(\"start\")\nfn start() -> u64 {{\n{body}\n}}");
+        prog.load_source("main.blood", src.as_bytes(), "game");
+        prog.finish();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        build(Rc::new(prog), "game.start")
+    }
+
+    #[test]
+    fn unknown_slice_field() {
+        let err = build_start("let note = b\"New\"\nnote.bytes.len").unwrap_err();
+        assert!(err.contains("line 6: no field bytes on Slice"), "{err}");
+    }
+
+    #[test]
+    fn tuple_field_and_slice_length() {
+        build_start("let pair = (b\"New\", 0)\npair.0.len").unwrap();
     }
 }
