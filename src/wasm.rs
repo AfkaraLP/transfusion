@@ -1163,11 +1163,14 @@ impl<'w> Fx<'w> {
     }
 
     /// The type a variable initialised by a bare literal takes, from its first use in `rest`.
-    fn infer_from_uses(&mut self, name: &str, rest: &[Stmt]) -> Option<Ty> {
+    fn infer_from_uses(&mut self, name: &str, literal: &Ty, rest: &[Stmt]) -> Option<Ty> {
         // later statements are typed with their own variables declared: in a snapshot
         let snap = self.snapshot();
         let saved = std::mem::take(&mut self.memo);
         self.scopes.push(vec![]);
+        if let Ok(store) = self.storage(literal) {
+            self.declare(name, literal.clone(), store);
+        }
         let r = self.infer_stmts(name, rest);
         self.restore(snap);
         self.memo = saved;
@@ -2895,7 +2898,7 @@ impl<'w> Fx<'w> {
                 let t = self.ty(e, None)?;
                 if t.is_lit() {
                     let n = name.clone().unwrap_or_default();
-                    match self.infer_from_uses(&n, rest) {
+                    match self.infer_from_uses(&n, &t, rest) {
                         Some(u) if (t == Ty::IntLit && (u.is_int() || u.is_float())) || (t == Ty::FloatLit && u.is_float()) => u,
                         _ => settle(t),
                     }
@@ -3273,7 +3276,7 @@ impl<'w> Fx<'w> {
                     let ht = self.ty(hi, None)?;
                     match (lt.concrete(), ht.concrete()) {
                         (Some(t), _) | (None, Some(t)) => t,
-                        _ => self.use_in_block(&name, b).filter(|t| t.is_int()).unwrap_or(Ty::Int(IntTy::I64)),
+                        _ => self.infer_from_uses(&name, &Ty::IntLit, &b.stmts).filter(|t| t.is_int()).unwrap_or(Ty::Int(IntTy::I64)),
                     }
                 }
             };
@@ -4961,6 +4964,50 @@ pub fn build(prog: Rc<Program>, entry: &str) -> Result<Vec<u8>, String> {
         return Err(errors.join("\n"));
     }
     Ok(w.emit())
+}
+
+#[test]
+fn infer_literal_bindings_through_dependent_locals() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let src = br#"
+        namespace example
+
+        @export("sum")
+        fn sum() -> i32 {
+            let n: i32 = 0
+            for k in 0..3 {
+                let h = k.to_i32() + 1
+                for z in 0..h {
+                    n += z + k
+                }
+            }
+            n
+        }
+
+        @export("increasing")
+        fn increasing() -> bool {
+            let k = 2
+            let next = k.to_i32() + 1
+            k < next
+        }
+    "#;
+    let mut prog = Program::new();
+    prog.load_source("example.blood", src, "example");
+    prog.finish();
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    let wasm = build(Rc::new(prog), "example.sum").unwrap();
+    let check = r#"
+        const assert = require("node:assert/strict")
+        const mod = new WebAssembly.Module(require("node:fs").readFileSync(0))
+        const { sum, increasing } = new WebAssembly.Instance(mod).exports
+        assert.equal(sum(), 12)
+        assert.equal(increasing(), 1)
+    "#;
+    let mut node = Command::new("node").args(["-e", check]).stdin(Stdio::piped()).spawn().unwrap();
+    node.stdin.take().unwrap().write_all(&wasm).unwrap();
+    assert!(node.wait().unwrap().success());
 }
 
 fn ty_name(t: &Ty) -> String {
