@@ -579,50 +579,119 @@ impl Interp {
         trap(format!("service {} is not provided (calling {})", sd.name, sym_str(m)))
     }
 
-    fn eval_args(&mut self, args: &[Arg]) -> R<Vec<Value>> {
-        // Non-mut args first, then take mut places.
-        let mut vals: Vec<Value> = Vec::with_capacity(args.len());
-        for a in args {
-            if a.mode == Mode::Mut {
-                vals.push(Value::Unit);
-            } else {
+    fn resolve_arg(&mut self, p: &Place) -> R<Option<(Place, Vec<Bounds>)>> {
+        let base = match p {
+            Place::Slice(base, ..) => base.as_ref(),
+            Place::Path(..) => p,
+            _ => return Ok(None),
+        };
+        let (root, elems): (_, &[PathElem]) = match base {
+            Place::Path(root, elems) => (root.as_ref(), elems),
+            _ => (base, &[]),
+        };
+        if !matches!(p, Place::Slice(..)) && !elems.iter().any(|e| matches!(e, PathElem::Index(_))) {
+            return Ok(None);
+        }
+        let mut target = match root {
+            Place::Local(s) => Place::Local(*s),
+            Place::LayerVar(s) => Place::LayerVar(*s),
+            _ => return Ok(None),
+        };
+        let split = elems.iter().rposition(|e| range_parts(e).is_none()).map_or(0, |j| j + 1);
+        if split != 0 {
+            let mut path = Vec::with_capacity(split);
+            for elem in &elems[..split] {
+                path.push(match elem {
+                    PathElem::Field(f, cache) => PathElem::Field(*f, Cell::new(cache.get())),
+                    PathElem::Index(index) => PathElem::Index(Box::new(Node::Lit(self.eval(index)?))),
+                });
+            }
+            target = Place::Path(Box::new(target), path);
+        }
+        let mut bounds = Vec::new();
+        for (lo, hi, inclusive) in elems[split..].iter().filter_map(range_parts) {
+            bounds.push(self.eval_bounds(lo, hi, inclusive)?);
+        }
+        if let Place::Slice(_, lo, hi) = p {
+            let mut b = self.eval_bounds(Some(lo), hi.as_deref(), false)?;
+            b.start = b.start.max(0);
+            b.end = b.end.map(|end| end.max(0));
+            bounds.push(b);
+        }
+        Ok(Some((target, bounds)))
+    }
+
+    fn eval_args(&mut self, args: &[Arg]) -> R<(Vec<Value>, Vec<ArgPlace>)> {
+        let mut vals = Vec::with_capacity(args.len());
+        let mut pending = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if a.mode != Mode::Mut {
                 vals.push(self.eval(&a.node)?);
+                continue;
+            }
+            vals.push(Value::Unit);
+            if let Some((base, bounds)) = self.resolve_arg(a.place.as_ref().unwrap())? {
+                pending.push((i, base, bounds));
             }
         }
-        for (i, a) in args.iter().enumerate() {
-            if a.mode == Mode::Mut {
-                let p = a.place.as_ref().unwrap();
-                vals[i] = self.take_place(p)?;
-            }
-        }
-        Ok(vals)
-    }
-
-    fn write_back(&mut self, args: &[Arg], finals: &[Value], originals: Option<&mut Vec<Value>>) -> R<()> {
-        let _ = originals;
-        for (i, a) in args.iter().enumerate() {
-            if a.mode == Mode::Mut {
-                let v = finals.get(i).cloned().unwrap_or(Value::Unit);
-                self.put_place(a.place.as_ref().unwrap(), v)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn restore_mut_args(&mut self, args: &[Arg], vals: Vec<Value>) {
-        for (i, a) in args.iter().enumerate() {
-            if a.mode == Mode::Mut {
-                if let Some(v) = vals.get(i) {
-                    let _ = self.put_place(a.place.as_ref().unwrap(), v.clone());
+        let mut places = Vec::with_capacity(pending.len());
+        for (index, base, bounds) in pending {
+            let window = if bounds.is_empty() {
+                None
+            } else {
+                let whole = self.peek_place(&base)?;
+                let mut window = 0..self.slice_len(&whole)?;
+                for bound in bounds {
+                    let part = bound.check(window.len())?;
+                    window = window.start + part.start..window.start + part.end;
                 }
+                vals[index] = slice_value(&whole, window.clone());
+                Some(window)
+            };
+            places.push(ArgPlace { index, base, window });
+        }
+        let mut resolved = places.iter().peekable();
+        for (i, a) in args.iter().enumerate() {
+            if a.mode != Mode::Mut {
+                continue;
+            }
+            match resolved.next_if(|p| p.index == i) {
+                Some(p) if p.window.is_some() => {}
+                Some(p) => vals[i] = self.take_place(&p.base)?,
+                None => vals[i] = self.take_place(a.place.as_ref().unwrap())?,
             }
         }
+        Ok((vals, places))
+    }
+
+    fn write_back(&mut self, args: &[Arg], finals: &[Value], places: &[ArgPlace]) -> R<()> {
+        let mut resolved = places.iter().peekable();
+        let mut result = Ok(());
+        for (i, a) in args.iter().enumerate() {
+            if a.mode != Mode::Mut {
+                continue;
+            }
+            let v = finals.get(i).cloned().unwrap_or(Value::Unit);
+            result = result.and(match resolved.next_if(|p| p.index == i) {
+                Some(ArgPlace { base, window: Some(w), .. }) => self.write_range(base, w, v),
+                Some(p) => self.put_place(&p.base, v),
+                None => self.put_place(a.place.as_ref().unwrap(), v),
+            });
+        }
+        result
+    }
+
+    fn write_range(&mut self, base: &Place, window: &std::ops::Range<usize>, val: Value) -> R<()> {
+        if self.slice_len(&val)? > window.len() {
+            return trap("slice write-back out of range");
+        }
+        self.modify_place(base, |whole| write_slice(whole, window.start, &val))
     }
 
     fn eval_call(&mut self, callee: &Callee, args: &[Arg], line: u32) -> R<Value> {
         match callee {
             Callee::Fn(fid) => {
-                let vals = self.eval_args(args)?;
+                let (vals, places) = self.eval_args(args)?;
                 let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
                 // a callee with `mut` parameters hands their final values back, even when it fails; only
                 // a callee without them needs the caller's copy (holding one would make every change
@@ -635,50 +704,50 @@ impl Interp {
                         if has_mut {
                             if finals.is_empty() {
                                 if let Some(b) = backup {
-                                    self.restore_mut_args(args, b);
+                                    let _ = self.write_back(args, &b, &places);
                                 }
                             } else {
-                                self.write_back(args, &finals, None)?;
+                                self.write_back(args, &finals, &places)?;
                             }
                         }
                         Ok(v)
                     }
                     Err(e) => {
                         if let Some(b) = backup {
-                            self.restore_mut_args(args, b);
+                            let _ = self.write_back(args, &b, &places);
                         } else if let Some(f) = self.err_finals.take() {
-                            let _ = self.write_back(args, &f, None);
+                            let _ = self.write_back(args, &f, &places);
                         }
                         Err(add_line(e, &self.prog.fns[*fid as usize].name, line))
                     }
                 }
             }
             Callee::Native(id, targs) => {
-                let mut vals = self.eval_args(args)?;
+                let (mut vals, places) = self.eval_args(args)?;
                 let r = crate::stdlib::call_native(self, *id, &mut vals, targs);
                 if args.iter().any(|a| a.mode == Mode::Mut) {
-                    self.write_back(args, &vals, None)?;
+                    self.write_back(args, &vals, &places)?;
                 }
                 r
             }
             Callee::Service(sid, m) => {
-                let vals = self.eval_args(args)?;
+                let (vals, places) = self.eval_args(args)?;
                 let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
                 let backup = if has_mut { Some(vals.clone()) } else { None };
                 match self.call_service(*sid, *m, vals, line) {
                     Ok((v, finals)) => {
                         if has_mut {
                             if finals.len() < args.len() {
-                                self.restore_mut_args(args, backup.unwrap());
+                                let _ = self.write_back(args, &backup.unwrap(), &places);
                             } else {
-                                self.write_back(args, &finals, None)?;
+                                self.write_back(args, &finals, &places)?;
                             }
                         }
                         Ok(v)
                     }
                     Err(e) => {
                         if let Some(b) = backup {
-                            self.restore_mut_args(args, b);
+                            let _ = self.write_back(args, &b, &places);
                         }
                         Err(e)
                     }
@@ -686,13 +755,13 @@ impl Interp {
             }
             Callee::Value(f) => {
                 let fv = self.eval(f)?;
-                let vals = self.eval_args(args)?;
+                let (vals, places) = self.eval_args(args)?;
                 match &fv {
                     Value::Closure(c) => {
                         let c = c.clone();
                         let (v, finals) = self.call_closure(&c, vals)?;
                         if args.iter().any(|a| a.mode == Mode::Mut) {
-                            self.write_back(args, &finals, None)?;
+                            self.write_back(args, &finals, &places)?;
                         }
                         Ok(v)
                     }
@@ -757,7 +826,7 @@ impl Interp {
 
     fn eval_method(&mut self, recv: &Place, m: Sym, args: &[Arg], line: u32) -> R<Value> {
         // Evaluate args first (they may read the receiver), then take the receiver.
-        let mut vals = self.eval_args(args)?;
+        let (mut vals, places) = self.eval_args(args)?;
         let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
         // a receiver that is not a place is evaluated exactly once
         let mut tmp: Option<Value> = if temp_rooted(recv) { Some(self.peek_place(recv)?) } else { None };
@@ -772,7 +841,7 @@ impl Interp {
         if let (Some(mut rv), MethodTarget::Builtin) = (shared.clone(), target) {
             let r = crate::methods::call_method(self, &mut rv, m, &mut vals, line);
             if has_mut {
-                self.write_back(args, &vals, None)?;
+                self.write_back(args, &vals, &places)?;
             }
             return r;
         }
@@ -782,7 +851,7 @@ impl Interp {
             all.extend(vals);
             let r = crate::stdlib::call_native(self, nid, &mut all, &[]);
             if has_mut {
-                self.write_back(args, &all[1..], None)?;
+                self.write_back(args, &all[1..], &places)?;
             }
             return r;
         }
@@ -811,10 +880,10 @@ impl Interp {
                         if has_mut {
                             if finals.is_empty() {
                                 if let Some(b) = backup {
-                                    self.restore_mut_args(args, b);
+                                    let _ = self.write_back(args, &b, &places);
                                 }
                             } else {
-                                self.write_back(args, &finals[1..], None)?;
+                                self.write_back(args, &finals[1..], &places)?;
                             }
                         }
                         Ok(v)
@@ -827,10 +896,10 @@ impl Interp {
                             }
                         }
                         if let Some(b) = backup {
-                            self.restore_mut_args(args, b);
+                            let _ = self.write_back(args, &b, &places);
                         } else if has_mut {
                             if let Some(f) = &finals {
-                                let _ = self.write_back(args, &f[1..], None);
+                                let _ = self.write_back(args, &f[1..], &places);
                             }
                         }
                         Err(add_line(e, &self.prog.fns[fid as usize].name, line))
@@ -852,7 +921,7 @@ impl Interp {
                     self.put_place(recv, rv)?;
                 }
                 if has_mut {
-                    self.write_back(args, &all[1..], None)?;
+                    self.write_back(args, &all[1..], &places)?;
                 }
                 r
             }
@@ -871,7 +940,7 @@ impl Interp {
                     self.put_place(recv, rv)?;
                 }
                 if has_mut {
-                    self.write_back(args, &vals, None)?;
+                    self.write_back(args, &vals, &places)?;
                 }
                 r
             }
@@ -902,6 +971,13 @@ impl Interp {
         }
     }
 
+    fn eval_bounds(&mut self, lo: Option<&Node>, hi: Option<&Node>, inclusive: bool) -> R<Bounds> {
+        let mut eval = |n: &Node| self.eval(n).map(|v| v.as_int().unwrap_or(0));
+        let start = lo.map(&mut eval).transpose()?.unwrap_or(0);
+        let end = hi.map(eval).transpose()?;
+        Ok(Bounds { start, end, inclusive })
+    }
+
     fn slice_bounds(&mut self, start: &Node, end: &Option<Box<Node>>, len: usize) -> R<(usize, usize)> {
         let a = self.eval(start)?.as_int().unwrap_or(0).max(0) as usize;
         let b = match end {
@@ -916,15 +992,14 @@ impl Interp {
 
     fn slice_of(&mut self, base: &Place, start: &Node, end: &Option<Box<Node>>) -> R<Value> {
         let whole = self.peek_place(base)?;
-        match &whole {
-            Value::Bytes(b) | Value::Str(b) => {
-                let (x, y) = self.slice_bounds(start, end, b.len())?;
-                Ok(Value::bytes(b[x..y].to_vec()))
-            }
-            Value::List(l) => {
-                let (x, y) = self.slice_bounds(start, end, l.len())?;
-                Ok(Value::list(l[x..y].to_vec()))
-            }
+        let (x, y) = self.slice_bounds(start, end, self.slice_len(&whole)?)?;
+        Ok(slice_value(&whole, x..y))
+    }
+
+    fn slice_len(&self, whole: &Value) -> R<usize> {
+        match whole {
+            Value::Bytes(b) | Value::Str(b) => Ok(b.len()),
+            Value::List(l) => Ok(l.len()),
             other => trap(format!("cannot take a mutable slice of {}", self.debug_value(other))),
         }
     }
@@ -945,30 +1020,7 @@ impl Interp {
         }
         if let Place::Slice(base, start, _) = p {
             let at = self.eval(start)?.as_int().unwrap_or(0).max(0) as usize;
-            return self.modify_place(base, |whole| match (&mut *whole, &val) {
-                (Value::Bytes(_) | Value::Str(_), Value::Bytes(b) | Value::Str(b)) => crate::methods::write_at(whole, at, b),
-                (Value::List(l), Value::List(n)) => {
-                    let l = Rc::make_mut(l);
-                    if at + n.len() > l.len() {
-                        return trap("slice write-back out of range");
-                    }
-                    for (k, x) in n.iter().enumerate() {
-                        l[at + k] = x.clone();
-                    }
-                    Ok(())
-                }
-                (Value::List(l), Value::Bytes(n)) => {
-                    let l = Rc::make_mut(l);
-                    if at + n.len() > l.len() {
-                        return trap("slice write-back out of range");
-                    }
-                    for (k, x) in n.iter().enumerate() {
-                        l[at + k] = Value::u8(*x);
-                    }
-                    Ok(())
-                }
-                _ => Ok(()),
-            });
+            return self.modify_place(base, |whole| write_slice(whole, at, &val));
         }
         let mut val = Some(val);
         let r = self.modify_place(p, |v| {
@@ -1180,6 +1232,70 @@ fn fn_ref_id(v: &Value) -> Option<u32> {
 
 fn add_line(e: Ctrl, _fname: &str, _line: u32) -> Ctrl {
     e
+}
+
+struct Bounds {
+    start: i128,
+    end: Option<i128>,
+    inclusive: bool,
+}
+
+impl Bounds {
+    fn check(&self, len: usize) -> R<std::ops::Range<usize>> {
+        let start = self.start;
+        let end = self.end.unwrap_or(len as i128) + self.inclusive as i128;
+        if start < 0 || end > len as i128 || start > end {
+            return trap(format!("slice index {}..{} out of range for length {}", start, end, len));
+        }
+        Ok(start as usize..end as usize)
+    }
+}
+
+fn range_parts(elem: &PathElem) -> Option<(Option<&Node>, Option<&Node>, bool)> {
+    let PathElem::Index(index) = elem else { return None };
+    let Node::Range(lo, hi, inclusive) = &**index else { return None };
+    Some((lo.as_deref(), hi.as_deref(), *inclusive))
+}
+
+struct ArgPlace {
+    index: usize,
+    base: Place,
+    window: Option<std::ops::Range<usize>>,
+}
+
+fn slice_value(whole: &Value, window: std::ops::Range<usize>) -> Value {
+    match whole {
+        Value::Bytes(b) | Value::Str(b) => Value::bytes(b[window].to_vec()),
+        Value::List(l) => Value::list(l[window].to_vec()),
+        _ => unreachable!(),
+    }
+}
+
+fn write_slice(whole: &mut Value, at: usize, val: &Value) -> R<()> {
+    match (&mut *whole, val) {
+        (Value::Bytes(_) | Value::Str(_), Value::Bytes(b) | Value::Str(b)) => crate::methods::write_at(whole, at, b),
+        (Value::List(l), Value::List(n)) => {
+            let l = Rc::make_mut(l);
+            if at + n.len() > l.len() {
+                return trap("slice write-back out of range");
+            }
+            for (k, x) in n.iter().enumerate() {
+                l[at + k] = x.clone();
+            }
+            Ok(())
+        }
+        (Value::List(l), Value::Bytes(n)) => {
+            let l = Rc::make_mut(l);
+            if at + n.len() > l.len() {
+                return trap("slice write-back out of range");
+            }
+            for (k, x) in n.iter().enumerate() {
+                l[at + k] = Value::u8(*x);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 enum RootRef {
@@ -1941,27 +2057,13 @@ impl Interp {
                 Value::Str(s) | Value::Bytes(s) | Value::CStr(s) => s.len(),
                 Value::List(l) => l.len(),
                 _ => return trap(format!("cannot slice {}", bv.kind_name())),
-            } as i128;
-            let l = match lo {
-                Some(x) => self.eval(x)?.as_int().unwrap_or(0),
-                None => 0,
             };
-            let mut h = match hi {
-                Some(x) => self.eval(x)?.as_int().unwrap_or(0),
-                None => len,
-            };
-            if *incl {
-                h += 1;
-            }
-            if l < 0 || h > len || l > h {
-                return trap(format!("slice index {}..{} out of range for length {}", l, h, len));
-            }
-            let (l, h) = (l as usize, h as usize);
+            let window = self.eval_bounds(lo.as_deref(), hi.as_deref(), *incl)?.check(len)?;
             return Ok(match &bv {
-                Value::Str(s) => Value::Str(Rc::new(s[l..h].to_vec())),
-                Value::Bytes(s) => Value::Bytes(Rc::new(s[l..h].to_vec())),
-                Value::CStr(s) => Value::Bytes(Rc::new(s[l..h].to_vec())),
-                Value::List(v) => Value::List(Rc::new(v[l..h].to_vec())),
+                Value::Str(s) => Value::Str(Rc::new(s[window].to_vec())),
+                Value::Bytes(s) => Value::Bytes(Rc::new(s[window].to_vec())),
+                Value::CStr(s) => Value::Bytes(Rc::new(s[window].to_vec())),
+                Value::List(v) => Value::List(Rc::new(v[window].to_vec())),
                 _ => unreachable!(),
             });
         }
