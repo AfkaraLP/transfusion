@@ -29,8 +29,11 @@ jobs:
           name: transfusion
           path: target/release
       - run: chmod +x target/release/transfusion
-      - run: sudo apt-get install -y libarchive-tools # bsdtar, for thorn's native build
+      - name: Install bsdtar
         if: matrix.project == 'thorn'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools
       - run: scripts/corpus.sh corpus ${{ matrix.project }}
         env:
           # the two psychoscript tests README.md lists under Limitations
