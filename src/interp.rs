@@ -653,8 +653,13 @@ impl Interp {
                 vals.push(self.eval(&a.node)?);
                 continue;
             }
+            let place = a.place.as_ref().unwrap();
+            if let Place::Temp(expr) = place {
+                vals.push(self.eval(expr)?);
+                continue;
+            }
             vals.push(Value::Unit);
-            if let Some((base, bounds)) = self.resolve_arg(a.place.as_ref().unwrap())? {
+            if let Some((base, bounds)) = self.resolve_arg(place)? {
                 pending.push((i, base, bounds));
             }
         }
@@ -676,7 +681,7 @@ impl Interp {
         }
         let mut resolved = places.iter().peekable();
         for (i, a) in args.iter().enumerate() {
-            if a.mode != Mode::Mut {
+            if a.mode != Mode::Mut || matches!(a.place, Some(Place::Temp(_))) {
                 continue;
             }
             match resolved.next_if(|p| p.index == i) {
@@ -3445,6 +3450,26 @@ mod tests {
                 set(mut i, mut a[i..3])
                 assert i == 2
                 assert a == [0, 50, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_temporaries_run_once_before_slicing_the_next_argument() {
+        run("
+            fn prepare(mut a: [i32]) -> [i32; 1] {
+                a[1] += 9
+                [42]
+            }
+            fn set(mut scratch: [i32], mut target: [i32]) {
+                target[0] = scratch[0] + 8
+            }
+            fn main() {
+                let a: [i32; 3] = [0; 3]
+                set(mut prepare(mut a), mut a.slice_mut(0, 3))
+                assert a == [50, 9, 0]
+                set(mut prepare(mut a), mut a[0..3])
+                assert a == [50, 18, 0]
             }")
         .unwrap();
     }
