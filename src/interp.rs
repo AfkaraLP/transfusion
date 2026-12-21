@@ -106,6 +106,7 @@ pub struct Interp {
     pub wrap: bool,
     pub scope_tasks: Vec<Vec<Value>>,
     pub stack: Vec<u32>,
+    closure_params: Vec<(usize, u32)>,
 }
 
 thread_local! {
@@ -142,6 +143,7 @@ impl Interp {
             wrap: false,
             scope_tasks: vec![],
             stack: vec![],
+            closure_params: Vec::new(),
         }
     }
 
@@ -178,6 +180,7 @@ impl Interp {
             wrap: self.wrap,
             scope_tasks: vec![],
             stack: self.stack.clone(),
+            closure_params: Vec::new(),
         }
     }
 
@@ -470,16 +473,29 @@ impl Interp {
     }
 
     pub fn call_closure(&mut self, cv: &Rc<ClosureVal>, args: Vec<Value>) -> R<(Value, Vec<Value>)> {
+        let (result, params) = self.eval_closure(cv, args)?;
+        Ok((result?, params))
+    }
+
+    fn eval_closure(&mut self, cv: &Rc<ClosureVal>, mut args: Vec<Value>) -> R<(R<Value>, Vec<Value>)> {
         let def = cv.def.clone();
         let fidx = cv.fn_id as usize;
         if fidx >= self.frames.len() {
             return trap("closure called after its frame ended");
         }
-        for (i, a) in args.into_iter().enumerate() {
-            if let Some((slot, _, ty)) = def.params.get(i) {
-                let v = self.coerce(a, ty)?;
-                self.frames[fidx][*slot as usize] = v;
-            }
+        for (arg, (_, _, ty)) in args.iter_mut().zip(&def.params) {
+            *arg = self.coerce(std::mem::take(arg), ty)?;
+        }
+        let key = def.params.first().map(|p| (fidx, p.0));
+        let reentered = key.is_some_and(|k| self.closure_params.contains(&k));
+        if let Some(k) = key {
+            self.closure_params.push(k);
+        }
+        for (arg, (slot, ..)) in args.iter_mut().zip(&def.params) {
+            std::mem::swap(&mut self.frames[fidx][*slot as usize], arg);
+        }
+        if !reentered {
+            args.clear();
         }
         let saved = self.cur;
         self.cur = fidx;
@@ -493,10 +509,18 @@ impl Interp {
         self.cur = saved;
         self.cur_layer = saved_l;
         self.handlers = saved_h;
-        let v = r?;
-        let v = self.coerce(v, &def.ret)?;
-        let params = def.params.iter().map(|p| self.frames[fidx][p.0 as usize].clone()).collect();
-        Ok((v, params))
+        let result = r.and_then(|v| self.coerce(v, &def.ret));
+        if key.is_some() {
+            self.closure_params.pop();
+        }
+        if reentered {
+            for (arg, (slot, ..)) in args.iter_mut().zip(&def.params) {
+                std::mem::swap(&mut self.frames[fidx][*slot as usize], arg);
+            }
+        } else {
+            args.extend(def.params.iter().map(|p| self.frames[fidx][p.0 as usize].clone()));
+        }
+        Ok((result, args))
     }
 
     /// Call any callable value (closure or function reference).
@@ -755,24 +779,18 @@ impl Interp {
             }
             Callee::Value(f) => {
                 let fv = self.eval(f)?;
-                let (vals, places) = self.eval_args(args)?;
-                match &fv {
-                    Value::Closure(c) => {
-                        let c = c.clone();
-                        let (v, finals) = self.call_closure(&c, vals)?;
-                        if args.iter().any(|a| a.mode == Mode::Mut) {
-                            self.write_back(args, &finals, &places)?;
-                        }
-                        Ok(v)
-                    }
-                    Value::Native(_) | Value::Unit | _ => {
-                        if let Some(fid) = fn_ref_id(&fv) {
-                            let (v, _) = self.call_fn(fid, vals)?;
-                            return Ok(v);
-                        }
-                        trap(format!("line {}: calling non-function {}", line, self.debug_value(&fv)))
-                    }
+                if let Some(fid) = fn_ref_id(&fv) {
+                    return self.eval_call(&Callee::Fn(fid), args, line);
                 }
+                let (vals, places) = self.eval_args(args)?;
+                let Value::Closure(c) = &fv else {
+                    return trap(format!("line {}: calling non-function {}", line, self.debug_value(&fv)));
+                };
+                let (result, finals) = self.eval_closure(c, vals)?;
+                if args.iter().any(|a| a.mode == Mode::Mut) {
+                    self.write_back(args, &finals, &places)?;
+                }
+                result
             }
             Callee::Variant(en, var) => {
                 let mut vals = Vec::new();
