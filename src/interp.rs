@@ -3224,3 +3224,247 @@ fn temp_rooted(p: &Place) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> Result<(), String> {
+        let mut prog = Program::new();
+        let src = format!("namespace slices\n{src}");
+        prog.load_source("main.blood", src.as_bytes(), "slices");
+        prog.finish();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        let fid = prog.fn_by_name("slices.main").unwrap();
+        match Interp::new(Rc::new(prog)).call_fn(fid, vec![]) {
+            Ok(_) => Ok(()),
+            Err(Ctrl::Trap(m)) => Err(m),
+            Err(_) => panic!("unexpected control flow"),
+        }
+    }
+
+    #[test]
+    fn mutable_range_writes_back_only_the_selected_elements() {
+        run("
+            fn set(mut a: [i32]) {
+                assert a.len == 2
+                a[0] = 50
+                a[1] = 60
+            }
+            fn main() {
+                let a: [i32; 4] = [7; 4]
+                set(mut a[1..3])
+                assert a == [7, 50, 60, 7]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_byte_ranges_allow_open_and_inclusive_bounds() {
+        run("
+            fn set(mut a: [u8], n: u64) {
+                assert a.len == n
+                if n > 0 { a[0] = 42u8 }
+            }
+            fn main() {
+                let a: [u8; 4] = [0u8; 4]
+                set(mut a[..=0], 1)
+                set(mut a[2..], 2)
+                assert a[0] == 42 && a[1] == 0 && a[2] == 42 && a[3] == 0
+                set(mut a[..], 4)
+                set(mut a[4..], 0)
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_evaluates_indices_once() {
+        run("
+            fn next(mut i: i32) -> i32 {
+                i += 1
+                i
+            }
+            fn set(mut a: [i32]) { a[0] = 50 }
+            fn main() {
+                let rows = [[0; 4]; 2]
+                let i: i32 = 0
+                set(mut rows[next(mut i)][next(mut i)..next(mut i)])
+                assert i == 3
+                assert rows[1][2] == 50
+                assert rows[0][2] == 0
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_sees_changes_from_its_upper_bound() {
+        run("
+            fn modify(mut a: [i32]) -> u64 {
+                a[1] = 9
+                3
+            }
+            fn set(mut a: [i32]) { a[0] = 50 }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                set(mut a[0..modify(mut a)])
+                assert a == [50, 9, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_reads_an_earlier_mutable_argument() {
+        run("
+            fn set(mut pos: u64, mut a: [i32]) {
+                a[0] = 50
+                pos += 1
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 1u64
+                set(mut i, mut a[i..3])
+                assert i == 2
+                assert a == [0, 50, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_evaluates_bounds_in_argument_order() {
+        run("
+            fn next(mut i: u64) -> u64 {
+                i += 1
+                i
+            }
+            fn set(mut a: [i32], n: u64) {
+                assert n == 2
+                a[0] = 50
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 0u64
+                set(mut a[next(mut i)..3], next(mut i))
+                assert i == 2
+                assert a == [0, 50, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn reentrant_calls_keep_their_own_mutable_ranges() {
+        run("
+            fn fill_then(mut a: [i32], again: ||, v: i32) {
+                a[0] = v
+                again()
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 0u64
+                let visit = || {}
+                visit = || {
+                    if i < 2 {
+                        i += 1
+                        fill_then(mut a[i..i+1], visit, i.to_i32())
+                    }
+                }
+                visit()
+                assert a == [0, 1, 2, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn nested_mutable_ranges_are_relative_to_the_previous_window() {
+        run("
+            fn set(mut a: [i32]) { a[0] = 50 }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                set(mut a[1..4][1..2])
+                assert a == [0, 0, 50, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn failing_range_bound_leaves_earlier_arguments_in_place() {
+        run("
+            fn stop() -> u64 fails { i32 } { fail 1 }
+            fn set(mut i: u64, mut a: [i32]) { i = 0 }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 1u64
+                try { set(mut i, mut a[..stop()?]) } catch { _ => {} }
+                assert i == 1
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn failing_callee_writes_back_to_the_original_ranges() {
+        run("
+            fn set(mut a: [i32], mut i: u64, mut b: [i32]) fails { i32 } {
+                a[0] = 50
+                b[0] = 60
+                i += 1
+                fail 1
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 1u64
+                try { set(mut a[..1], mut i, mut a[i..3])? } catch { _ => {} }
+                assert a == [50, 60, 0, 0]
+                assert i == 2
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_cannot_overwrite_the_next_element_by_growing() {
+        for ty in ["i32", "u8"] {
+            let src = format!(
+                "
+                fn grow(mut part: [{ty}]) {{ part.push(88{ty}) }}
+                fn main() {{
+                    let data: [{ty}; 4] = [7{ty}; 4]
+                    grow(mut data[1..3])
+                }}"
+            );
+            assert!(matches!(run(&src), Err(m) if m.contains("slice write-back out of range")), "{ty}");
+        }
+    }
+
+    #[test]
+    fn mutable_range_rejects_invalid_bounds() {
+        for range in ["[-1..1]", "[2..1]", "[0..=2]", "[0..1][0..2]"] {
+            let src = format!(
+                "
+                fn take(mut a: [i32]) {{}}
+                fn main() {{
+                    let a: [i32; 2] = [0; 2]
+                    take(mut a{range})
+                }}"
+            );
+            assert!(matches!(run(&src), Err(m) if m.contains("out of range")), "{range}");
+        }
+    }
+
+    #[test]
+    fn mutable_indices_and_bounds_follow_source_order() {
+        run("
+            fn next(mut i: u64) -> u64 { i += 1; i }
+            fn both(mut x: i32, mut a: [i32]) {
+                x = 30
+                a[0] = 50
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let b: [i32; 4] = [0; 4]
+                let i = 0u64
+                both(mut b[next(mut i)], mut a[next(mut i)..3])
+                assert i == 2
+                assert b[1] == 30
+                assert a[2] == 50
+            }")
+        .unwrap();
+    }
+}
