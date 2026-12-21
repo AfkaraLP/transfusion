@@ -229,6 +229,16 @@ impl Program {
             Item::Fn(f) => {
                 let full = self.full_name(ns, &f.name);
                 let name = join(&full);
+                if let Some(&ItemRef::Fn(id)) = self.items.get(&name) {
+                    let prev = &self.fns[id as usize];
+                    if prev.file.as_ref() != PRELUDE_FILE {
+                        self.errors.push(format!(
+                            "{file}:{}: duplicate function `{name}` (first defined at {}:{})",
+                            f.line, prev.file, prev.decl.line
+                        ));
+                        return;
+                    }
+                }
                 let id = self.fns.len() as u32;
                 self.fns.push(FnDef {
                     name: name.clone(),
@@ -760,6 +770,17 @@ mod tests {
 
         assert!(p.errors.is_empty());
         assert_ne!(p.items["optic.red.sample"], p.items["optic.blue.sample"]);
+    }
+
+    #[test]
+    fn a_function_can_replace_a_prelude_definition_once() {
+        let mut p = Program::default();
+        p.load_source(PRELUDE_FILE, b"namespace std\nfn id(n: u64) -> u64 { n }", "std");
+        p.load_source("id.blood", b"namespace std\nfn id(n: u64) -> u64 { n }", "std");
+        assert!(p.errors.is_empty());
+
+        p.load_source("other.blood", b"namespace std\nfn id() {}", "std");
+        assert_eq!(p.errors, ["other.blood:2: duplicate function `std.id` (first defined at id.blood:2)"]);
     }
 
     #[test]
