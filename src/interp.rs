@@ -3521,6 +3521,34 @@ mod tests {
     }
 
     #[test]
+    fn function_references_write_back_mutable_ranges() {
+        run("
+            fn set(mut a: [i32]) { a[0] = 50 }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let f = set
+                f(mut a[1..3])
+                assert a == [0, 50, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn failing_closures_write_back_mutable_ranges() {
+        run("
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let f = |mut b: [i32]| {
+                    b[0] = 50
+                    fail 1
+                }
+                try { f(mut a[1..3])? } catch { _ => {} }
+                assert a == [0, 50, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
     fn mutable_range_cannot_overwrite_the_next_element_by_growing() {
         for ty in ["i32", "u8"] {
             let src = format!(
@@ -3551,6 +3579,22 @@ mod tests {
     }
 
     #[test]
+    fn mut_method_views_keep_their_start_through_indirect_calls() {
+        run("
+            fn noop(mut a: [i32]) {}
+            fn next(mut i: u64) -> u64 { i += 1; i }
+            fn main() {
+                let a: [i32; 4] = [1,2,3,4]
+                let i = 0u64
+                let f = noop
+                f(mut a.slice_mut(next(mut i), 2))
+                assert i == 1
+                assert a == [1,2,3,4]
+            }")
+        .unwrap();
+    }
+
+    #[test]
     fn mutable_indices_and_bounds_follow_source_order() {
         run("
             fn next(mut i: u64) -> u64 { i += 1; i }
@@ -3566,6 +3610,21 @@ mod tests {
                 assert i == 2
                 assert b[1] == 30
                 assert a[2] == 50
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn recursive_closure_parameters_are_local_to_each_call() {
+        run("
+            fn main() {
+                let a: [i32; 4] = [0,1,2,0]
+                let visit = |mut x: [i32]| {}
+                visit = |mut x: [i32]| {
+                    if x[0] == 1 { visit(mut a[2..3]) }
+                }
+                visit(mut a[1..2])
+                assert a == [0,1,2,0]
             }")
         .unwrap();
     }
