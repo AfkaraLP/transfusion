@@ -771,6 +771,12 @@ impl<'p> Compiler<'p> {
                     let rest = &path[n..];
                     match (r, rest.len()) {
                         (ItemRef::Fn(id), 0) => {
+                            let target = &self.prog.fns[id as usize];
+                            let params = &target.decl.params;
+                            if params.len() != args.len() && !params.iter().any(|p| p.mode == Mode::Variadic) {
+                                let noun = if params.len() == 1 { "argument" } else { "arguments" };
+                                return self.err(line, format!("{} expects {} {noun}, got {}", target.name, params.len(), args.len()));
+                            }
                             let a = self.args(args);
                             return Node::Call(Callee::Fn(id), a, line);
                         }
@@ -1111,5 +1117,47 @@ fn count_binds(p: &ast::Pat) -> u32 {
         ast::Pat::Bind(_) | ast::Pat::BindMode(..) => 1,
         ast::Pat::Tuple(ps) | ast::Pat::Slice(ps) => ps.iter().map(count_binds).sum(),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile(src: &str) -> Vec<String> {
+        let mut p = Program::new();
+        p.load_source("main.blood", src.as_bytes(), "demo");
+        p.finish();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        Compiler::compile_fn(&p, p.fn_by_name("demo.main").unwrap()).1
+    }
+
+    #[test]
+    fn direct_calls_check_arity_at_the_call_site() {
+        let errors = compile(
+            r#"namespace demo
+fn mark(n: u64, show: bool) -> str { if show { "$n" } else { "hidden" } }
+fn main() {
+    let text = "value ${mark(2u64)}"
+    demo.mark(2, true, false)
+}"#,
+        );
+        assert_eq!(errors, ["main.blood:4: demo.mark expects 2 arguments, got 1", "main.blood:5: demo.mark expects 2 arguments, got 3",]);
+    }
+
+    #[test]
+    fn direct_call_check_respects_local_shadowing_and_variadics() {
+        let errors = compile(
+            r#"namespace demo
+fn mark(n: u64, show: bool) -> u64 { n }
+fn sink(n: i32, ...values: i32) {}
+fn main() {
+    mark(1, true)
+    let mark = |x: i32| -> i32 { x + 1 }
+    sink(mark(1))
+    sink(1, 2, 3)
+}"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }
