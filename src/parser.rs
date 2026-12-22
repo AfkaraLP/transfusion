@@ -491,6 +491,7 @@ impl Parser {
     }
 
     fn struct_decl(&mut self, attrs: Vec<Attr>, copy: bool) -> PResult<StructDecl> {
+        let line = self.line();
         let name = self.path()?;
         if self.is_punct("(") {
             // tuple struct
@@ -507,14 +508,14 @@ impl Parser {
             }
             self.expect(")")?;
             self.skip_semis();
-            return Ok(StructDecl { name, fields, copy, attrs, tuple: true });
+            return Ok(StructDecl { line, name, fields, copy, attrs, tuple: true });
         }
         if !self.is_punct("{") {
             self.skip_semis();
-            return Ok(StructDecl { name, fields: vec![], copy, attrs, tuple: false });
+            return Ok(StructDecl { line, name, fields: vec![], copy, attrs, tuple: false });
         }
         let fields = self.field_list()?;
-        Ok(StructDecl { name, fields, copy, attrs, tuple: false })
+        Ok(StructDecl { line, name, fields, copy, attrs, tuple: false })
     }
 
     fn field_list(&mut self) -> PResult<Vec<Field>> {
@@ -544,6 +545,7 @@ impl Parser {
     }
 
     fn enum_decl(&mut self, attrs: Vec<Attr>, copy: bool) -> PResult<EnumDecl> {
+        let line = self.line();
         let name = self.path()?;
         self.expect("{")?;
         self.nl_stack.push(true);
@@ -576,7 +578,7 @@ impl Parser {
         }
         self.nl_stack.pop();
         self.expect("}")?;
-        Ok(EnumDecl { name, variants, copy, attrs })
+        Ok(EnumDecl { line, name, variants, copy, attrs })
     }
 
     fn layer_decl(&mut self, attrs: Vec<Attr>) -> PResult<LayerDecl> {
