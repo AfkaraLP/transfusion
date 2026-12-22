@@ -1714,14 +1714,14 @@ impl<'w> Fx<'w> {
         Ok((t, d))
     }
 
-    /// Evaluate an index into an i32 local, checking it against `bound` (a constant length when
-    /// non-negative, else -(local)-1 holding the length).
-    fn index_value(&mut self, i: &Expr, bound: i64) -> CResult<u32> {
+    fn index_operand(&mut self, i: &Expr) -> CResult<()> {
         let it = self.ty(i, Some(&Ty::Int(IntTy::U64)))?;
         let it = if it.is_lit() { Ty::Int(IntTy::U64) } else { it };
-        self.expr(i, Some(&it))?;
-        let idx = self.local(I32);
-        if int_bits(&it) == 64 {
+        let got = self.expr(i, Some(&it))?;
+        if !got.is_int() && got != Ty::Never {
+            return err(i.line, format!("expected integer index, found {:?}", got));
+        }
+        if int_bits(&got) == 64 {
             // an index beyond u32 is out of bounds
             let wide = self.local(I64);
             self.tee(wide);
@@ -1733,6 +1733,14 @@ impl<'w> Fx<'w> {
             self.get(wide);
             self.op(0xa7);
         }
+        Ok(())
+    }
+
+    /// Evaluate an index into an i32 local, checking it against `bound` (a constant length when
+    /// non-negative, else -(local)-1 holding the length).
+    fn index_value(&mut self, i: &Expr, bound: i64) -> CResult<u32> {
+        self.index_operand(i)?;
+        let idx = self.local(I32);
         self.tee(idx);
         if bound >= 0 {
             self.i32c(bound as i32);
@@ -1939,7 +1947,8 @@ impl<'w> Fx<'w> {
                             self.gen_into(v, &ret, Dest { base: s, off: 0 })?;
                         }
                         None => {
-                            self.expr(v, Some(&ret))?;
+                            let got = self.expr(v, Some(&ret))?;
+                            self.coerce_top(&got, &ret, v.line)?;
                         }
                     }
                 }
@@ -2018,16 +2027,14 @@ impl<'w> Fx<'w> {
         let z = self.local(I32);
         match lo {
             Some(x) => {
-                self.expr(x, Some(&Ty::Int(IntTy::U64)))?;
-                self.op(0xa7);
+                self.index_operand(x)?;
             }
             None => self.i32c(0),
         }
         self.set(a);
         match hi {
             Some(x) => {
-                self.expr(x, Some(&Ty::Int(IntTy::U64)))?;
-                self.op(0xa7);
+                self.index_operand(x)?;
                 if incl {
                     self.i32c(1);
                     self.op(0x6a);
@@ -2044,6 +2051,11 @@ impl<'w> Fx<'w> {
         self.get(len);
         self.op(0x4b);
         self.op(0x72);
+        if incl && hi.is_some() {
+            self.get(z);
+            self.op(0x45);
+            self.op(0x72);
+        }
         self.open(0x04);
         self.trap("slice out of bounds");
         self.end();
@@ -5153,6 +5165,71 @@ fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
     node.stdin.take().unwrap().write_all(&wasm).unwrap();
     assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn shared_locals_widen_at_explicit_returns() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+
+            @export("sum")
+            fn sum(flag: bool) -> i64 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                if flag { return a + b }
+                return a - b
+            }
+        "#,
+        "example.sum",
+        r#"
+            assert.equal(api.sum(1), 3n)
+            assert.equal(api.sum(0), -1n)
+        "#,
+    );
+}
+
+#[test]
+fn shared_locals_are_valid_slice_bounds() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+
+            @export("span")
+            fn span() -> u64 {
+                let lo = 1
+                let hi = 2
+                let _ = take(lo + hi)
+                let a = [3, 4, 5]
+                a[lo..hi].len()
+            }
+
+            @export("closed")
+            fn closed(lo: i32, hi: u64) -> u64 {
+                let a = [3, 4, 5]
+                a[lo..=hi].len()
+            }
+
+            @export("open")
+            fn open(lo: u64, hi: i32) -> u64 {
+                let a = [3, 4, 5]
+                a[lo..hi].len()
+            }
+        "#,
+        "example.span",
+        r#"
+            assert.equal(api.span(), 1n)
+            assert.equal(api.closed(1, 2n), 2n)
+            assert.equal(api.open(1n, 1), 0n)
+            assert.throws(() => api.open(1n << 32n, 1), WebAssembly.RuntimeError)
+            assert.throws(() => api.closed(0, 1n << 32n), WebAssembly.RuntimeError)
+            assert.throws(() => api.closed(0, 0xffff_ffffn), WebAssembly.RuntimeError)
+            assert.throws(() => api.closed(-1, 2n), WebAssembly.RuntimeError)
+        "#,
+    );
 }
 
 #[test]
