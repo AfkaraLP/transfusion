@@ -98,6 +98,12 @@ impl Ty {
             _ => self == other,
         }
     }
+    fn check_mutable_layout(&self, param: &Ty, line: u32) -> CResult<()> {
+        if self.same_element_layout(param) {
+            return Ok(());
+        }
+        err(line, format!("mutable argument has layout {:?}, expected {:?}; specify the parameter type on the binding", self, param))
+    }
     fn concrete(&self) -> Option<Ty> {
         if self.is_lit() || *self == Ty::Never { None } else { Some(self.clone()) }
     }
@@ -4124,6 +4130,7 @@ impl<'w> Fx<'w> {
                     if let Some(i) = self.find(n) {
                         if let Store::Reg(r) = self.locals[i].store.clone() {
                             let t = self.locals[i].ty.clone();
+                            t.check_mutable_layout(pt, e.line)?;
                             let (s, al) = self.w.size_align(&t)?;
                             let o = self.slot(s, al);
                             let d = self.fp_dest(o);
@@ -4135,7 +4142,8 @@ impl<'w> Fx<'w> {
                         }
                     }
                 }
-                let (_, d) = self.mem_of(e, Some(pt))?;
+                let (t, d) = self.mem_of(e, Some(pt))?;
+                t.check_mutable_layout(pt, e.line)?;
                 self.addr(d);
                 continue;
             }
@@ -5165,6 +5173,48 @@ fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
     node.stdin.take().unwrap().write_all(&wasm).unwrap();
     assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn mutable_layout_matches_the_parameter_before_passing_an_address() {
+    for body in [
+        "let a = 1; let b = 2; let _ = take(a + b); inc(mut a, mut b)",
+        "let p = Pair { a: 1, b: 2 }; inc(mut p.a, mut p.b)",
+        "let v: [i32; 2] = [1, 2]; inc(mut v[0], mut v[1])",
+        "let a: i64 = 1; let b: i32 = 2; inc(mut a, mut b)",
+    ] {
+        let source = format!(
+            r#"
+                namespace example
+                struct Pair {{ a: i32, b: i32 }}
+                fn take(n: i32) -> i32 {{ n }}
+                fn inc(mut x: i64, mut y: i64) {{ x += 4294967296; y += 1 }}
+                @export("start")
+                fn start() {{ {body} }}
+            "#
+        );
+        let err = build_example(source.as_bytes(), "example.start").unwrap_err();
+        assert!(err.contains("mutable argument") && err.contains("I64") && err.contains("I32"), "{err}");
+    }
+}
+
+#[test]
+fn mutable_layout_allows_matching_parameters_in_registers_and_memory() {
+    check_exports(
+        br#"
+            namespace example
+            fn inc(mut x: i64, mut y: i64) { x += 4294967296; y += 1 }
+            @export("start")
+            fn start() -> i64 {
+                let x: i64 = 1
+                let v: [i64; 2] = [2, 3]
+                inc(mut x, mut v[0])
+                return x + v[0]
+            }
+        "#,
+        "example.start",
+        "assert.equal(api.start(), 4294967300n)",
+    );
 }
 
 #[test]
