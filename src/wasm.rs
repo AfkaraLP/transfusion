@@ -3453,39 +3453,82 @@ impl<'w> Fx<'w> {
                 _ => return err(line, "a for range needs both ends"),
             };
             let ns = self.ns.clone();
+            let lower = self.ty(lo, None)?.concrete();
+            let upper = self.ty(hi, None)?.concrete();
             let t = match te {
                 Some(te) => self.w.resolve_type(&ns, te, line)?,
-                None => {
-                    let lt = self.ty(lo, None)?;
-                    let ht = self.ty(hi, None)?;
-                    match (lt.concrete(), ht.concrete()) {
-                        (Some(t), _) | (None, Some(t)) => t,
-                        _ => self.infer_from_uses(&name, &Ty::IntLit, &b.stmts).filter(|t| t.is_int()).unwrap_or(Ty::Int(IntTy::I64)),
-                    }
-                }
+                None => lower
+                    .clone()
+                    .or_else(|| upper.clone())
+                    .or_else(|| self.infer_from_uses(&name, &Ty::IntLit, &b.stmts).filter(|t| t.is_int()))
+                    .unwrap_or(Ty::Int(IntTy::I64)),
             };
-            let vt = if int_bits(&t) == 64 { I64 } else { I32 };
+            let bound = |expr: &Expr, ty: Option<Ty>| {
+                ty.unwrap_or_else(|| match (&expr.kind, &t) {
+                    (ExprKind::Int(n, None), Ty::Int(it)) if *n <= it.max() as u128 => t.clone(),
+                    (ExprKind::Int(n, None), _) if *n > i64::MAX as u128 => Ty::Int(IntTy::U64),
+                    _ => Ty::Int(IntTy::I64),
+                })
+            };
+            let lower = bound(lo, lower);
+            let upper = bound(hi, upper);
+            if !lower.is_int() || !upper.is_int() || !t.is_int() {
+                return err(line, "for range needs integer bounds and binding");
+            }
+            let (domain, mixed) = operation_type(&lower, &upper);
+            let counter = if mixed {
+                Ty::Int(IntTy::U64)
+            } else if int_bits(&domain) < 32 {
+                Ty::Int(if signed(&domain) { IntTy::I32 } else { IntTy::U32 })
+            } else {
+                domain
+            };
+            let vt = if int_bits(&counter) == 64 { I64 } else { I32 };
             let i = self.local(vt);
             let end = self.local(vt);
-            let g = self.expr(lo, Some(&t))?;
-            self.coerce_top(&g, &t, line)?;
-            self.set(i);
-            let g = self.expr(hi, Some(&t))?;
-            self.coerce_top(&g, &t, line)?;
-            self.set(end);
+            for (expr, ty, dest) in [(lo, &lower, i), (hi, &upper, end)] {
+                let got = self.expr(expr, Some(ty))?;
+                self.coerce_operand(&got, &counter, line)?;
+                self.set(dest);
+            }
             self.open(0x02);
             let brk = self.depth;
+            let negative = if mixed && signed(&lower) {
+                let flag = self.local(I32);
+                self.get(i);
+                self.i64c(0);
+                self.op(0x53);
+                self.set(flag);
+                Some(flag)
+            } else {
+                if mixed {
+                    self.get(end);
+                    self.i64c(0);
+                    self.op(0x53);
+                    self.br_if(brk);
+                }
+                None
+            };
             self.open(0x03);
             let top = self.depth;
-            self.get(i);
-            self.get(end);
-            let cmp = if *incl { ">" } else { ">=" };
-            self.compare(cmp, &t, line)?;
-            self.br_if(brk);
+            let exit_if = |fx: &mut Self, cmp: &str| -> CResult<()> {
+                fx.get(i);
+                fx.get(end);
+                fx.compare(cmp, &counter, line)?;
+                if let Some(flag) = negative {
+                    fx.get(flag);
+                    fx.op(0x45);
+                    fx.op(0x71);
+                }
+                fx.br_if(brk);
+                Ok(())
+            };
+            exit_if(self, if *incl { ">" } else { ">=" })?;
             self.open(0x02);
             let cont = self.depth;
-            let v = self.local(vt);
+            let v = self.local(if int_bits(&t) == 64 { I64 } else { I32 });
             self.get(i);
+            self.convert(&counter, &t, line)?;
             self.set(v);
             self.declare(&name, t.clone(), Store::Reg(v));
             self.loops.push(LoopCx { label: label.clone(), brk, cont, result: None });
@@ -3497,10 +3540,7 @@ impl<'w> Fx<'w> {
             self.end();
             if *incl {
                 // stop after the last value without stepping past the type's range
-                self.get(i);
-                self.get(end);
-                self.compare("==", &t, line)?;
-                self.br_if(brk);
+                exit_if(self, "==")?;
             }
             self.get(i);
             if vt == I64 {
@@ -3511,6 +3551,14 @@ impl<'w> Fx<'w> {
                 self.op(0x6a);
             }
             self.set(i);
+            if let Some(flag) = negative {
+                self.get(flag);
+                self.get(i);
+                self.op(0x50);
+                self.op(0x45);
+                self.op(0x71);
+                self.set(flag);
+            }
             self.br(top);
             self.end();
             self.end();
@@ -5194,6 +5242,65 @@ fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
     node.stdin.take().unwrap().write_all(&wasm).unwrap();
     assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn for_ranges_compare_endpoints_before_converting_the_loop_variable() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared() -> i32 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                for i in a..4294967296i64 { return 1 }
+                0
+            }
+            @export("wide")
+            fn wide(lo: i32, hi: i64) -> i32 {
+                let n: i32 = 0
+                for i in lo..=hi {
+                    n += 1
+                    if n > 4 { break }
+                }
+                n
+            }
+            @export("signed")
+            fn signed(lo: i64, hi: u64) -> i32 {
+                let n: i32 = 0
+                for i in lo..=hi {
+                    n += 1
+                    if n > 4 { break }
+                }
+                n
+            }
+            @export("unsigned")
+            fn unsigned(lo: u64, hi: i32) -> i32 {
+                for i in lo..hi { return 1 }
+                0
+            }
+            @export("narrow")
+            fn narrow(lo: u8, hi: u32) -> i64 {
+                let sum: i64 = 0
+                for i in lo..hi { sum += i as i64 }
+                sum
+            }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), 1)
+            assert.equal(api.wide(2147483647, 2147483648n), 2)
+            assert.equal(api.wide(0, -4294967296n), 0)
+            assert.equal(api.signed(-2n, 1n), 4)
+            assert.equal(api.signed(-1n, -1n), 5)
+            assert.equal(api.signed(9223372036854775807n, 9223372036854775808n), 2)
+            assert.equal(api.unsigned(1n, -1), 0)
+            assert.equal(api.unsigned(0n, 1), 1)
+            assert.equal(api.narrow(254, 258), 510n)
+        "#,
+    );
 }
 
 #[test]
