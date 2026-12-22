@@ -86,6 +86,105 @@ pub fn start_profiler() {
     }
 }
 
+pub struct ParamBinding {
+    slot: u32,
+    value: RefCell<Value>,
+}
+
+impl ParamBinding {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+}
+
+type SavedParams = std::collections::HashMap<usize, (std::sync::Weak<ParamBinding>, Option<Value>)>;
+
+#[derive(Clone, Default)]
+struct ClosureParams {
+    active: Vec<(usize, Vec<Rc<ParamBinding>>)>,
+    saved: Vec<SavedParams>,
+}
+
+impl ClosureParams {
+    fn fork(&self) -> Self {
+        let mut child = self.clone();
+        for frame in &mut child.saved {
+            frame.retain(|_, (key, value)| {
+                let Some(binding) = key.upgrade() else { return false };
+                value.get_or_insert_with(|| binding.value.borrow().clone());
+                true
+            });
+        }
+        child
+    }
+
+    fn current(&self, frame: usize) -> &[Rc<ParamBinding>] {
+        self.active.iter().rev().find(|(f, _)| *f == frame).map_or(&[], |(_, scope)| scope)
+    }
+
+    fn capture(&self, frame: usize, slots: &[u32]) -> Vec<Rc<ParamBinding>> {
+        self.current(frame).iter().filter(|b| slots.contains(&b.slot)).cloned().collect()
+    }
+
+    fn registry(&mut self, index: usize) -> &mut SavedParams {
+        if self.saved.len() <= index {
+            self.saved.resize_with(index + 1, SavedParams::new);
+        }
+        &mut self.saved[index]
+    }
+
+    fn exchange(&mut self, index: usize, frame: &mut [Value], scope: &[Rc<ParamBinding>]) {
+        for p in scope {
+            let saved = self.registry(index);
+            let (_, local) = saved.entry(p.key()).or_insert_with(|| (Rc::downgrade(p), Some(p.value.borrow().clone())));
+            let slot = &mut frame[p.slot as usize];
+            if let Some(copy) = local {
+                std::mem::swap(slot, copy);
+            } else {
+                std::mem::swap(slot, &mut *p.value.borrow_mut());
+            }
+        }
+    }
+
+    fn enter(&mut self, frame: &mut [Value], cv: &ClosureVal, args: &mut Vec<Value>) -> R<()> {
+        let index = cv.fn_id as usize;
+        if cv.def.params.last().is_some_and(|p| p.0 as usize >= frame.len()) || cv.params.iter().any(|b| b.slot as usize >= frame.len()) {
+            return trap("closure called after its frame ended");
+        }
+        self.exchange(index, frame, &self.current(index).to_vec());
+        let mut active = cv.params.clone();
+        for &slot in &cv.def.captured {
+            let binding = Rc::new(ParamBinding { slot, value: RefCell::new(Value::Unit) });
+            let saved = self.registry(index);
+            if saved.len() == saved.capacity() {
+                saved.retain(|_, (key, _)| key.strong_count() != 0);
+            }
+            saved.insert(binding.key(), (Rc::downgrade(&binding), None));
+            active.push(binding);
+        }
+        self.exchange(index, frame, &active);
+        args.resize(cv.def.params.len(), Value::Unit);
+        for (arg, (slot, ..)) in args.iter_mut().zip(&cv.def.params) {
+            std::mem::swap(&mut frame[*slot as usize], arg);
+        }
+        self.active.push((index, active));
+        Ok(())
+    }
+
+    fn leave(&mut self, frame: &mut [Value], cv: &ClosureVal, args: &mut [Value]) {
+        let (index, active) = self.active.pop().unwrap();
+        for (arg, (slot, ..)) in args.iter_mut().zip(&cv.def.params) {
+            std::mem::swap(&mut frame[*slot as usize], arg);
+        }
+        for &slot in &cv.def.captured {
+            let offset = (slot - cv.def.params[0].0) as usize;
+            frame[slot as usize] = args[offset].clone();
+        }
+        self.exchange(index, frame, &active);
+        self.exchange(index, frame, &self.current(index).to_vec());
+    }
+}
+
 pub struct Interp {
     /// The `mut` parameters' values when a call failed: passed by reference, their changes stay.
     pub err_finals: Option<Vec<Value>>,
@@ -106,7 +205,7 @@ pub struct Interp {
     pub wrap: bool,
     pub scope_tasks: Vec<Vec<Value>>,
     pub stack: Vec<u32>,
-    closure_params: Vec<(usize, u32)>,
+    closure_params: ClosureParams,
 }
 
 thread_local! {
@@ -143,7 +242,7 @@ impl Interp {
             wrap: false,
             scope_tasks: vec![],
             stack: vec![],
-            closure_params: Vec::new(),
+            closure_params: ClosureParams::default(),
         }
     }
 
@@ -180,7 +279,7 @@ impl Interp {
             wrap: self.wrap,
             scope_tasks: vec![],
             stack: self.stack.clone(),
-            closure_params: Vec::new(),
+            closure_params: self.closure_params.fork(),
         }
     }
 
@@ -360,7 +459,7 @@ impl Interp {
         self.cur = self.frames.len() - 1;
         let r = f(self);
         self.cur = saved;
-        let frame = self.frames.pop().unwrap();
+        let frame = self.pop_frame();
         self.free_frame(frame);
         r
     }
@@ -370,6 +469,12 @@ impl Interp {
         let mut f = self.spare_frames.pop().unwrap_or_default();
         f.resize(n, Value::Unit);
         f
+    }
+
+    pub fn pop_frame(&mut self) -> Vec<Value> {
+        let values = self.frames.pop().unwrap();
+        self.closure_params.saved.truncate(self.frames.len());
+        values
     }
 
     fn free_frame(&mut self, mut f: Vec<Value>) {
@@ -438,7 +543,7 @@ impl Interp {
         }
         self.cur = saved;
         self.wrap = saved_wrap;
-        let mut frame = self.frames.pop().unwrap();
+        let mut frame = self.pop_frame();
         self.stack.pop();
         self.depth -= 1;
         if let Err(Ctrl::Trap(m)) = &mut res {
@@ -486,17 +591,7 @@ impl Interp {
         for (arg, (_, _, ty)) in args.iter_mut().zip(&def.params) {
             *arg = self.coerce(std::mem::take(arg), ty)?;
         }
-        let key = def.params.first().map(|p| (fidx, p.0));
-        let reentered = key.is_some_and(|k| self.closure_params.contains(&k));
-        if let Some(k) = key {
-            self.closure_params.push(k);
-        }
-        for (arg, (slot, ..)) in args.iter_mut().zip(&def.params) {
-            std::mem::swap(&mut self.frames[fidx][*slot as usize], arg);
-        }
-        if !reentered {
-            args.clear();
-        }
+        self.closure_params.enter(&mut self.frames[fidx], cv, &mut args)?;
         let saved = self.cur;
         self.cur = fidx;
         let saved_l = std::mem::replace(&mut self.cur_layer, cv.layer.clone());
@@ -510,16 +605,7 @@ impl Interp {
         self.cur_layer = saved_l;
         self.handlers = saved_h;
         let result = r.and_then(|v| self.coerce(v, &def.ret));
-        if key.is_some() {
-            self.closure_params.pop();
-        }
-        if reentered {
-            for (arg, (slot, ..)) in args.iter_mut().zip(&def.params) {
-                std::mem::swap(&mut self.frames[fidx][*slot as usize], arg);
-            }
-        } else {
-            args.extend(def.params.iter().map(|p| self.frames[fidx][p.0 as usize].clone()));
-        }
+        self.closure_params.leave(&mut self.frames[fidx], cv, &mut args);
         Ok((result, args))
     }
 
@@ -1908,6 +1994,7 @@ impl Interp {
                 layer: self.cur_layer.clone(),
                 handlers: self.handlers.clone(),
                 fn_id: self.cur as u32,
+                params: self.closure_params.capture(self.cur, &def.outer),
             }))),
             Node::Interp(segs) => {
                 let mut out = Vec::new();
@@ -2386,7 +2473,7 @@ impl Interp {
                 }
                 self.cur_layer = saved_l;
                 self.cur = saved;
-                let vars = self.frames.pop().unwrap();
+                let vars = self.pop_frame();
                 *inst.vars.borrow_mut() = vars;
                 res?;
                 for s in imps {
@@ -2433,7 +2520,7 @@ impl Interp {
                 let _ = self.eval(node);
                 self.cur_layer = saved_l;
                 self.cur = saved_c;
-                self.frames.pop();
+                self.pop_frame();
             }
             let _ = li;
         }
@@ -3819,6 +3906,186 @@ mod tests {
                 assert a[2] == 50
             }")
         .unwrap();
+    }
+
+    #[test]
+    fn captured_closure_parameter_survives_recursive_returns() {
+        run("
+            fn main() {
+                let saved = || 99
+                let visit = |n: i32| {}
+                visit = |n: i32| {
+                    if n == 0 { saved = || n }
+                    else {
+                        visit(n - 1)
+                        assert saved() == 0
+                        assert n > 0
+                    }
+                }
+                visit(2)
+                assert saved() == 0
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn captured_parameters_are_shared_only_with_sibling_closures() {
+        run("
+            fn main() {
+                let earlier = || 99
+                let update = || {}
+                let later = || 99
+                let install = |n: i32| {
+                    if n == 1 {
+                        earlier = || n
+                        update = || { n += 5 }
+                        n += 1
+                        assert earlier() == 2
+                    } else {
+                        later = || n
+                        update()
+                        assert n == 3
+                        assert earlier() == 7
+                    }
+                }
+                install(1)
+                install(3)
+                update()
+                assert earlier() == 12
+                assert later() == 3
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn captured_closure_parameters_follow_the_lexical_parent() {
+        run("
+            fn main() {
+                let read = || 0
+                let install = |x: i32| {
+                    let nested = |y: i32| {
+                        if y < 5 { read = || x * 10 + y }
+                    }
+                    nested(x + 1)
+                }
+                install(2)
+                install(8)
+                assert read() == 23
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn captured_closure_parameters_fork_with_their_owning_frame() {
+        run("
+            fn main() {
+                let read = || 0
+                let bump = || {}
+                let save = |x: i32| {
+                    read = || x
+                    bump = || { x += 2 }
+                    let child = fork {
+                        bump()
+                        read() == 5 && x == 5
+                    }
+                    assert (child.join_ok() ?? false)
+                    assert x == 3
+                }
+                save(3)
+                let child = fork {
+                    bump()
+                    read() == 5
+                }
+                assert (child.join_ok() ?? false)
+                assert read() == 3
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn recursive_closure_mutations_and_captures_use_the_same_parameter() {
+        run("
+            fn main() {
+                let a: [i32; 4] = [0,1,2,0]
+                let save = || 99
+                let bump = || {}
+                let visit = |mut x: [i32]| {}
+                visit = |mut x: [i32]| {
+                    if x[0] == 1 {
+                        bump = || { x[0] += 10 }
+                        visit(mut a[2..3])
+                        assert x[0] == 11
+                        assert save() == 20
+                    } else {
+                        save = || x[0]
+                        bump()
+                        x[0] *= 10
+                    }
+                }
+                visit(mut a[1..2])
+                assert a == [0,11,20,0]
+                assert save() == 20
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn captured_closure_can_cross_a_task_boundary() {
+        run("
+            fn main() {
+                let read = |n: i32| {
+                    let child = fork { || n }
+                    let f = child.join_ok() ?? (|| 99)
+                    assert f() == n
+                }
+                read(7)
+                let make = |n: i32| { || n }
+                let child = fork { make(8) }
+                let f = child.join_ok() ?? (|| 99)
+                assert f() == 8
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn joined_callback_does_not_share_mutations_with_a_second_task() {
+        run("
+            fn main() {
+                let make = |n: i32| { || { n += 1; n } }
+                let first = fork { make(7) }
+                let counter = first.join_ok() ?? (|| 99)
+                let second = fork { counter() }
+                assert (second.join_ok() ?? 99) == 8
+                assert counter() == 8
+                let third = fork { counter() }
+                assert (third.join_ok() ?? 99) == 9
+                assert counter() == 9
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn discarded_callback_does_not_retain_its_own_parameter() {
+        let mut prog = Program::new();
+        let source = b"namespace captures
+            fn make() -> || -> u8 {
+                let process = |cb: || -> u8, data: [u8]| {
+                    let run = || cb()
+                    assert run() == 99u8
+                    cb = || data[0]
+                    assert run() == 2u8
+                    cb
+                }
+                process(|| 99u8, [2u8])
+            }";
+        prog.load_source("main.blood", source, "captures");
+        prog.finish();
+        let fid = prog.fn_by_name("captures.make").unwrap();
+        let mut it = Interp::new(Rc::new(prog));
+        let Ok((Value::Closure(cb), _)) = it.call_fn(fid, vec![]) else { panic!("expected callback") };
+        let weak = Rc::downgrade(&cb);
+        drop(cb);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

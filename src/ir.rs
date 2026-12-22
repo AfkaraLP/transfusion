@@ -22,6 +22,8 @@ pub struct LayerInit {
 }
 
 pub struct ClosureDef {
+    pub captured: Vec<u32>,
+    pub outer: Vec<u32>,
     pub params: Vec<(u32, Mode, RType)>,
     pub ret: RType,
     pub body: Node,

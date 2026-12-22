@@ -387,7 +387,7 @@ fn cmd_test(root: &Path, filter: Option<String>, files: Vec<String>) -> i32 {
             it.depth = 0;
             let r = it.eval(&cf.body);
             it.cur = saved;
-            it.frames.pop();
+            it.pop_frame();
             match r {
                 Ok(_) | Err(Ctrl::Return(_)) => {}
                 Err(e) => {

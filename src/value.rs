@@ -203,6 +203,7 @@ pub struct ClosureVal {
     pub layer: Option<Rc<crate::interp::LayerInst>>,
     pub handlers: crate::interp::Handlers,
     pub fn_id: u32,
+    pub params: Vec<Rc<crate::interp::ParamBinding>>,
 }
 
 impl std::fmt::Debug for ClosureVal {
