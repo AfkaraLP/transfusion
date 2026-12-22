@@ -746,6 +746,19 @@ fn settle(t: Ty) -> Ty {
     }
 }
 
+fn operation_type(left: &Ty, right: &Ty) -> (Ty, bool) {
+    if let (Ty::Int(a), Ty::Int(b)) = (left, right) {
+        if a.signed() != b.signed() {
+            let mixed_u64 = *a == IntTy::U64 || *b == IntTy::U64;
+            return (Ty::Int(if *a == IntTy::U64 { IntTy::U64 } else { IntTy::I64 }), mixed_u64);
+        }
+        if b.bits() == 64 {
+            return (right.clone(), false);
+        }
+    }
+    (left.clone(), false)
+}
+
 fn is_arith(op: &str) -> bool {
     matches!(op, "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^")
 }
@@ -2214,19 +2227,11 @@ impl<'w> Fx<'w> {
             _ => {}
         }
         let result = self.operand_type(a, b, if is_cmp(op) { None } else { want })?;
-        let mut operation = result.clone();
-        let mut mixed_u64 = false;
-        if let Ty::Int(left) = result
-            && !self.is_literal(b)
-            && let Ty::Int(right) = self.ty(b, Some(&result))?
-        {
-            if left.signed() != right.signed() {
-                mixed_u64 = left == IntTy::U64 || right == IntTy::U64;
-                operation = Ty::Int(if left == IntTy::U64 { IntTy::U64 } else { IntTy::I64 });
-            } else if right.bits() == 64 {
-                operation = Ty::Int(right);
-            }
-        }
+        let (operation, mixed_u64) = if result.is_int() && !self.is_literal(b) {
+            operation_type(&result, &self.ty(b, Some(&result))?)
+        } else {
+            (result.clone(), false)
+        };
         for operand in [a, b] {
             let got = self.expr(operand, Some(&result))?;
             if got.is_lit() && (operation.is_float() || (operation.is_int() && got.is_int())) {
@@ -2344,6 +2349,26 @@ impl<'w> Fx<'w> {
         self.op(0x7d);
         self.set(value);
         self.end();
+    }
+
+    fn compare_pair(&mut self, op: &str, left: &Ty, right: &Ty, line: u32) -> CResult<()> {
+        if !left.is_int() || !right.is_int() {
+            self.coerce_top(right, left, line)?;
+            return self.compare(op, left, line);
+        }
+        let (domain, mixed_u64) = operation_type(left, right);
+        if int_bits(&domain) == 64 {
+            if int_bits(right) < 64 {
+                self.convert(right, &domain, line)?;
+            }
+            if int_bits(left) < 64 {
+                let b = self.local(I64);
+                self.set(b);
+                self.convert(left, &domain, line)?;
+                self.get(b);
+            }
+        }
+        if mixed_u64 { self.mixed_u64(op, signed(left), line) } else { self.compare(op, &domain, line) }
     }
 
     fn compare(&mut self, op: &str, t: &Ty, line: u32) -> CResult<()> {
@@ -3691,30 +3716,29 @@ impl<'w> Fx<'w> {
                 match self.w.prog.lookup(&self.ns, &[n.clone()]) {
                     Some((ItemRef::Const(_), 1)) if self.w.class(t) != Class::Agg => {
                         self.scrut_load(s, t)?;
-                        self.gen_path(&[n.clone()], line, Some(t))?;
-                        self.compare("==", t, line)?;
+                        let bound = self.gen_path(&[n.clone()], line, Some(t))?;
+                        self.compare_pair("==", t, &bound, line)?;
                     }
                     _ => self.i32c(1),
                 }
             }
             Pat::Lit(e) => {
                 self.scrut_load(s, t)?;
-                let g = self.expr(e, Some(t))?;
-                self.coerce_top(&g, t, line)?;
-                self.compare("==", t, line)?;
+                let bound = self.expr(e, Some(t))?;
+                self.compare_pair("==", t, &bound, line)?;
             }
             Pat::Range(lo, hi, incl) => {
                 let mut parts = 0;
                 if let Some(lo) = lo {
                     self.scrut_load(s, t)?;
-                    self.expr(lo, Some(t))?;
-                    self.compare(">=", t, line)?;
+                    let bound = self.expr(lo, Some(t))?;
+                    self.compare_pair(">=", t, &bound, line)?;
                     parts += 1;
                 }
                 if let Some(hi) = hi {
                     self.scrut_load(s, t)?;
-                    self.expr(hi, Some(t))?;
-                    self.compare(if *incl { "<=" } else { "<" }, t, line)?;
+                    let bound = self.expr(hi, Some(t))?;
+                    self.compare_pair(if *incl { "<=" } else { "<" }, t, &bound, line)?;
                     parts += 1;
                 }
                 match parts {
@@ -3737,8 +3761,8 @@ impl<'w> Fx<'w> {
                     None => {
                         // a constant path
                         self.scrut_load(s, t)?;
-                        self.gen_path(path, line, Some(t))?;
-                        self.compare("==", t, line)?;
+                        let bound = self.gen_path(path, line, Some(t))?;
+                        self.compare_pair("==", t, &bound, line)?;
                         return Ok(());
                     }
                 };
@@ -5214,6 +5238,53 @@ fn mutable_layout_allows_matching_parameters_in_registers_and_memory() {
         "#,
         "example.start",
         "assert.equal(api.start(), 4294967300n)",
+    );
+}
+
+#[test]
+fn pattern_width_keeps_numeric_bounds_and_literals_in_range() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared() -> i32 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                match a { 0i64..2i64 => 1, _ => 0 }
+            }
+            @export("bounds")
+            fn bounds(x: i32) -> i32 {
+                match x {
+                    4294967297i64 => 1,
+                    1i64..4294967296i64 => 2,
+                    -4294967296i64..=-1i64 => 3,
+                    _ => 4,
+                }
+            }
+            @export("unsigned")
+            fn unsigned(x: u64) -> i32 {
+                match x { -3i32..=1i32 => 1, _ => 2 }
+            }
+            @export("signed")
+            fn signed(x: i32) -> i32 {
+                match x { 0u64..=18446744073709551615u64 => 1, _ => 2 }
+            }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), 1)
+            assert.equal(api.bounds(1), 2)
+            assert.equal(api.bounds(2147483647), 2)
+            assert.equal(api.bounds(-1), 3)
+            assert.equal(api.bounds(-2147483648), 3)
+            assert.equal(api.bounds(0), 4)
+            assert.equal(api.unsigned(0n), 1)
+            assert.equal(api.unsigned(-1n), 2)
+            assert.equal(api.signed(-1), 2)
+            assert.equal(api.signed(1), 1)
+        "#,
     );
 }
 
