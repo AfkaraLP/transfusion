@@ -1102,7 +1102,7 @@ impl<'w> Fx<'w> {
         self.restore(s);
         let t = r?;
         // literal-only expressions keep their literal type so callers can retype them
-        let t = if self.is_literal(e) && want.and_then(|w| w.concrete()).is_none() {
+        let t = if (self.is_literal(e) || self.untyped_arithmetic(e)) && want.and_then(|w| w.concrete()).is_none() {
             if t.is_float() {
                 Ty::FloatLit
             } else if t.is_int() {
@@ -2198,6 +2198,12 @@ impl<'w> Fx<'w> {
         let ot = self.operand_type(a, b, if is_cmp(op) { None } else { want })?;
         for operand in [a, b] {
             let got = self.expr(operand, Some(&ot))?;
+            if got.is_lit() && (ot.is_float() || (ot.is_int() && got.is_int())) {
+                continue;
+            }
+            if got.is_int() && ot.is_int() && self.w.class(&got) == self.w.class(&ot) {
+                continue;
+            }
             self.coerce_top(&got, &ot, operand.line)?;
         }
         if is_cmp(op) {
@@ -5029,6 +5035,75 @@ fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
     node.stdin.take().unwrap().write_all(&wasm).unwrap();
     assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn binary_operands_keep_their_full_values() {
+    let src = br#"
+        namespace example
+
+        @export("before")
+        fn before(big: u32) -> bool {
+            let small: u8 = 1
+            small < big
+        }
+
+        @export("add")
+        fn add(big: u16) -> u8 {
+            let small: u8 = 10
+            small + big
+        }
+
+        @export("signed")
+        fn signed(big: i32) -> bool {
+            let small: i8 = -1
+            small > big
+        }
+    "#;
+    check_exports(
+        src,
+        "example.before",
+        r#"
+        assert.equal(api.before(256), 1)
+        assert.equal(api.before(0), 0)
+        assert.equal(api.signed(-256), 1)
+        assert.equal(api.signed(255), 0)
+        assert.equal(api.add(245), 255)
+        assert.throws(() => api.add(256), WebAssembly.RuntimeError)
+    "#,
+    );
+}
+
+#[test]
+fn dependent_float_initializers_keep_literal_constraints() {
+    let src = br#"
+        namespace example
+
+        fn take(n: f64) -> f64 { n }
+        fn narrow(n: f32) -> f32 { n }
+
+        @export("sum")
+        fn sum() -> f64 {
+            let a = 1
+            let b = a + 2.5
+            take(a + b)
+        }
+
+        @export("reverse")
+        fn reverse() -> f32 {
+            let a = 1
+            let b = 2.5 + a
+            narrow(b + a)
+        }
+    "#;
+    check_exports(
+        src,
+        "example.sum",
+        r#"
+        assert.equal(api.sum(), 4.5)
+        assert.equal(api.reverse(), 4.5)
+    "#,
+    );
 }
 
 #[test]
