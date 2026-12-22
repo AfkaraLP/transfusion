@@ -2691,16 +2691,16 @@ impl<'w> Fx<'w> {
                 self.coerce_top(&got, t, line)
             }
             ExprKind::Block(b) => {
-                self.gen_block(b, Some(t), Some(d))?;
-                Ok(())
+                let got = self.gen_block(b, Some(t), Some(d))?;
+                self.coerce_top(&got, t, line)
             }
             ExprKind::If(c, th, els) => {
-                self.gen_if(c, th, els.as_deref(), Some(t), Some(d))?;
-                Ok(())
+                let got = self.gen_if(c, th, els.as_deref(), Some(t), Some(d))?;
+                self.coerce_top(&got, t, line)
             }
             ExprKind::Match(s, arms) => {
-                self.gen_match(s, arms, Some(t), Some(d), line)?;
-                Ok(())
+                let got = self.gen_match(s, arms, Some(t), Some(d), line)?;
+                self.coerce_top(&got, t, line)
             }
             ExprKind::Attributed(attrs, x) => {
                 let saved = self.wrap;
@@ -5114,7 +5114,9 @@ fn an_existing_array_cannot_change_its_stride() {
 
 #[test]
 fn slice_literals_check_the_shape_of_each_element() {
-    for argument in ["[(1, 2, 3)]", "[(1, 2), (3,)]", "[1]", "[bad; 0]", "[second(); 0]", "[1; 0]"] {
+    for argument in
+        ["[(1, 2, 3)]", "[(1, 2), (3,)]", "[1]", "[{ () }]", "[if true { () } else { (1, 2) }]", "[bad; 0]", "[second(); 0]", "[1; 0]"]
+    {
         let src = format!(
             r#"
             namespace example
