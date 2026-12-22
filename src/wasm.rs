@@ -287,12 +287,16 @@ impl Wasm {
         if let ExprKind::Int(v, _) = &e.kind {
             return Ok(*v as u64);
         }
+        self.const_integer(ns, e).map(|v| v as u64)
+    }
+
+    fn const_integer(&mut self, ns: &[String], e: &Expr) -> CResult<i128> {
         let (node, nslots, errs) = crate::compile::Compiler::compile_expr_standalone(&self.prog, ns, e, "<len>");
         if !errs.is_empty() {
             return err(e.line, errs.join("; "));
         }
         let v = self.it.eval_standalone(&node, nslots).map_err(|_| format!("line {}: cannot evaluate a length", e.line))?;
-        v.as_int().map(|x| x as u64).ok_or_else(|| format!("line {}: a length must be an integer", e.line))
+        v.as_int().ok_or_else(|| format!("line {}: a length must be an integer", e.line))
     }
 
     fn struct_layout(&mut self, id: u32) -> CResult<Rc<StructLayout>> {
@@ -761,6 +765,16 @@ fn operation_type(left: &Ty, right: &Ty) -> (Ty, bool) {
 
 fn is_arith(op: &str) -> bool {
     matches!(op, "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^")
+}
+
+fn integer_arithmetic(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(n, None) => *n <= u64::MAX as u128,
+        ExprKind::Unary("-", x) => integer_arithmetic(x),
+        ExprKind::Binary(op, a, b) if is_arith(op) || matches!(*op, "<<" | ">>") => integer_arithmetic(a) && integer_arithmetic(b),
+        ExprKind::Block(b) => matches!(&b.stmts[..], [Stmt::Expr(x)] if integer_arithmetic(x)),
+        _ => false,
+    }
 }
 
 fn is_cmp(op: &str) -> bool {
@@ -3463,15 +3477,25 @@ impl<'w> Fx<'w> {
                     .or_else(|| self.infer_from_uses(&name, &Ty::IntLit, &b.stmts).filter(|t| t.is_int()))
                     .unwrap_or(Ty::Int(IntTy::I64)),
             };
-            let bound = |expr: &Expr, ty: Option<Ty>| {
-                ty.unwrap_or_else(|| match (&expr.kind, &t) {
-                    (ExprKind::Int(n, None), Ty::Int(it)) if *n <= it.max() as u128 => t.clone(),
-                    (ExprKind::Int(n, None), _) if *n > i64::MAX as u128 => Ty::Int(IntTy::U64),
+            let mut bound = |expr: &Expr, ty: Option<Ty>| {
+                if let Some(ty) = ty {
+                    return (ty, None);
+                }
+                let value = match &expr.kind {
+                    ExprKind::Int(n, None) => Some(*n as i128),
+                    _ if integer_arithmetic(expr) => self.w.const_integer(&ns, expr).ok(),
+                    _ => None,
+                };
+                let ty = match (value, &t) {
+                    (Some(n), Ty::Int(it)) if (it.min()..=it.max()).contains(&n) => t.clone(),
+                    (Some(n), _) if n > i64::MAX as i128 => Ty::Int(IntTy::U64),
+                    (None, Ty::Int(IntTy::U64)) if self.is_literal(expr) => t.clone(),
                     _ => Ty::Int(IntTy::I64),
-                })
+                };
+                (ty, value)
             };
-            let lower = bound(lo, lower);
-            let upper = bound(hi, upper);
+            let (lower, low) = bound(lo, lower);
+            let (upper, high) = bound(hi, upper);
             if !lower.is_int() || !upper.is_int() || !t.is_int() {
                 return err(line, "for range needs integer bounds and binding");
             }
@@ -3486,9 +3510,17 @@ impl<'w> Fx<'w> {
             let vt = if int_bits(&counter) == 64 { I64 } else { I32 };
             let i = self.local(vt);
             let end = self.local(vt);
-            for (expr, ty, dest) in [(lo, &lower, i), (hi, &upper, end)] {
-                let got = self.expr(expr, Some(ty))?;
-                self.coerce_operand(&got, &counter, line)?;
+            for (expr, ty, value, dest) in [(lo, &lower, low, i), (hi, &upper, high, end)] {
+                if let Some(n) = value {
+                    if vt == I64 {
+                        self.i64c(n as i64);
+                    } else {
+                        self.i32c(n as i32);
+                    }
+                } else {
+                    let got = self.expr(expr, Some(ty))?;
+                    self.coerce_operand(&got, &counter, line)?;
+                }
                 self.set(dest);
             }
             self.open(0x02);
@@ -5269,6 +5301,75 @@ fn narrow_bitwise_results_do_not_leak_upper_register_bits() {
             assert.equal(api.toggle(1, 128), -127)
             assert.equal(api.clear(-1, 65535), -1)
             assert.equal(api.both(1, 65536), 1)
+        "#,
+    );
+}
+
+#[test]
+fn unsigned_range_endpoints_keep_context_inside_literal_arithmetic() {
+    check_exports(
+        br#"
+            namespace example
+            @export("high")
+            fn high() -> i32 {
+                let n: i32 = 0
+                for i: u64 in 9223372036854775808..(9223372036854775808 + 2) {
+                    n += 1
+                    if n > 3 { break }
+                }
+                n
+            }
+            @export("top")
+            fn top() -> i32 {
+                let n: i32 = 0
+                for i: u64 in (18446744073709551615 - 1)..=18446744073709551615 {
+                    n += 1
+                    if n > 3 { break }
+                }
+                n
+            }
+            @export("negative")
+            fn negative() -> i32 {
+                for i: u64 in 0..(2 - 3) { return 1 }
+                0
+            }
+            @export("narrow")
+            fn narrow() -> i32 {
+                for i: u8 in 254..(255 + 1) { return 1 }
+                0
+            }
+            fn choose(mut calls: i32) -> bool { calls += 1; true }
+            @export("dynamic")
+            fn dynamic() -> i32 {
+                let calls: i32 = 0
+                let n: i32 = 0
+                for i: u64 in 9223372036854775808..(if choose(mut calls) { 9223372036854775808 + 1 } else { 0 }) {
+                    n += 1
+                    if n > 3 { break }
+                }
+                n * 10 + calls
+            }
+            @export("intermediate")
+            fn intermediate() -> i32 {
+                for i: u64 in 0..((9223372036854775807 + 1) / 9223372036854775808) { return 1 }
+                0
+            }
+            @export("ordinary")
+            fn ordinary(hi: u64) -> i32 {
+                for i in (9223372036854775808 + 1)..hi { return 1 }
+                0
+            }
+        "#,
+        "example.high",
+        r#"
+            assert.equal(api.negative(), 0)
+            assert.equal(api.narrow(), 1)
+            assert.equal(api.dynamic(), 11)
+            assert.equal(api.intermediate(), 1)
+            assert.equal(api.high(), 2)
+            assert.equal(api.top(), 2)
+            assert.equal(api.ordinary(9223372036854775809n), 0)
+            assert.equal(api.ordinary(9223372036854775810n), 1)
         "#,
     );
 }
