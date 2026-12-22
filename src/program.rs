@@ -229,6 +229,16 @@ impl Program {
             Item::Fn(f) => {
                 let full = self.full_name(ns, &f.name);
                 let name = join(&full);
+                if let Some(&ItemRef::Fn(id)) = self.items.get(&name) {
+                    let prev = &self.fns[id as usize];
+                    if prev.file.as_ref() != PRELUDE_FILE {
+                        self.errors.push(format!(
+                            "{file}:{}: duplicate function `{name}` (first defined at {}:{})",
+                            f.line, prev.file, prev.decl.line
+                        ));
+                        return;
+                    }
+                }
                 let id = self.fns.len() as u32;
                 self.fns.push(FnDef {
                     name: name.clone(),
@@ -731,6 +741,47 @@ pub fn package_deps(dir: &Path) -> Vec<(String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_functions_report_both_sites_and_keep_the_first_body() {
+        let mut p = Program::default();
+        p.load_source("a.blood", b"namespace optic\nfn sample(x: f64, y: bool) -> f64 { x }", "optic");
+        let first = p.items["optic.sample"];
+        p.load_source("b.blood", b"namespace optic\n\nfn sample(x: f64, y: f64) -> f64 { x*y }", "optic");
+
+        assert_eq!(p.errors, ["b.blood:3: duplicate function `optic.sample` (first defined at a.blood:2)"]);
+        assert_eq!(p.items["optic.sample"], first);
+        assert_eq!(p.fns.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_functions_use_the_resolved_name() {
+        let mut p = Program::default();
+        p.load_source("a.blood", b"namespace optic\nfn sample() {}\nfn optic.sample() {}", "optic");
+
+        assert_eq!(p.errors, ["a.blood:3: duplicate function `optic.sample` (first defined at a.blood:2)"]);
+    }
+
+    #[test]
+    fn functions_can_share_a_name_in_different_namespaces() {
+        let mut p = Program::default();
+        p.load_source("a.blood", b"namespace optic.red\nfn sample() {}", "optic");
+        p.load_source("b.blood", b"namespace optic.blue\nfn sample() {}", "optic");
+
+        assert!(p.errors.is_empty());
+        assert_ne!(p.items["optic.red.sample"], p.items["optic.blue.sample"]);
+    }
+
+    #[test]
+    fn a_function_can_replace_a_prelude_definition_once() {
+        let mut p = Program::default();
+        p.load_source(PRELUDE_FILE, b"namespace std\nfn id(n: u64) -> u64 { n }", "std");
+        p.load_source("id.blood", b"namespace std\nfn id(n: u64) -> u64 { n }", "std");
+        assert!(p.errors.is_empty());
+
+        p.load_source("other.blood", b"namespace std\nfn id() {}", "std");
+        assert_eq!(p.errors, ["other.blood:2: duplicate function `std.id` (first defined at id.blood:2)"]);
+    }
 
     #[test]
     fn duplicate_constant_across_files_reports_both_declarations() {
