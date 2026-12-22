@@ -88,7 +88,36 @@ pub fn start_profiler() {
 
 pub struct ParamBinding {
     slot: u32,
-    value: RefCell<Value>,
+    value: RefCell<SavedParam>,
+}
+
+#[derive(Clone)]
+enum SavedParam {
+    Plain(Value),
+    Recursive { template: Rc<ClosureVal>, index: usize },
+}
+
+impl SavedParam {
+    fn exchange(&mut self, slot: &mut Value, binding: &Rc<ParamBinding>) {
+        let saved = match std::mem::take(slot) {
+            Value::Closure(mut callback) => {
+                if let Some(index) = callback.params.iter().position(|p| Rc::ptr_eq(p, binding)) {
+                    Rc::make_mut(&mut callback).params.remove(index);
+                    Self::Recursive { template: callback, index }
+                } else {
+                    Self::Plain(Value::Closure(callback))
+                }
+            }
+            value => Self::Plain(value),
+        };
+        *slot = match std::mem::replace(self, saved) {
+            Self::Plain(value) => value,
+            Self::Recursive { mut template, index } => {
+                Rc::make_mut(&mut template).params.insert(index, binding.clone());
+                Value::Closure(template)
+            }
+        };
+    }
 }
 
 impl ParamBinding {
@@ -97,7 +126,7 @@ impl ParamBinding {
     }
 }
 
-type SavedParams = std::collections::HashMap<usize, (std::sync::Weak<ParamBinding>, Option<Value>)>;
+type SavedParams = std::collections::HashMap<usize, (std::sync::Weak<ParamBinding>, Option<SavedParam>)>;
 
 #[derive(Clone, Default)]
 struct ClosureParams {
@@ -126,7 +155,7 @@ impl ClosureParams {
         self.current(frame).iter().filter(|b| slots.contains(&b.slot)).cloned().collect()
     }
 
-    fn snapshot(&mut self, index: usize, p: &Rc<ParamBinding>, imported: bool) -> &mut Option<Value> {
+    fn snapshot(&mut self, index: usize, p: &Rc<ParamBinding>, imported: bool) -> &mut Option<SavedParam> {
         if self.saved.len() <= index {
             self.saved.resize_with(index + 1, SavedParams::new);
         }
@@ -143,9 +172,9 @@ impl ClosureParams {
             let local = self.snapshot(index, p, true);
             let slot = &mut frame[p.slot as usize];
             if let Some(copy) = local {
-                std::mem::swap(slot, copy);
+                copy.exchange(slot, p);
             } else {
-                std::mem::swap(slot, &mut *p.value.borrow_mut());
+                p.value.borrow_mut().exchange(slot, p);
             }
         }
     }
@@ -158,7 +187,7 @@ impl ClosureParams {
         self.exchange(index, frame, &self.current(index).to_vec());
         let mut active = cv.params.clone();
         for &slot in &cv.def.captured {
-            let binding = Rc::new(ParamBinding { slot, value: RefCell::new(Value::Unit) });
+            let binding = Rc::new(ParamBinding { slot, value: RefCell::new(SavedParam::Plain(Value::Unit)) });
             self.snapshot(index, &binding, false);
             active.push(binding);
         }
@@ -3596,7 +3625,7 @@ mod tests {
         let first = Rc::new(vec![42u8; 1024]);
         for i in 0..128 {
             let data = if i == 0 { first.clone() } else { Rc::new(vec![]) };
-            let scope = [Rc::new(ParamBinding { slot: 0, value: RefCell::new(Value::Bytes(data)) })];
+            let scope = [Rc::new(ParamBinding { slot: 0, value: RefCell::new(SavedParam::Plain(Value::Bytes(data))) })];
             params.exchange(0, &mut frame, &scope);
             params.exchange(0, &mut frame, &scope);
         }
@@ -3686,6 +3715,51 @@ mod tests {
                 inc(mut a[r][1])
             }");
         assert!(matches!(r, Err(m) if m.contains("index out of bounds")));
+    }
+
+    #[test]
+    fn discarded_self_referential_callbacks_release_their_captured_data() {
+        let mut prog = Program::new();
+        let source = b"namespace captures
+            fn make() -> || -> u8 {
+                let factory = |cb: || -> u8, data: [u8]| {
+                    cb = || { assert data.len == 4; cb() }
+                    cb
+                }
+                factory(|| 9u8, [2u8, 3u8, 4u8, 5u8])
+            }";
+        prog.load_source("main.blood", source, "captures");
+        prog.finish();
+        let fid = prog.fn_by_name("captures.make").unwrap();
+        let mut it = Interp::new(Rc::new(prog));
+        let Ok((Value::Closure(cb), _)) = it.call_fn(fid, vec![]) else { panic!("expected callback") };
+        let weak = Rc::downgrade(&cb);
+        let bindings: Vec<_> = cb.params.iter().map(Rc::downgrade).collect();
+        assert_eq!(bindings.len(), 2);
+        drop(cb);
+        drop(it);
+        assert!(weak.upgrade().is_none());
+        assert!(bindings.iter().all(|binding| binding.upgrade().is_none()));
+    }
+
+    #[test]
+    fn sibling_can_reenter_a_recursive_callback_after_the_factory_returns() {
+        run("
+            fn main() {
+                let install = |before: i32, cb: |i32| -> i32, after: i32| {
+                    cb = |n: i32| {
+                        if n == 0 { return before + after }
+                        cb(n - 1) + 1
+                    };
+                    || cb(3)
+                }
+                let call = install(10, |n: i32| n, 5)
+                assert call() == 18
+                let child = fork { call() }
+                assert (child.join_ok() ?? 0) == 18
+                assert call() == 18
+            }")
+        .unwrap();
     }
 
     #[test]
