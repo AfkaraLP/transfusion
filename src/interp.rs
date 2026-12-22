@@ -689,7 +689,7 @@ impl Interp {
         trap(format!("service {} is not provided (calling {})", sd.name, sym_str(m)))
     }
 
-    fn resolve_arg(&mut self, p: &Place) -> R<Option<(Place, Vec<Bounds>)>> {
+    fn resolve_arg(&mut self, p: &Place) -> R<Option<(Place, Vec<ArgStep>)>> {
         let base = match p {
             Place::Slice(base, ..) => base.as_ref(),
             Place::Path(..) => p,
@@ -702,68 +702,91 @@ impl Interp {
         if !matches!(p, Place::Slice(..)) && !elems.iter().any(|e| matches!(e, PathElem::Index(_))) {
             return Ok(None);
         }
-        let mut target = match root {
+        let target = match root {
             Place::Local(s) => Place::Local(*s),
             Place::LayerVar(s) => Place::LayerVar(*s),
             _ => return Ok(None),
         };
-        let split = elems.iter().rposition(|e| range_parts(e).is_none()).map_or(0, |j| j + 1);
-        if split != 0 {
-            let mut path = Vec::with_capacity(split);
-            for elem in &elems[..split] {
-                path.push(match elem {
-                    PathElem::Field(f, cache) => PathElem::Field(*f, Cell::new(cache.get())),
-                    PathElem::Index(index) => PathElem::Index(Box::new(Node::Lit(self.eval(index)?))),
-                });
-            }
-            target = Place::Path(Box::new(target), path);
-        }
-        let mut bounds = Vec::new();
-        for (lo, hi, inclusive) in elems[split..].iter().filter_map(range_parts) {
-            bounds.push(self.eval_bounds(lo, hi, inclusive)?);
+        let mut path = Vec::with_capacity(elems.len());
+        for elem in elems {
+            path.push(match elem {
+                PathElem::Field(f, cache) => ArgStep::Field(*f, Cell::new(cache.get())),
+                PathElem::Index(index) => match &**index {
+                    Node::Range(lo, hi, incl) => ArgStep::Range(self.eval_bounds(lo.as_deref(), hi.as_deref(), *incl)?),
+                    _ => match self.eval(index)? {
+                        Value::Range(r) => ArgStep::Range(Bounds::Computed(r)),
+                        i => ArgStep::Index(i),
+                    },
+                },
+            });
         }
         if let Place::Slice(_, lo, hi) = p {
-            bounds.push(self.eval_bounds(Some(lo), hi.as_deref(), false)?);
+            path.push(ArgStep::Range(self.eval_bounds(Some(lo), hi.as_deref(), false)?));
         }
-        Ok(Some((target, bounds)))
+        Ok(Some((target, path)))
     }
 
     fn resolve_ranges(
         &mut self,
         mut base: Place,
-        bounds: Vec<Bounds>,
+        path: Vec<ArgStep>,
         view: bool,
         value: &mut Value,
     ) -> R<(Place, Option<std::ops::Range<usize>>)> {
-        if bounds.is_empty() {
-            return Ok((base, None));
+        let mut window: Option<std::ops::Range<usize>> = None;
+        let mut path = path.into_iter();
+        while let Some(step) = path.next() {
+            let key = match step {
+                ArgStep::Field(f, cache) => {
+                    if window.is_some() {
+                        if sym_str(f) == "items" {
+                            continue;
+                        }
+                        return trap("cannot take a mutable field of a slice");
+                    }
+                    base = extend_place(base, PathElem::Field(f, cache));
+                    continue;
+                }
+                ArgStep::Index(i) => {
+                    if let Some(w) = window.take() {
+                        let Some(n) = i.as_int() else { return trap("non-integer index") };
+                        if n < 0 || n >= w.len() as i128 {
+                            return trap(format!("index out of bounds: the len is {} but the index is {}", w.len(), n));
+                        }
+                        Value::int(w.start as i128 + n, IntTy::U64)
+                    } else {
+                        i
+                    }
+                }
+                ArgStep::Range(range) => {
+                    let is_view = view && path.len() == 0;
+                    let whole = self.peek_place(&base)?;
+                    if let Value::Map(map) = &whole
+                        && !is_view
+                    {
+                        let key = range.key()?;
+                        if map.get(&key).is_none() {
+                            return trap("map key not found");
+                        }
+                        key
+                    } else {
+                        let w = match window {
+                            Some(w) => w,
+                            None => 0..self.slice_len(&whole)?,
+                        };
+                        let part = range.check(w.len(), is_view)?;
+                        window = Some(w.start + part.start..w.start + part.end);
+                        continue;
+                    }
+                }
+            };
+            base = extend_place(base, PathElem::Index(Box::new(Node::Lit(key))));
         }
-        let mut whole = self.peek_place(&base)?;
-        let mut ranges = bounds.into_iter();
-        while let Value::Map(map) = &whole {
-            if view && ranges.len() == 1 {
-                break;
-            }
-            let Some(bound) = ranges.next() else { return Ok((base, None)) };
-            let key = make_range(bound.lo, bound.hi, bound.inclusive)?;
-            whole = map.get(&key).cloned().ok_or_else(|| Ctrl::Trap("map key not found".into()))?;
-            let elem = PathElem::Index(Box::new(Node::Lit(key)));
-            match &mut base {
-                Place::Path(_, path) => path.push(elem),
-                _ => base = Place::Path(Box::new(base), vec![elem]),
-            }
+        if let Some(w) = &window {
+            let kind = if view { SliceKind::View } else { SliceKind::Range };
+            *value = slice_value(&self.peek_place(&base)?, w.clone(), kind);
         }
-        if ranges.len() == 0 {
-            return Ok((base, None));
-        }
-        let mut window = 0..self.slice_len(&whole)?;
-        while let Some(bound) = ranges.next() {
-            let part = bound.check(window.len(), view && ranges.len() == 0)?;
-            window = window.start + part.start..window.start + part.end;
-        }
-        let kind = if view { SliceKind::View } else { SliceKind::Range };
-        *value = slice_value(&whole, window.clone(), kind);
-        Ok((base, Some(window)))
+        Ok((base, window))
     }
 
     fn eval_args(&mut self, args: &[Arg]) -> R<(Vec<Value>, Vec<ArgPlace>)> {
@@ -780,14 +803,14 @@ impl Interp {
                 continue;
             }
             vals.push(Value::Unit);
-            if let Some((base, bounds)) = self.resolve_arg(place)? {
-                pending.push((i, base, bounds));
+            if let Some((base, path)) = self.resolve_arg(place)? {
+                pending.push((i, base, path));
             }
         }
         let mut places = Vec::with_capacity(pending.len());
-        for (index, base, bounds) in pending {
+        for (index, base, path) in pending {
             let view = matches!(args[index].place, Some(Place::Slice(..)));
-            let (base, window) = self.resolve_ranges(base, bounds, view, &mut vals[index])?;
+            let (base, window) = self.resolve_ranges(base, path, view, &mut vals[index])?;
             places.push(ArgPlace { index, base, window });
         }
         let mut resolved = places.iter().peekable();
@@ -1108,7 +1131,7 @@ impl Interp {
     fn eval_bounds(&mut self, lo: Option<&Node>, hi: Option<&Node>, inclusive: bool) -> R<Bounds> {
         let lo = lo.map(|n| self.eval(n)).transpose()?;
         let hi = hi.map(|n| self.eval(n)).transpose()?;
-        Ok(Bounds { lo, hi, inclusive })
+        Ok(Bounds::Literal { lo, hi, inclusive })
     }
 
     fn slice_bounds(&mut self, start: &Node, end: &Option<Box<Node>>, len: usize) -> R<(usize, usize)> {
@@ -1367,31 +1390,60 @@ fn add_line(e: Ctrl, _fname: &str, _line: u32) -> Ctrl {
     e
 }
 
-struct Bounds {
-    lo: Option<Value>,
-    hi: Option<Value>,
-    inclusive: bool,
+enum ArgStep {
+    Field(Sym, Cell<(u32, u32)>),
+    Index(Value),
+    Range(Bounds),
+}
+
+enum Bounds {
+    Literal { lo: Option<Value>, hi: Option<Value>, inclusive: bool },
+    Computed(Rc<(i128, i128, IntTy)>),
 }
 
 impl Bounds {
+    fn key(self) -> R<Value> {
+        match self {
+            Self::Literal { lo, hi, inclusive } => make_range(lo, hi, inclusive),
+            Self::Computed(r) => Ok(Value::Range(r)),
+        }
+    }
+
     fn check(&self, len: usize, view: bool) -> R<std::ops::Range<usize>> {
         let index = |v: &Value| {
             let n = v.as_int().unwrap_or(0);
             if view { n.max(0) } else { n }
         };
-        let start = self.lo.as_ref().map(index).unwrap_or(0);
-        let end = self.hi.as_ref().map(index).unwrap_or(len as i128) + self.inclusive as i128;
-        if start < 0 || end > len as i128 || start > end {
-            return trap(format!("slice index {}..{} out of range for length {}", start, end, len));
+        match self {
+            Self::Computed(r) => computed_window(r, len),
+            Self::Literal { lo, hi, inclusive } => {
+                let start = lo.as_ref().map(index).unwrap_or(0);
+                let end = hi.as_ref().map(index).unwrap_or(len as i128) + *inclusive as i128;
+                checked_window(start, end, len)
+            }
         }
-        Ok(start as usize..end as usize)
     }
 }
 
-fn range_parts(elem: &PathElem) -> Option<(Option<&Node>, Option<&Node>, bool)> {
-    let PathElem::Index(index) = elem else { return None };
-    let Node::Range(lo, hi, inclusive) = &**index else { return None };
-    Some((lo.as_deref(), hi.as_deref(), *inclusive))
+fn extend_place(base: Place, elem: PathElem) -> Place {
+    if let Place::Path(root, mut path) = base {
+        path.push(elem);
+        Place::Path(root, path)
+    } else {
+        Place::Path(Box::new(base), vec![elem])
+    }
+}
+
+fn computed_window(r: &(i128, i128, IntTy), len: usize) -> R<std::ops::Range<usize>> {
+    let end = if r.1 == i64::MAX as i128 { len as i128 } else { r.1 };
+    checked_window(r.0, end, len)
+}
+
+fn checked_window(start: i128, end: i128, len: usize) -> R<std::ops::Range<usize>> {
+    if start < 0 || end > len as i128 || start > end {
+        return trap(format!("slice index {}..{} out of range for length {}", start, end, len));
+    }
+    Ok(start as usize..end as usize)
 }
 
 struct ArgPlace {
@@ -3187,17 +3239,12 @@ fn index_ref<'a>(bv: &'a Value, iv: &Value) -> Option<&'a Value> {
 
 pub fn index_value(bv: &Value, iv: &Value) -> R<Value> {
     if let Value::Range(r) = iv {
-        let (l, h) = (r.0, r.1);
         let len = match bv {
             Value::Str(s) | Value::Bytes(s) | Value::CStr(s) => s.len(),
             Value::List(l) => l.len(),
             _ => return trap(format!("cannot slice {}", bv.kind_name())),
-        } as i128;
-        let h = if h == i64::MAX as i128 { len } else { h };
-        if l < 0 || h > len || l > h {
-            return trap(format!("slice index {}..{} out of range for length {}", l, h, len));
-        }
-        return Ok(slice_value(bv, l as usize..h as usize, SliceKind::Range));
+        };
+        return Ok(slice_value(bv, computed_window(r, len)?, SliceKind::Range));
     }
     match bv {
         Value::Map(m) => match m.get(iv) {
@@ -3572,6 +3619,73 @@ mod tests {
                 assert names[1] == c"deZ"
             }"#)
         .unwrap();
+    }
+
+    #[test]
+    fn evaluated_ranges_are_relative_to_the_original_buffer() {
+        run(r#"
+            fn upper(mut part: str) { part = part.to_uppercase() }
+            fn inc(mut byte: u8) { byte += 1 }
+            fn main() {
+                let text = "abcd"
+                let r = 1..3
+                let tail = 1..
+                upper(mut text[r][0..1])
+                assert text == "aBcd"
+                upper(mut text[r][tail])
+                assert text == "aBCd"
+                inc(mut text[1..3][0])
+                assert text == "aCCd"
+                let rows = [[1u8,2u8,3u8], [4u8,5u8,6u8]]
+                inc(mut rows[1][r].items[0])
+                assert rows[1][1] == 6
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_computed_range_key_can_precede_a_computed_window() {
+        run("
+            fn inc(mut value: i32) { value += 1 }
+            fn set(mut part: [i32]) { part[0] = 9 }
+            fn main() {
+                let m = Map.new()
+                let key = 1i32..=2i32
+                m.insert(key, [2,3,4,5])
+                let span = 1..3
+                set(mut m[key][span])
+                inc(mut m[key][span][1])
+                let result = m.get(key) ?? [0,0,0,0]
+                assert result == [2,9,5,5]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn range_valued_index_expressions_evaluate_once_in_order() {
+        run("
+            fn get(mut n: i32) { n += 1; n..3 }
+            fn set(mut part: [i32]) { part[0] = 9 }
+            fn main() {
+                let n = 0i32
+                let a = [0,1,2,3]
+                set(mut a[get(mut n)][0..1])
+                assert a == [0,9,2,3]
+                assert n == 1
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn an_index_after_a_range_cannot_escape_the_window() {
+        let r = run("
+            fn inc(mut n: i32) { n += 1 }
+            fn main() {
+                let a = [1,2,3]
+                let r = 0..1
+                inc(mut a[r][1])
+            }");
+        assert!(matches!(r, Err(m) if m.contains("index out of bounds")));
     }
 
     #[test]
