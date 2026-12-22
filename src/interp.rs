@@ -2577,7 +2577,7 @@ impl Interp {
             let apply = |v: &mut Value| -> R<()> {
                 let target = navigate(&prog, v, init, elems)?;
                 match target {
-                    Value::Bytes(b) | Value::Str(b) => {
+                    Value::Bytes(b) | Value::Str(b) | Value::CStr(b) => {
                         let b = Rc::make_mut(b);
                         if ix < 0 || ix as usize >= b.len() {
                             return trap(format!("index out of bounds: the len is {} but the index is {}", b.len(), ix));
@@ -3554,6 +3554,24 @@ mod tests {
             params.exchange(0, &mut frame, &scope);
         }
         assert_eq!(Rc::strong_count(&first), 1);
+    }
+
+    #[test]
+    fn c_string_bytes_are_writable_through_an_items_alias() {
+        run(r#"
+            fn inspect(mut b: u8) { assert b == 97 }
+            fn set(mut b: u8) { b = 90u8 }
+            fn main() {
+                let text = c"abcd"
+                inspect(mut text.items[0])
+                let original = text
+                set(mut text.items[1])
+                assert text == c"aZcd" && original == c"abcd"
+                let names = [c"abc", c"def"]
+                set(mut names[1][2])
+                assert names[1] == c"deZ"
+            }"#)
+        .unwrap();
     }
 
     #[test]
