@@ -2580,10 +2580,11 @@ impl<'w> Fx<'w> {
                     })
                 };
                 let code = plain(op).ok_or_else(|| format!("line {}: operator {} on integers", line, op))?;
-                let checked = !self.wrap && matches!(op, "+" | "-" | "*");
+                let narrow_division = op == "/" && sg && it.bits() < 32;
+                let checked = !self.wrap && (narrow_division || matches!(op, "+" | "-" | "*"));
                 if !checked {
                     self.op(code);
-                    if matches!(op, "+" | "-" | "*" | "&" | "|" | "^") {
+                    if narrow_division || matches!(op, "+" | "-" | "*" | "&" | "|" | "^") {
                         self.normalize(t);
                     }
                     return Ok(());
@@ -5427,6 +5428,44 @@ fn shift_counts_respect_semantic_width_before_register_conversion() {
             assert.throws(() => api.word(1n, -1), WebAssembly.RuntimeError)
             assert.equal(api.wrapped(1, 8n), 1)
             assert.equal(api.wrapped(1, -1n), 128)
+        "#,
+    );
+}
+
+#[test]
+fn narrow_division_checks_the_quotient_before_store_or_widening() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i8) -> i8 { n }
+            @export("shared")
+            fn shared() -> i64 {
+                let a = -128
+                let b = 0
+                let _ = take(a + b)
+                let c = a / -1
+                let xs = [c]
+                xs[0] as i64
+            }
+            @export("short")
+            fn short(n: i16, d: i16) -> i64 { n /= d; n as i64 }
+            @export("wrapped")
+            @overflow(wrap)
+            fn wrapped(n: i8, d: i8) -> i64 { (n / d) as i64 }
+            @export("rest")
+            fn rest(n: i8) -> i8 { n % -1 }
+        "#,
+        "example.shared",
+        r#"
+            assert.throws(() => api.shared(), WebAssembly.RuntimeError)
+            assert.throws(() => api.short(-32768, -1), WebAssembly.RuntimeError)
+            assert.equal(api.short(-32767, -1), 32767n)
+            assert.equal(api.short(-32768, 1), -32768n)
+            assert.equal(api.short(-7, 2), -3n)
+            assert.throws(() => api.short(0, 0), WebAssembly.RuntimeError)
+            assert.equal(api.wrapped(-128, -1), -128n)
+            assert.throws(() => api.wrapped(1, 0), WebAssembly.RuntimeError)
+            assert.equal(api.rest(-128), 0)
         "#,
     );
 }
