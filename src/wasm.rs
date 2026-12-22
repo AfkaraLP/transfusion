@@ -4966,11 +4966,31 @@ pub fn build(prog: Rc<Program>, entry: &str) -> Result<Vec<u8>, String> {
     Ok(w.emit())
 }
 
-#[test]
-fn infer_literal_bindings_through_dependent_locals() {
+#[cfg(test)]
+fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    let mut prog = Program::new();
+    prog.load_source("example.blood", src, "example");
+    prog.finish();
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    let wasm = build(Rc::new(prog), entry).unwrap();
+    let check = format!(
+        r#"
+        const assert = require("node:assert/strict")
+        const mod = new WebAssembly.Module(require("node:fs").readFileSync(0))
+        const api = new WebAssembly.Instance(mod).exports
+        {assertions}
+    "#
+    );
+    let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
+    node.stdin.take().unwrap().write_all(&wasm).unwrap();
+    assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn infer_literal_bindings_through_dependent_locals() {
     let src = br#"
         namespace example
 
@@ -4993,21 +5013,55 @@ fn infer_literal_bindings_through_dependent_locals() {
             k < next
         }
     "#;
-    let mut prog = Program::new();
-    prog.load_source("example.blood", src, "example");
-    prog.finish();
-    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
-    let wasm = build(Rc::new(prog), "example.sum").unwrap();
-    let check = r#"
-        const assert = require("node:assert/strict")
-        const mod = new WebAssembly.Module(require("node:fs").readFileSync(0))
-        const { sum, increasing } = new WebAssembly.Instance(mod).exports
-        assert.equal(sum(), 12)
-        assert.equal(increasing(), 1)
+    check_exports(src, "example.sum", "assert.equal(api.sum(), 12); assert.equal(api.increasing(), 1)");
+}
+
+#[test]
+fn slice_arguments_use_the_parameter_element_layout() {
+    let src = br#"
+        namespace example
+
+        fn second(xs: [i32]) -> i32 { xs[1] }
+        fn count(xs: [i32]) -> u64 { xs.len() }
+        fn tail(xs: [u8]) -> u8 { xs[2] }
+        fn sample(xs: [f32]) -> f32 { xs[1] }
+
+        @export("direct")
+        fn direct() -> i32 { second([1, 2]) }
+
+        @export("repeated")
+        fn repeated() -> u8 { tail([37; 3]) }
+
+        @export("empty")
+        fn empty() -> u64 { count([]) }
+
+        @export("floats")
+        fn floats() -> f32 { sample([1.5, 2.25]) }
+
+        @export("local")
+        fn local() -> i32 {
+            let a: [i32; 2] = [2, -3]
+            second(a)
+        }
+
+        @export("indirect")
+        fn indirect() -> i32 {
+            let take = |ns: [i32]| -> i32 { ns[1] }
+            take([8, 13])
+        }
     "#;
-    let mut node = Command::new("node").args(["-e", check]).stdin(Stdio::piped()).spawn().unwrap();
-    node.stdin.take().unwrap().write_all(&wasm).unwrap();
-    assert!(node.wait().unwrap().success());
+    check_exports(
+        src,
+        "example.direct",
+        r#"
+        assert.equal(api.direct(), 2)
+        assert.equal(api.repeated(), 37)
+        assert.equal(api.empty(), 0n)
+        assert.equal(api.floats(), 2.25)
+        assert.equal(api.local(), -3)
+        assert.equal(api.indirect(), 13)
+    "#,
+    );
 }
 
 fn ty_name(t: &Ty) -> String {
