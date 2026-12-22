@@ -4582,34 +4582,50 @@ impl<'w> Fx<'w> {
     fn int_math(&mut self, m: &str, t: &Ty, xs: &[&Expr], line: u32) -> CResult<Ty> {
         let t = settle(t.clone());
         let vt = if int_bits(&t) == 64 { I64 } else { I32 };
+        let arg = |k: usize| xs.get(k).copied().ok_or_else(|| format!("line {}: {} needs more arguments", line, m));
         let push = |fx: &mut Self, k: usize| -> CResult<()> {
-            let e = xs.get(k).copied().ok_or_else(|| format!("line {}: {} needs more arguments", line, m))?;
+            let e = arg(k)?;
             let g = fx.expr(e, Some(&t))?;
             fx.coerce_top(&g, &t, line)
         };
-        let lt = |fx: &mut Self| -> CResult<()> { fx.compare("<", &t, line) };
         match m {
             "min" | "max" | "clamp" => {
-                let mut steps: Vec<bool> = vec![m == "min"];
-                if m == "clamp" {
-                    steps = vec![false, true];
-                }
-                push(self, 0)?;
-                for (k, is_min) in steps.into_iter().enumerate() {
-                    push(self, k + 1)?;
-                    let b = self.local(vt);
-                    let a = self.local(vt);
-                    self.set(b);
-                    self.set(a);
-                    self.get(a);
-                    self.get(b);
-                    self.get(a);
-                    self.get(b);
-                    lt(self)?;
-                    if !is_min {
-                        self.op(0x45);
+                let save = |fx: &mut Self, k: usize| -> CResult<(u32, Ty)> {
+                    let e = arg(k)?;
+                    let actual = fx.expr(e, Some(&t))?;
+                    if !actual.is_int() && actual != Ty::Never {
+                        return err(e.line, format!("expected integer in {}, found {:?}", m, actual));
                     }
-                    self.op(0x1b);
+                    let actual = if actual == Ty::Never { t.clone() } else { settle(actual) };
+                    let r = fx.local(if int_bits(&actual) == 64 { I64 } else { I32 });
+                    fx.set(r);
+                    Ok((r, actual))
+                };
+                let choose = |fx: &mut Self, op: &str, a: &(u32, Ty), b: &(u32, Ty)| -> CResult<()> {
+                    fx.get(a.0);
+                    fx.convert(&a.1, &t, line)?;
+                    fx.get(b.0);
+                    fx.convert(&b.1, &t, line)?;
+                    fx.get(a.0);
+                    fx.get(b.0);
+                    fx.compare_pair(op, &a.1, &b.1, line)?;
+                    fx.op(0x1b);
+                    Ok(())
+                };
+                let value = save(self, 0)?;
+                let bound = save(self, 1)?;
+                if m == "clamp" {
+                    let high = save(self, 2)?;
+                    self.get(value.0);
+                    self.get(bound.0);
+                    self.compare_pair("<", &value.1, &bound.1, line)?;
+                    self.open_t(0x04, vt);
+                    choose(self, "<", &bound, &high)?;
+                    self.else_();
+                    choose(self, "<", &value, &high)?;
+                    self.end();
+                } else {
+                    choose(self, if m == "min" { "<" } else { ">" }, &value, &bound)?;
                 }
                 Ok(t)
             }
@@ -5284,6 +5300,53 @@ fn pattern_width_keeps_numeric_bounds_and_literals_in_range() {
             assert.equal(api.unsigned(-1n), 2)
             assert.equal(api.signed(-1), 2)
             assert.equal(api.signed(1), 1)
+        "#,
+    );
+}
+
+#[test]
+fn selection_width_compares_before_converting_the_chosen_value() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared() -> i64 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                a.min(4294967296i64) as i64
+            }
+            @export("min")
+            fn lower(a: i32, b: u64) -> i32 { a.min(b) }
+            @export("max")
+            fn upper(a: u64, b: i32) -> u64 { a.max(b) }
+            @export("narrow")
+            fn narrow(a: i16, b: u16) -> i16 { a.max(b) }
+            @export("clamp")
+            fn limit(a: i8, low: i64, high: u64) -> i8 { a.clamp(low, high) }
+            @export("once")
+            fn once() -> i64 {
+                let n: i64 = 0
+                let a: i32 = 1
+                let b = a.clamp({ n = n * 10 + 3; -4294967294i64 }, { n = n * 10 + 7; 4294967296i64 })
+                return n * 10 + (b as i64)
+            }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), 1n)
+            assert.equal(api.min(1, 4294967296n), 1)
+            assert.equal(api.min(-1, -1n), -1)
+            assert.equal(api.min(9, 3n), 3)
+            assert.equal(api.max(5n, -1), 5n)
+            assert.equal(api.max(-1n, 4), -1n)
+            assert.equal(api.narrow(-32768, 65535), -1)
+            assert.equal(api.clamp(1, -4294967294n, 4294967296n), 1)
+            assert.equal(api.clamp(1, 4294967296n, 4294967298n), 0)
+            assert.equal(api.clamp(127, -10n, 22n), 22)
+            assert.equal(api.clamp(-90, -10n, 22n), -10)
+            assert.equal(api.once(), 371n)
         "#,
     );
 }
