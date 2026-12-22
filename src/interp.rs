@@ -126,17 +126,21 @@ impl ClosureParams {
         self.current(frame).iter().filter(|b| slots.contains(&b.slot)).cloned().collect()
     }
 
-    fn registry(&mut self, index: usize) -> &mut SavedParams {
+    fn snapshot(&mut self, index: usize, p: &Rc<ParamBinding>, imported: bool) -> &mut Option<Value> {
         if self.saved.len() <= index {
             self.saved.resize_with(index + 1, SavedParams::new);
         }
-        &mut self.saved[index]
+        let saved = &mut self.saved[index];
+        if saved.len() == saved.capacity() && !saved.contains_key(&p.key()) {
+            saved.retain(|_, (key, _)| key.strong_count() != 0);
+        }
+        let (_, value) = saved.entry(p.key()).or_insert_with(|| (Rc::downgrade(p), imported.then(|| p.value.borrow().clone())));
+        value
     }
 
     fn exchange(&mut self, index: usize, frame: &mut [Value], scope: &[Rc<ParamBinding>]) {
         for p in scope {
-            let saved = self.registry(index);
-            let (_, local) = saved.entry(p.key()).or_insert_with(|| (Rc::downgrade(p), Some(p.value.borrow().clone())));
+            let local = self.snapshot(index, p, true);
             let slot = &mut frame[p.slot as usize];
             if let Some(copy) = local {
                 std::mem::swap(slot, copy);
@@ -155,11 +159,7 @@ impl ClosureParams {
         let mut active = cv.params.clone();
         for &slot in &cv.def.captured {
             let binding = Rc::new(ParamBinding { slot, value: RefCell::new(Value::Unit) });
-            let saved = self.registry(index);
-            if saved.len() == saved.capacity() {
-                saved.retain(|_, (key, _)| key.strong_count() != 0);
-            }
-            saved.insert(binding.key(), (Rc::downgrade(&binding), None));
+            self.snapshot(index, &binding, false);
             active.push(binding);
         }
         self.exchange(index, frame, &active);
@@ -3540,6 +3540,20 @@ mod tests {
                 assert rows[0][2] == 0
             }")
         .unwrap();
+    }
+
+    #[test]
+    fn discarded_foreign_parameters_release_their_snapshots() {
+        let mut params = ClosureParams::default();
+        let mut frame = [Value::Unit];
+        let first = Rc::new(vec![42u8; 1024]);
+        for i in 0..128 {
+            let data = if i == 0 { first.clone() } else { Rc::new(vec![]) };
+            let scope = [Rc::new(ParamBinding { slot: 0, value: RefCell::new(Value::Bytes(data)) })];
+            params.exchange(0, &mut frame, &scope);
+            params.exchange(0, &mut frame, &scope);
+        }
+        assert_eq!(Rc::strong_count(&first), 1);
     }
 
     #[test]
