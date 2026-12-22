@@ -2162,8 +2162,7 @@ impl<'w> Fx<'w> {
                             self.i32c(0);
                         }
                         self.get(tmp);
-                        self.op(if vt == I64 { 0x7d } else { 0x6b });
-                        self.normalize(&t);
+                        self.arith("-", &t, line)?;
                     }
                     _ => return err(line, format!("cannot negate {:?}", t)),
                 }
@@ -2237,9 +2236,32 @@ impl<'w> Fx<'w> {
             }
             _ => self.operand_type(a, b, if is_cmp(op) { None } else { want })?,
         };
-        let got = self.expr(a, Some(&result))?;
-        self.binary_rhs(op, &result, &got, b, line)?;
-        Ok(if is_cmp(op) { Ty::Bool } else { result })
+        let context = self.literal_context(a, &result)?;
+        let got = self.expr(a, Some(&context))?;
+        self.binary_rhs(op, &context, &got, b, line)?;
+        if is_cmp(op) {
+            return Ok(Ty::Bool);
+        }
+        if context != result && !self.is_literal(b) {
+            self.finish_binary(op, &context, &result, line)?;
+            return Ok(result);
+        }
+        Ok(context)
+    }
+
+    fn literal_context(&self, operand: &Expr, context: &Ty) -> CResult<Ty> {
+        if let Ty::Int(it) = context
+            && self.is_literal(operand)
+            && !literals_fit(operand, *it)
+        {
+            for wide in [IntTy::I64, IntTy::U64] {
+                if literals_fit(operand, wide) {
+                    return Ok(Ty::Int(wide));
+                }
+            }
+            return err(operand.line, "integer literal out of range");
+        }
+        Ok(context.clone())
     }
 
     fn coerce_operand(&mut self, got: &Ty, operation: &Ty, line: u32) -> CResult<()> {
@@ -2325,13 +2347,14 @@ impl<'w> Fx<'w> {
             }
             return Ok(());
         }
+        let context = self.literal_context(r, result)?;
         let (operation, mixed_u64) = if result.is_int() && !self.is_literal(r) {
             operation_type(result, &self.ty(r, Some(result))?)
         } else {
-            (result.clone(), false)
+            operation_type(result, &context)
         };
         self.coerce_operand(left, &operation, line)?;
-        let right = self.expr(r, Some(result))?;
+        let right = self.expr(r, Some(&context))?;
         self.coerce_operand(&right, &operation, r.line)?;
         if mixed_u64 && !matches!(op, "&" | "|" | "^") {
             self.mixed_u64(op, signed(result), line)?;
@@ -2343,13 +2366,20 @@ impl<'w> Fx<'w> {
         if is_cmp(op) {
             return Ok(());
         }
+        self.finish_binary(op, &operation, result, line)
+    }
+
+    fn finish_binary(&mut self, op: &str, operation: &Ty, result: &Ty, line: u32) -> CResult<()> {
         if let Ty::Int(it) = result
-            && *result != operation
+            && result != operation
         {
             if !self.wrap && matches!(op, "+" | "-" | "*" | "/" | "%") {
+                if it.bits() == 64 {
+                    return err(line, "integer literal needs an explicit signed or unsigned type");
+                }
                 self.checked_narrow(*it);
             } else {
-                self.convert(&operation, result, line)?;
+                self.convert(operation, result, line)?;
             }
         }
         Ok(())
@@ -2583,6 +2613,34 @@ impl<'w> Fx<'w> {
                     })
                 };
                 let code = plain(op).ok_or_else(|| format!("line {}: operator {} on integers", line, op))?;
+                if self.wrap && op == "/" && sg && it.bits() >= 32 {
+                    let vt = if wide { I64 } else { I32 };
+                    let b = self.local(vt);
+                    let a = self.local(vt);
+                    self.set(b);
+                    self.set(a);
+                    self.get(b);
+                    if wide {
+                        self.i64c(-1);
+                    } else {
+                        self.i32c(-1);
+                    }
+                    self.op(if wide { 0x51 } else { 0x46 });
+                    self.open_t(0x04, vt);
+                    if wide {
+                        self.i64c(0);
+                    } else {
+                        self.i32c(0);
+                    }
+                    self.get(a);
+                    self.op(if wide { 0x7d } else { 0x6b });
+                    self.else_();
+                    self.get(a);
+                    self.get(b);
+                    self.op(code);
+                    self.end();
+                    return Ok(());
+                }
                 let narrow_division = op == "/" && sg && it.bits() < 32;
                 let checked = !self.wrap && (narrow_division || matches!(op, "+" | "-" | "*"));
                 if !checked {
@@ -5501,6 +5559,106 @@ fn provisional_mutable_arguments_keep_the_type_of_later_calls_visible() {
         "#,
         "example.start",
         "assert.equal(api.start(), 3); assert.equal(api.float(), 6.5)",
+    );
+}
+
+#[test]
+fn shared_locals_compare_both_ways_without_truncating_integer_literals() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared() -> bool {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                a < 4294967296 && 4294967296 > b && a > -4294967296 && -4294967296 < b
+            }
+            @export("sum")
+            fn sum(a: i32) -> i32 { a += 4294967296; a }
+            @export("cancel")
+            fn cancel(a: i32) -> i32 { a + 2147483648 }
+            @export("left")
+            fn left(a: i32) -> i64 { (2147483648 + a) as i64 }
+            @export("left_wrap")
+            @overflow(wrap)
+            fn left_wrap(a: i32) -> i64 { (2147483648 + a) as i64 }
+            @export("negative")
+            fn negative(a: u32) -> bool { -1 < a && a > -1 }
+            @export("big")
+            fn big(a: i32) -> bool { a < 18446744073709551615 && 18446744073709551615 > a }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), 1)
+            assert.throws(() => api.sum(1), WebAssembly.RuntimeError)
+            assert.equal(api.cancel(-2147483648), 0)
+            assert.equal(api.left(-2147483648), 0n)
+            assert.throws(() => api.left(1), WebAssembly.RuntimeError)
+            assert.equal(api.left_wrap(1), -2147483647n)
+            assert.equal(api.negative(0), 1)
+            assert.equal(api.big(-1), 1)
+            assert.equal(api.big(1), 1)
+        "#,
+    );
+}
+
+#[test]
+fn unary_negation_checks_the_operand_width() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i8) -> i8 { n }
+            @export("shared")
+            fn shared() -> i64 {
+                let a = -128
+                let b = 0
+                let _ = take(a + b)
+                (-a) as i64
+            }
+            @export("wide")
+            fn wide(a: i64) -> i64 { -a }
+            @export("wrapped")
+            @overflow(wrap)
+            fn wrapped(a: i8) -> i64 { (-a) as i64 }
+        "#,
+        "example.shared",
+        r#"
+            assert.throws(() => api.shared(), WebAssembly.RuntimeError)
+            assert.throws(() => api.wide(-(1n << 63n)), WebAssembly.RuntimeError)
+            assert.equal(api.wide(-23n), 23n)
+            assert.equal(api.wrapped(-128), -128n)
+        "#,
+    );
+}
+
+#[test]
+fn wrapping_division_handles_minimum_signed_integers_but_still_traps_on_zero() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            @overflow(wrap)
+            fn shared() -> i64 {
+                let a = -2147483648
+                let b = 0
+                let _ = take(a + b)
+                (a / -1) as i64
+            }
+            @export("wide")
+            @overflow(wrap)
+            fn wide(a: i64, b: i64) -> i64 { a /= b; a }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), -2147483648n)
+            assert.equal(api.wide(-(1n << 63n), -1n), -(1n << 63n))
+            assert.equal(api.wide(24n, -1n), -24n)
+            assert.equal(api.wide(24n, -5n), -4n)
+            assert.throws(() => api.wide(24n, 0n), WebAssembly.RuntimeError)
+        "#,
     );
 }
 
