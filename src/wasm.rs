@@ -722,6 +722,7 @@ struct Fx<'w> {
     loops: Vec<LoopCx>,
     ret: Ty,
     sret: Option<u32>,
+    inferring_uses: bool,
     memo: HashMap<(usize, String), Ty>,
 }
 
@@ -1222,6 +1223,7 @@ impl<'w> Fx<'w> {
     fn infer_from_uses(&mut self, name: &str, literal: &Ty, rest: &[Stmt]) -> Option<Ty> {
         // later statements are typed with their own variables declared: in a snapshot
         let snap = self.snapshot();
+        let previous = std::mem::replace(&mut self.inferring_uses, true);
         let saved = std::mem::take(&mut self.memo);
         self.scopes.push(vec![]);
         if let Ok(store) = self.storage(literal) {
@@ -1230,6 +1232,7 @@ impl<'w> Fx<'w> {
         let r = self.infer_stmts(name, rest);
         self.restore(snap);
         self.memo = saved;
+        self.inferring_uses = previous;
         r
     }
 
@@ -4249,10 +4252,13 @@ impl<'w> Fx<'w> {
     /// Call a Blood function; with an aggregate result, `dest` receives it.
     fn call_fn(&mut self, fid: u32, args: &[CallArg], dest: Option<Dest>, line: u32) -> CResult<Ty> {
         let sig = self.w.sig(fid)?;
-        let idx = self.w.fn_ref(fid);
         if args.len() != sig.params.len() {
             return err(line, format!("{} takes {} arguments, given {}", self.w.prog.fns[fid as usize].name, sig.params.len(), args.len()));
         }
+        if self.inferring_uses {
+            return Ok(sig.ret.clone());
+        }
+        let idx = self.w.fn_ref(fid);
         let ret_agg = self.w.class(&sig.ret) == Class::Agg;
         let mut rd = None;
         if ret_agg {
@@ -4864,6 +4870,7 @@ impl Wasm {
             loops: vec![],
             ret: sig.ret.clone(),
             sret: None,
+            inferring_uses: false,
             memo: HashMap::new(),
         };
         struct F<'a> {
@@ -5467,6 +5474,33 @@ fn narrow_division_checks_the_quotient_before_store_or_widening() {
             assert.throws(() => api.wrapped(1, 0), WebAssembly.RuntimeError)
             assert.equal(api.rest(-128), 0)
         "#,
+    );
+}
+
+#[test]
+fn provisional_mutable_arguments_keep_the_type_of_later_calls_visible() {
+    check_exports(
+        br#"
+            namespace example
+            fn widen(mut n: i64) -> f64 { n as f64 }
+            fn tune(mut n: f32) -> f32 { n += 0.25; n }
+            @export("start")
+            fn start() -> f64 {
+                let a = 1
+                let c = 2
+                let b = widen(c)
+                a + b
+            }
+            @export("float")
+            fn float() -> f32 {
+                let x = 1
+                let y = 2.5
+                let z = tune(mut y)
+                x + z + y
+            }
+        "#,
+        "example.start",
+        "assert.equal(api.start(), 3); assert.equal(api.float(), 6.5)",
     );
 }
 
