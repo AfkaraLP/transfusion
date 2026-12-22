@@ -2197,13 +2197,17 @@ impl<'w> Fx<'w> {
         }
         let result = self.operand_type(a, b, if is_cmp(op) { None } else { want })?;
         let mut operation = result.clone();
+        let mut mixed_u64 = false;
         if let Ty::Int(left) = result
-            && left.bits() < 64
             && !self.is_literal(b)
             && let Ty::Int(right) = self.ty(b, Some(&result))?
-            && right.bits() == 64
         {
-            operation = Ty::Int(right);
+            if left.signed() != right.signed() {
+                mixed_u64 = left == IntTy::U64 || right == IntTy::U64;
+                operation = Ty::Int(if left == IntTy::U64 { IntTy::U64 } else { IntTy::I64 });
+            } else if right.bits() == 64 {
+                operation = Ty::Int(right);
+            }
         }
         for operand in [a, b] {
             let got = self.expr(operand, Some(&result))?;
@@ -2215,21 +2219,113 @@ impl<'w> Fx<'w> {
             }
             self.coerce_top(&got, &operation, operand.line)?;
         }
-        if is_cmp(op) {
+        if mixed_u64 && !matches!(op, "&" | "|" | "^") {
+            self.mixed_u64(op, signed(&result), line)?;
+        } else if is_cmp(op) {
             self.compare(op, &operation, line)?;
+        } else {
+            self.arith(op, &operation, line)?;
+        }
+        if is_cmp(op) {
             return Ok(Ty::Bool);
         }
-        self.arith(op, &operation, line)?;
         if let Ty::Int(it) = result
             && result != operation
         {
-            if !self.wrap && matches!(op, "+" | "-" | "*") {
+            if !self.wrap && matches!(op, "+" | "-" | "*" | "/" | "%") {
                 self.checked_narrow(it);
             } else {
                 self.convert(&operation, &result, line)?;
             }
         }
         Ok(result)
+    }
+
+    fn mixed_u64(&mut self, op: &str, left_signed: bool, line: u32) -> CResult<()> {
+        let unsigned = Ty::Int(IntTy::U64);
+        if self.wrap && matches!(op, "+" | "-" | "*") {
+            return self.arith(op, &unsigned, line);
+        }
+        let b = self.local(I64);
+        let a = self.local(I64);
+        self.set(b);
+        self.set(a);
+        let signed_arg = if left_signed { a } else { b };
+        let negative = self.local(I32);
+        self.get(signed_arg);
+        self.i64c(0);
+        self.op(0x53);
+        self.set(negative);
+        if is_cmp(op) {
+            self.get(negative);
+            self.open_t(0x04, I32);
+            let below = matches!(op, "<" | "<=");
+            let above = matches!(op, ">" | ">=");
+            self.i32c((op == "!=" || (left_signed && below) || (!left_signed && above)) as i32);
+            self.else_();
+            self.get(a);
+            self.get(b);
+            self.compare(op, &unsigned, line)?;
+            self.end();
+            return Ok(());
+        }
+        let r = self.local(I64);
+        if matches!(op, "+" | "-") {
+            self.get(a);
+            self.get(b);
+            self.op(if op == "+" { 0x7c } else { 0x7d });
+            self.tee(r);
+            self.get(a);
+            let domain = if left_signed { Ty::Int(IntTy::I64) } else { unsigned };
+            self.compare(if op == "+" { "<" } else { ">" }, &domain, line)?;
+            if !left_signed {
+                self.get(negative);
+                self.op(0x73);
+            }
+            self.open(0x04);
+            self.trap("arithmetic overflow");
+            self.end();
+            self.get(r);
+            return Ok(());
+        }
+        self.negate_if(signed_arg, negative);
+        self.get(a);
+        self.get(b);
+        self.arith(op, &unsigned, line)?;
+        self.set(r);
+        if !self.wrap && (op == "*" || (!left_signed && op == "/")) {
+            self.get(r);
+            if left_signed {
+                self.i64c(i64::MAX);
+                self.get(negative);
+                self.op(0xad);
+                self.op(0x7c);
+                self.op(0x56);
+            } else {
+                self.op(0x50);
+                self.op(0x45);
+                self.get(negative);
+                self.op(0x71);
+            }
+            self.open(0x04);
+            self.trap("arithmetic overflow");
+            self.end();
+        }
+        if left_signed || op != "%" {
+            self.negate_if(r, negative);
+        }
+        self.get(r);
+        Ok(())
+    }
+
+    fn negate_if(&mut self, value: u32, negative: u32) {
+        self.get(negative);
+        self.open(0x04);
+        self.i64c(0);
+        self.get(value);
+        self.op(0x7d);
+        self.set(value);
+        self.end();
     }
 
     fn compare(&mut self, op: &str, t: &Ty, line: u32) -> CResult<()> {
@@ -5057,6 +5153,53 @@ fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
     node.stdin.take().unwrap().write_all(&wasm).unwrap();
     assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn mixed_sign_operations_preserve_both_integer_domains() {
+    let src = br#"
+        namespace example
+
+        @export("before")
+        fn before(a: i16, b: u32) -> bool { a < b }
+        @export("fits")
+        fn fits(a: u32, b: i32) -> u32 { a + b }
+        @export("after")
+        fn after(a: u64, b: i64) -> bool { a > b }
+        @export("different")
+        fn different(a: i64, b: u64) -> bool { a != b }
+        @export("offset")
+        fn offset(a: i64, b: u64) -> i64 { a + b }
+        @export("distance")
+        fn distance(a: u64, b: i64) -> u64 { a - b }
+        @export("scale")
+        fn scale(a: i64, b: u64) -> i64 { a * b }
+        @export("divide")
+        fn divide(a: u64, b: i64) -> u64 { a / b }
+        @export("rem")
+        fn rem(a: i64, b: u64) -> i64 { a % b }
+    "#;
+    check_exports(
+        src,
+        "example.before",
+        r#"
+        const high = 1n << 63n
+        assert.equal(api.before(-3, 0xffffffff), 1)
+        assert.equal(api.fits(0xffffffff, -2), -3)
+        assert.throws(() => api.fits(0, -2), WebAssembly.RuntimeError)
+        assert.equal(api.after(0n, -1n), 1)
+        assert.equal(api.different(-1n, -1n), 1)
+        assert.equal(api.offset(-1n, high), high - 1n)
+        assert.throws(() => api.offset(0n, high), WebAssembly.RuntimeError)
+        assert.equal(api.distance(0n, -1n), 1n)
+        assert.throws(() => api.distance(-1n, -1n), WebAssembly.RuntimeError)
+        assert.equal(api.scale(-1n, high), -high)
+        assert.throws(() => api.scale(1n, high), WebAssembly.RuntimeError)
+        assert.equal(api.divide(2n, -3n), 0n)
+        assert.throws(() => api.divide(3n, -2n), WebAssembly.RuntimeError)
+        assert.equal(api.rem(-9n, 4n), -1n)
+    "#,
+    );
 }
 
 #[test]
