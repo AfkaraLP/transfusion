@@ -1385,6 +1385,10 @@ pub fn field_index(prog: &Program, v: &Value, f: Sym) -> Option<usize> {
     }
 }
 
+fn items_alias(v: &Value, field: Sym) -> bool {
+    sym_str(field) == "items" && matches!(v, Value::List(_) | Value::Bytes(_) | Value::Str(_) | Value::CStr(_) | Value::Unit)
+}
+
 fn navigate<'a>(prog: &Program, mut v: &'a mut Value, keys: &[PathKey], _elems: &[PathElem]) -> R<&'a mut Value> {
     for k in keys {
         v = match k {
@@ -1396,7 +1400,7 @@ fn navigate<'a>(prog: &Program, mut v: &'a mut Value, keys: &[PathKey], _elems: 
                             sym_str(*f).parse::<usize>().unwrap_or(usize::MAX)
                         } else if matches!(v, Value::Struct(_) | Value::Enum(_)) {
                             return trap(format!("no field {} on {}", sym_str(*f), describe(prog, v)));
-                        } else if sym_str(*f) == "items" && matches!(v, Value::List(_) | Value::Bytes(_) | Value::Unit) {
+                        } else if items_alias(v, *f) {
                             // `buf.items` is the buffer itself
                             continue;
                         } else {
@@ -1455,7 +1459,7 @@ fn navigate_ref<'a>(prog: &Program, mut v: &'a Value, keys: &[PathKey]) -> R<&'a
                             sym_str(*f).parse::<usize>().unwrap_or(usize::MAX)
                         } else if matches!(v, Value::Struct(_) | Value::Enum(_)) {
                             return trap(format!("no field {} on {}", sym_str(*f), describe(prog, v)));
-                        } else if sym_str(*f) == "items" && matches!(v, Value::List(_) | Value::Bytes(_) | Value::Unit) {
+                        } else if items_alias(v, *f) {
                             continue;
                         } else {
                             return trap("PSEUDO_FIELD");
@@ -3529,6 +3533,40 @@ mod tests {
                 assert text == "aBCde"
                 upper(mut text[2..][1..=1])
                 assert text == "aBCDe"
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_ranges_follow_text_items_aliases() {
+        run(r#"
+            fn inspect(mut part: str) { assert part == "bc" }
+            fn upper(mut part: str) { part = part.to_uppercase() }
+            fn set(mut part: [u8]) { part[0] = 90u8 }
+            fn main() {
+                let text = "abcd"
+                inspect(mut text.items[1..3])
+                assert text == "abcd"
+                upper(mut text.items[1..3])
+                assert text == "aBCd"
+                let names = [c"abcd", c"efgh"]
+                set(mut names[1].items[1..3])
+                assert names[1] == c"eZgh"
+                assert names[0] == c"abcd"
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn items_on_a_struct_remains_a_field() {
+        run(r#"
+            struct Label { items: str, other: str }
+            fn upper(mut part: str) { part = part.to_uppercase() }
+            fn main() {
+                let label = Label { items: "abcd", other: "efgh" }
+                upper(mut label.items[1..3])
+                assert label.items == "aBCd"
+                assert label.other == "efgh"
             }"#)
         .unwrap();
     }
