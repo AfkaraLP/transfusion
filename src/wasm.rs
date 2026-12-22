@@ -2521,11 +2521,12 @@ impl<'w> Fx<'w> {
                 if let Some(t @ Ty::Array(..)) = want {
                     return Ok(t.clone());
                 }
-                let et = match items.first() {
-                    Some(x) => settle(self.ty(x, None)?),
-                    None => return err(e.line, "an empty array needs a type"),
+                let et = match (want, items.first()) {
+                    (Some(Ty::Slice(et)), _) => et.clone(),
+                    (_, Some(x)) => Rc::new(settle(self.ty(x, None)?)),
+                    _ => return err(e.line, "an empty array needs a type"),
                 };
-                Ok(Ty::Array(Rc::new(et), items.len() as u32))
+                Ok(Ty::Array(et, items.len() as u32))
             }
             ExprKind::Repeat(x, n) => {
                 if let Some(t @ Ty::Array(..)) = want {
@@ -2533,8 +2534,11 @@ impl<'w> Fx<'w> {
                 }
                 let ns = self.ns.clone();
                 let n = self.w.const_u64(&ns, n)?;
-                let et = settle(self.ty(x, None)?);
-                Ok(Ty::Array(Rc::new(et), n as u32))
+                let et = match want {
+                    Some(Ty::Slice(et)) => et.clone(),
+                    _ => Rc::new(settle(self.ty(x, None)?)),
+                };
+                Ok(Ty::Array(et, n as u32))
             }
             ExprKind::Tuple(items) => {
                 if let Some(t @ Ty::Tuple(_)) = want {
@@ -2557,6 +2561,7 @@ impl<'w> Fx<'w> {
             if got == Ty::Never {
                 return Ok(());
             }
+            self.coerce_top(&got, t, e.line)?;
             return self.store_to(t, d);
         }
         let line = e.line;
@@ -3907,6 +3912,17 @@ impl<'w> Fx<'w> {
         Ok(t.clone())
     }
 
+    fn call_arg(&mut self, e: &Expr, param: &Ty) -> CResult<()> {
+        let got = self.expr(e, Some(param))?;
+        if let (Ty::Array(actual, n), Ty::Slice(expected)) = (&got, param) {
+            if actual == expected {
+                self.i32c(*n as i32);
+                return Ok(());
+            }
+        }
+        self.coerce_top(&got, param, e.line)
+    }
+
     /// Call a Blood function; with an aggregate result, `dest` receives it.
     fn call_fn(&mut self, fid: u32, args: &[CallArg], dest: Option<Dest>, line: u32) -> CResult<Ty> {
         let sig = self.w.sig(fid)?;
@@ -3956,17 +3972,7 @@ impl<'w> Fx<'w> {
                 self.addr(d);
                 continue;
             }
-            if let Ty::Slice(_) = pt {
-                let at = self.ty(e, Some(pt))?;
-                if let Ty::Array(_, n) = at {
-                    let (_, d) = self.mem_of(e, None)?;
-                    self.addr(d);
-                    self.i32c(n as i32);
-                    continue;
-                }
-            }
-            let g = self.expr(e, Some(pt))?;
-            self.coerce_top(&g, pt, line)?;
+            self.call_arg(e, pt)?;
         }
         self.op(0x10);
         self.imm(idx);
@@ -4967,15 +4973,20 @@ pub fn build(prog: Rc<Program>, entry: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-fn check_exports(src: &[u8], entry: &str, assertions: &str) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
+fn build_example(src: &[u8], entry: &str) -> CResult<Vec<u8>> {
     let mut prog = Program::new();
     prog.load_source("example.blood", src, "example");
     prog.finish();
     assert!(prog.errors.is_empty(), "{:?}", prog.errors);
-    let wasm = build(Rc::new(prog), entry).unwrap();
+    build(Rc::new(prog), entry)
+}
+
+#[cfg(test)]
+fn check_exports(src: &[u8], entry: &str, assertions: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let wasm = build_example(src, entry).unwrap();
     let check = format!(
         r#"
         const assert = require("node:assert/strict")
@@ -5017,6 +5028,23 @@ fn infer_literal_bindings_through_dependent_locals() {
 }
 
 #[test]
+fn an_existing_array_cannot_change_its_stride() {
+    let src = br#"
+        namespace example
+
+        fn second(xs: [i32]) -> i32 { xs[1] }
+
+        @export("start")
+        fn start() -> i32 {
+            let a: [i64; 2] = [1, 2]
+            second(a)
+        }
+    "#;
+    let err = build_example(src, "example.start").unwrap_err();
+    assert!(err.contains("expected Slice(Int(I32)), found Array(Int(I64), 2)"), "{err}");
+}
+
+#[test]
 fn slice_arguments_use_the_parameter_element_layout() {
     let src = br#"
         namespace example
@@ -5044,6 +5072,9 @@ fn slice_arguments_use_the_parameter_element_layout() {
             second(a)
         }
 
+        @export("expression")
+        fn expression(n: i64) -> i32 { second([1, n]) }
+
         @export("indirect")
         fn indirect() -> i32 {
             let take = |ns: [i32]| -> i32 { ns[1] }
@@ -5059,6 +5090,7 @@ fn slice_arguments_use_the_parameter_element_layout() {
         assert.equal(api.empty(), 0n)
         assert.equal(api.floats(), 2.25)
         assert.equal(api.local(), -3)
+        assert.equal(api.expression(21n), 21)
         assert.equal(api.indirect(), 13)
     "#,
     );
@@ -5323,8 +5355,7 @@ impl<'w> Fx<'w> {
         }
         self.get(env);
         for (k, a) in args.iter().enumerate() {
-            let g = self.expr(&a.expr, Some(&ps[k]))?;
-            self.coerce_top(&g, &ps[k], line)?;
+            self.call_arg(&a.expr, &ps[k])?;
         }
         self.get(tidx);
         self.op(0x11);
