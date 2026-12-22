@@ -2506,7 +2506,7 @@ impl<'w> Fx<'w> {
                 let checked = !self.wrap && matches!(op, "+" | "-" | "*");
                 if !checked {
                     self.op(code);
-                    if matches!(op, "+" | "-" | "*") {
+                    if matches!(op, "+" | "-" | "*" | "&" | "|" | "^") {
                         self.normalize(t);
                     }
                     return Ok(());
@@ -5242,6 +5242,35 @@ fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
     node.stdin.take().unwrap().write_all(&wasm).unwrap();
     assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn narrow_bitwise_results_do_not_leak_upper_register_bits() {
+    check_exports(
+        br#"
+            namespace example
+            @export("set")
+            fn set() -> u32 {
+                let x: u8 = 1
+                let y: u32 = 256
+                x |= y
+                x as u32
+            }
+            @export("toggle")
+            fn toggle(x: i8, y: i32) -> i32 { x ^= y; x as i32 }
+            @export("clear")
+            fn clear(x: i16, y: i32) -> i32 { x &= y; x as i32 }
+            @export("both")
+            fn both(x: u16, y: u32) -> u32 { (x | y) as u32 }
+        "#,
+        "example.set",
+        r#"
+            assert.equal(api.set(), 1)
+            assert.equal(api.toggle(1, 128), -127)
+            assert.equal(api.clear(-1, 65535), -1)
+            assert.equal(api.both(1, 65536), 1)
+        "#,
+    );
 }
 
 #[test]
