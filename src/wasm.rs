@@ -2249,18 +2249,65 @@ impl<'w> Fx<'w> {
         self.coerce_top(got, operation, line)
     }
 
+    fn shift_count(&mut self, r: &Expr, result: &Ty) -> CResult<()> {
+        if !result.is_int() {
+            return err(r.line, "shift needs an integer operand");
+        }
+        let bits = int_bits(result);
+        if let ExprKind::Int(n, None) = &r.kind {
+            if *n < bits as u128 || self.wrap {
+                let amount = (*n % bits as u128) as i32;
+                if bits == 64 {
+                    self.i64c(amount as i64);
+                } else {
+                    self.i32c(amount);
+                }
+            } else {
+                self.trap("shift count out of range");
+            }
+            return Ok(());
+        }
+        let count = self.expr(r, None)?;
+        if count == Ty::Never {
+            return Ok(());
+        }
+        if !count.is_int() {
+            return err(r.line, "shift count must be an integer");
+        }
+        let wide = int_bits(&count) == 64;
+        if !self.wrap {
+            let amount = self.local(if wide { I64 } else { I32 });
+            self.tee(amount);
+            if wide {
+                self.i64c(bits as i64);
+                self.op(0x5a);
+            } else {
+                self.i32c(bits as i32);
+                self.op(0x4f);
+            }
+            self.open(0x04);
+            self.trap("shift count out of range");
+            self.end();
+            self.get(amount);
+        }
+        if bits == 64 && !wide {
+            self.op(0xad);
+        } else if bits != 64 && wide {
+            self.op(0xa7);
+        }
+        if self.wrap && bits < 32 {
+            self.i32c(bits as i32 - 1);
+            self.op(0x71);
+        }
+        Ok(())
+    }
+
     /// With the left operand on the stack, apply `op` with `r`.
     fn binary_rhs(&mut self, op: &str, result: &Ty, left: &Ty, r: &Expr, line: u32) -> CResult<()> {
         if op == "<<" || op == ">>" {
             self.coerce_operand(left, result, line)?;
-            let rt = if self.is_literal(r) { result.clone() } else { settle(self.ty(r, None)?) };
-            self.expr(r, Some(&rt))?;
-            let (lw, rw) = (int_bits(result) == 64, int_bits(&rt) == 64);
-            if lw && !rw {
-                self.op(0xad);
-            } else if !lw && rw {
-                self.op(0xa7);
-            }
+            self.shift_count(r, result)?;
+            let lw = int_bits(result) == 64;
             let code = match (op, lw, signed(result)) {
                 ("<<", false, _) => 0x74,
                 (">>", false, true) => 0x75,
@@ -5336,6 +5383,50 @@ fn shared_bindings_keep_initializers_that_exceed_the_requested_width() {
             assert.equal(api.branch(0), -2147483648n)
             assert.equal(api.expression(), 4294967298n)
             assert.equal(api.small(), 128n)
+        "#,
+    );
+}
+
+#[test]
+fn shift_counts_respect_semantic_width_before_register_conversion() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(x: i32) -> i32 { x }
+            @export("shared")
+            fn shared() -> i64 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                (a << 40) as i64
+            }
+            @export("byte")
+            fn byte(x: u8, amount: i64) -> u8 { x << amount }
+            @export("word")
+            fn word(x: i64, amount: i32) -> i64 { x >>= amount; x }
+            @export("huge")
+            fn huge(x: i32) -> i32 { x << 4294967297 }
+            @export("right")
+            fn right(x: i8, amount: u32) -> i8 { x >>= amount; x }
+            @export("wrapped")
+            @overflow(wrap)
+            fn wrapped(x: u8, amount: i64) -> u8 { x <<= amount; x }
+        "#,
+        "example.shared",
+        r#"
+            assert.throws(() => api.shared(), WebAssembly.RuntimeError)
+            assert.throws(() => api.huge(1), WebAssembly.RuntimeError)
+            assert.equal(api.byte(1, 7n), 128)
+            for (const n of [-1n, 8n, 4294967297n]) {
+                assert.throws(() => api.byte(1, n), WebAssembly.RuntimeError)
+            }
+            assert.throws(() => api.right(-4, 8), WebAssembly.RuntimeError)
+            assert.equal(api.right(-4, 1), -2)
+            assert.equal(api.word(-4n, 63), -1n)
+            assert.throws(() => api.word(1n, 64), WebAssembly.RuntimeError)
+            assert.throws(() => api.word(1n, -1), WebAssembly.RuntimeError)
+            assert.equal(api.wrapped(1, 8n), 1)
+            assert.equal(api.wrapped(1, -1n), 128)
         "#,
     );
 }
