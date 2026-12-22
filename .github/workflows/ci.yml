@@ -16,7 +16,8 @@ jobs:
           path: target/release/transfusion
   corpus:
     needs: build
-    runs-on: ubuntu-24.04
+    # Thorn needs a Linux runner that supports its nested user/mount namespaces.
+    runs-on: ${{ matrix.project == 'thorn' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -24,22 +25,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
+      - name: Build Transfusion on the Thorn runner
+        if: matrix.project == 'thorn'
+        run: cargo build --release
       - uses: actions/download-artifact@v4
+        if: matrix.project != 'thorn'
         with:
           name: transfusion
           path: target/release
       - run: chmod +x target/release/transfusion
-      - name: Prepare bsdtar and the Thorn build sandbox
+      - name: Install bsdtar
         if: matrix.project == 'thorn'
         run: |
           sudo apt-get update
-          sudo apt-get install -y apparmor libarchive-tools
-          sudo apparmor_parser -r <<EOF
-          abi <abi/4.0>,
-          profile thorn-corpus "$GITHUB_WORKSPACE/corpus/thorn/{bin/thorn,.cache/library.????????/consumer,.cache/cache-trust/test.????????/bin/thorn}" flags=(unconfined) {
-              userns,
-          }
-          EOF
+          sudo apt-get install -y libarchive-tools
       - run: scripts/corpus.sh corpus ${{ matrix.project }}
         env:
           # the two psychoscript tests README.md lists under Limitations
