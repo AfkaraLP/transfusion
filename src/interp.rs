@@ -86,47 +86,204 @@ pub fn start_profiler() {
     }
 }
 
+type Component = Vec<Rc<ParamSlot>>;
+
 pub struct ParamBinding {
+    state: Rc<ParamSlot>,
+    component: RefCell<Option<Rc<Component>>>,
+}
+
+struct ParamSlot {
     slot: u32,
     value: RefCell<SavedParam>,
+    binding: RefCell<std::sync::Weak<ParamBinding>>,
+    component: RefCell<std::sync::Weak<Component>>,
+}
+
+impl ParamSlot {
+    fn bind(self: &Rc<Self>) -> Rc<ParamBinding> {
+        let mut current = self.binding.borrow_mut();
+        if let Some(binding) = current.upgrade() {
+            return binding;
+        }
+        let binding = Rc::new(ParamBinding { state: self.clone(), component: RefCell::new(self.component.borrow().upgrade()) });
+        *current = Rc::downgrade(&binding);
+        binding
+    }
+
+    fn live_binding(self: &Rc<Self>) -> Option<Rc<ParamBinding>> {
+        let binding = self.binding.borrow().upgrade();
+        binding.or_else(|| {
+            let _component = self.component.borrow().upgrade()?;
+            Some(self.bind())
+        })
+    }
 }
 
 #[derive(Clone)]
 enum SavedParam {
     Plain(Value),
     Recursive { template: Rc<ClosureVal>, index: usize },
+    Mutual { template: Rc<ClosureVal>, links: Vec<(usize, std::sync::Weak<ParamSlot>)> },
 }
 
 impl SavedParam {
-    fn exchange(&mut self, slot: &mut Value, binding: &Rc<ParamBinding>) {
-        let saved = match std::mem::take(slot) {
-            Value::Closure(mut callback) => {
-                if let Some(index) = callback.params.iter().position(|p| Rc::ptr_eq(p, binding)) {
-                    Rc::make_mut(&mut callback).params.remove(index);
-                    Self::Recursive { template: callback, index }
-                } else {
-                    Self::Plain(Value::Closure(callback))
-                }
+    fn captures(&self) -> &[Rc<ParamBinding>] {
+        match self {
+            Self::Plain(Value::Closure(c)) | Self::Recursive { template: c, .. } | Self::Mutual { template: c, .. } => &c.params,
+            _ => &[],
+        }
+    }
+
+    fn save(value: Value, binding: &Rc<ParamBinding>) -> Self {
+        let Value::Closure(mut callback) = value else { return Self::Plain(value) };
+        if let Some(index) = callback.params.iter().position(|p| Rc::ptr_eq(p, binding)) {
+            Rc::make_mut(&mut callback).params.remove(index);
+            Self::Recursive { template: callback, index }
+        } else {
+            Self::Plain(Value::Closure(callback))
+        }
+    }
+
+    fn mutual(mut template: Rc<ClosureVal>, component: &Rc<Component>) -> Self {
+        let params = &mut Rc::make_mut(&mut template).params;
+        let mut links = Vec::new();
+        for index in (0..params.len()).rev() {
+            if params[index].component.borrow().as_ref().is_some_and(|group| Rc::ptr_eq(group, component)) {
+                let p = params.remove(index);
+                links.push((index, Rc::downgrade(&p.state)));
             }
-            value => Self::Plain(value),
-        };
-        *slot = match std::mem::replace(self, saved) {
+        }
+        Self::Mutual { template, links }
+    }
+
+    fn restore(self, binding: &Rc<ParamBinding>) -> Value {
+        match self {
             Self::Plain(value) => value,
             Self::Recursive { mut template, index } => {
                 Rc::make_mut(&mut template).params.insert(index, binding.clone());
                 Value::Closure(template)
             }
-        };
+            Self::Mutual { mut template, links } => {
+                let params = &mut Rc::make_mut(&mut template).params;
+                for (index, link) in links.into_iter().rev() {
+                    params.insert(index, link.upgrade().expect("component owns its callback slots").bind());
+                }
+                Value::Closure(template)
+            }
+        }
+    }
+
+    fn exchange(&mut self, slot: &mut Value, binding: &Rc<ParamBinding>) {
+        let saved = Self::save(std::mem::take(slot), binding);
+        *slot = std::mem::replace(self, saved).restore(binding);
     }
 }
 
 impl ParamBinding {
+    fn new(slot: u32, value: Value) -> Rc<Self> {
+        Rc::new(ParamSlot {
+            slot,
+            value: RefCell::new(SavedParam::Plain(value)),
+            binding: RefCell::default(),
+            component: RefCell::default(),
+        })
+        .bind()
+    }
+
     fn key(&self) -> usize {
-        std::ptr::from_ref(self).addr()
+        Rc::as_ptr(&self.state).addr()
+    }
+
+    fn snapshot(self: &Rc<Self>) -> SavedParam {
+        let saved = self.state.value.borrow();
+        match &*saved {
+            SavedParam::Mutual { .. } => SavedParam::save(saved.clone().restore(self), self),
+            _ => saved.clone(),
+        }
+    }
+
+    fn regroup(members: &[Rc<Self>], component: Option<Rc<Component>>) {
+        for p in members {
+            *p.state.component.borrow_mut() = component.as_ref().map(Rc::downgrade).unwrap_or_default();
+            *p.component.borrow_mut() = component.clone();
+        }
+        for p in members {
+            let mut saved = p.state.value.borrow_mut();
+            let current = std::mem::replace(&mut *saved, SavedParam::Plain(Value::Unit));
+            let value = current.restore(p);
+            *saved = match (&component, value) {
+                (Some(group), Value::Closure(c)) => SavedParam::mutual(c, group),
+                (_, value) => SavedParam::save(value, p),
+            };
+        }
+    }
+
+    fn exchange(self: &Rc<Self>, slot: &mut Value, saved: &SavedParams) {
+        let saving = matches!(slot, Value::Closure(_));
+        self.state.value.borrow_mut().exchange(slot, self);
+        let group = self.component.borrow().clone();
+        if let Some(group) = group {
+            let members: Vec<_> = group.iter().map(ParamSlot::bind).collect();
+            Self::regroup(&members, None);
+            for p in &members {
+                if p.component.borrow().is_none() {
+                    p.close_cycle(saved);
+                }
+            }
+        } else if saving {
+            self.close_cycle(saved);
+        }
+    }
+
+    fn has_edges(&self) -> bool {
+        self.component.borrow().is_some() || !self.state.value.borrow().captures().is_empty()
+    }
+
+    fn close_cycle(self: &Rc<Self>, saved: &SavedParams) {
+        if !self.state.value.borrow().captures().iter().any(|p| p.has_edges()) {
+            return;
+        }
+        let mut incoming = std::collections::HashMap::<usize, Vec<Rc<Self>>>::new();
+        let mut pending = vec![self.clone()];
+        while let Some(p) = pending.pop() {
+            let mut visit = |next: &Rc<Self>| {
+                if !matches!(saved.get(&next.key()), Some((_, None))) {
+                    return;
+                }
+                let parents = incoming.entry(next.key()).or_default();
+                if parents.is_empty() && !Rc::ptr_eq(self, next) {
+                    pending.push(next.clone());
+                }
+                parents.push(p.clone());
+            };
+            let value = p.state.value.borrow();
+            for next in value.captures() {
+                visit(next);
+            }
+            if let SavedParam::Mutual { links, .. } = &*value {
+                for (_, link) in links {
+                    visit(&link.upgrade().expect("component owns its callback slots").bind());
+                }
+            }
+        }
+        if !incoming.contains_key(&self.key()) {
+            return;
+        }
+        let mut members = Vec::new();
+        pending.push(self.clone());
+        while let Some(p) = pending.pop() {
+            if let Some(parents) = incoming.remove(&p.key()) {
+                pending.extend(parents);
+                members.push(p);
+            }
+        }
+        let component = Rc::new(members.iter().map(|p| p.state.clone()).collect::<Component>());
+        Self::regroup(&members, Some(component));
     }
 }
 
-type SavedParams = std::collections::HashMap<usize, (std::sync::Weak<ParamBinding>, Option<SavedParam>)>;
+type SavedParams = std::collections::HashMap<usize, (std::sync::Weak<ParamSlot>, Option<SavedParam>)>;
 
 #[derive(Clone, Default)]
 struct ClosureParams {
@@ -139,8 +296,8 @@ impl ClosureParams {
         let mut child = self.clone();
         for frame in &mut child.saved {
             frame.retain(|_, (key, value)| {
-                let Some(binding) = key.upgrade() else { return false };
-                value.get_or_insert_with(|| binding.value.borrow().clone());
+                let Some(binding) = key.upgrade().and_then(|slot| slot.live_binding()) else { return false };
+                value.get_or_insert_with(|| binding.snapshot());
                 true
             });
         }
@@ -152,7 +309,7 @@ impl ClosureParams {
     }
 
     fn capture(&self, frame: usize, slots: &[u32]) -> Vec<Rc<ParamBinding>> {
-        self.current(frame).iter().filter(|b| slots.contains(&b.slot)).cloned().collect()
+        self.current(frame).iter().filter(|b| slots.contains(&b.state.slot)).cloned().collect()
     }
 
     fn snapshot(&mut self, index: usize, p: &Rc<ParamBinding>, imported: bool) -> &mut Option<SavedParam> {
@@ -163,31 +320,33 @@ impl ClosureParams {
         if saved.len() == saved.capacity() && !saved.contains_key(&p.key()) {
             saved.retain(|_, (key, _)| key.strong_count() != 0);
         }
-        let (_, value) = saved.entry(p.key()).or_insert_with(|| (Rc::downgrade(p), imported.then(|| p.value.borrow().clone())));
+        let (_, value) = saved.entry(p.key()).or_insert_with(|| (Rc::downgrade(&p.state), imported.then(|| p.snapshot())));
         value
     }
 
     fn exchange(&mut self, index: usize, frame: &mut [Value], scope: &[Rc<ParamBinding>]) {
         for p in scope {
             let local = self.snapshot(index, p, true);
-            let slot = &mut frame[p.slot as usize];
+            let slot = &mut frame[p.state.slot as usize];
             if let Some(copy) = local {
                 copy.exchange(slot, p);
             } else {
-                p.value.borrow_mut().exchange(slot, p);
+                p.exchange(slot, &self.saved[index]);
             }
         }
     }
 
     fn enter(&mut self, frame: &mut [Value], cv: &ClosureVal, args: &mut Vec<Value>) -> R<()> {
         let index = cv.fn_id as usize;
-        if cv.def.params.last().is_some_and(|p| p.0 as usize >= frame.len()) || cv.params.iter().any(|b| b.slot as usize >= frame.len()) {
+        if cv.def.params.last().is_some_and(|p| p.0 as usize >= frame.len())
+            || cv.params.iter().any(|b| b.state.slot as usize >= frame.len())
+        {
             return trap("closure called after its frame ended");
         }
         self.exchange(index, frame, &self.current(index).to_vec());
         let mut active = cv.params.clone();
         for &slot in &cv.def.captured {
-            let binding = Rc::new(ParamBinding { slot, value: RefCell::new(SavedParam::Plain(Value::Unit)) });
+            let binding = ParamBinding::new(slot, Value::Unit);
             self.snapshot(index, &binding, false);
             active.push(binding);
         }
@@ -3625,7 +3784,7 @@ mod tests {
         let first = Rc::new(vec![42u8; 1024]);
         for i in 0..128 {
             let data = if i == 0 { first.clone() } else { Rc::new(vec![]) };
-            let scope = [Rc::new(ParamBinding { slot: 0, value: RefCell::new(SavedParam::Plain(Value::Bytes(data))) })];
+            let scope = [ParamBinding::new(0, Value::Bytes(data))];
             params.exchange(0, &mut frame, &scope);
             params.exchange(0, &mut frame, &scope);
         }
@@ -3740,6 +3899,98 @@ mod tests {
         drop(it);
         assert!(weak.upgrade().is_none());
         assert!(bindings.iter().all(|binding| binding.upgrade().is_none()));
+    }
+
+    #[test]
+    fn discarded_mutual_callbacks_release_their_captured_data() {
+        let mut prog = Program::new();
+        let source = b"namespace captures
+            fn make(data: [u8]) -> || -> u8 {
+                let install = |a: |u8| -> u8, b: |u8| -> u8, buffer: [u8]| {
+                    a = |n: u8| {
+                        if n == 0 { return buffer[0] }
+                        b(n - 1)
+                    };
+                    b = |n: u8| {
+                        if n == 0 { return buffer[1] }
+                        a(n - 1)
+                    };
+                    assert a(3) == 42
+                    assert b(3) == 23
+                    return || a(2)
+                }
+                install(|n: u8| n, |n: u8| n, data)
+            }";
+        prog.load_source("main.blood", source, "captures");
+        prog.finish();
+        let fid = prog.fn_by_name("captures.make").unwrap();
+        let mut it = Interp::new(Rc::new(prog));
+        let data = Rc::new(vec![23, 42]);
+        let Ok((Value::Closure(cb), _)) = it.call_fn(fid, vec![Value::Bytes(data.clone())]) else { panic!("expected callback") };
+        assert!(Rc::strong_count(&data) > 1);
+        drop(cb);
+        assert_eq!(Rc::strong_count(&data), 1);
+    }
+
+    #[test]
+    fn either_member_can_keep_mutual_callbacks_alive_across_calls_and_forks() {
+        run("
+            fn main() {
+                let install = |a: |i32| -> i32, b: |i32| -> i32, n: i32| {
+                    a = |x: i32| {
+                        if x == 0 { return n }
+                        b(x - 1) + 1
+                    };
+                    b = |x: i32| {
+                        if x == 0 { return n + 100 }
+                        a(x - 1) + 1
+                    };
+                    if n == 7 { return |x: i32| a(x) }
+                    return |x: i32| b(x)
+                }
+                let first = install(|n: i32| n, |n: i32| n, 7)
+                let second = install(|n: i32| n, |n: i32| n, 9)
+                let child = fork { first(3) + second(3) }
+                assert first(4) == 11
+                assert second(4) == 113
+                assert (child.join_ok() ?? 0) == 122
+                assert first(3) == 110
+                assert second(3) == 12
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn nested_callback_replacement_preserves_the_forked_pair() {
+        run("
+            fn main() {
+                let change = |n: i32| {}
+                let make = |a: |i32| -> i32| {
+                    change = |seed: i32| {
+                        let inner = |b: |i32| -> i32| {
+                            a = |x: i32| {
+                                if x == 0 { return 7 }
+                                b(x - 1)
+                            };
+                            b = |x: i32| {
+                                if x == 0 { return seed }
+                                a(x - 1)
+                            };
+                        }
+                        inner(|n: i32| n)
+                    }
+                    return |n: i32| a(n)
+                }
+                let call = make(|n: i32| n)
+                change(23)
+                assert call(3) == 23
+                let child = fork { call(3) }
+                change(42)
+                assert call(3) == 42
+                assert (child.join_ok() ?? 0) == 23
+                assert call(2) == 7
+            }")
+        .unwrap();
     }
 
     #[test]
