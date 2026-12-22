@@ -5030,6 +5030,28 @@ fn infer_literal_bindings_through_dependent_locals() {
             n
         }
 
+        fn take(n: i32) -> i32 { n }
+
+        @export("left")
+        fn left(flag: bool) -> i32 {
+            let x = if flag { 8 } else { 386 }
+            let w = if flag { 368 } else { 284 }
+            let button = if flag { 100 } else { 80 }
+            let _ = take(w - button)
+            let _ = take(x)
+            take(x - button)
+        }
+
+        @export("nested")
+        fn nested(flag: bool) -> i32 {
+            let start = 64
+            let span = 32
+            let margin = if flag { 5 } else { 9 }
+            let _ = take(start - (span + margin))
+            let _ = take(margin)
+            take(margin - start)
+        }
+
         @export("increasing")
         fn increasing() -> bool {
             let k = 2
@@ -5037,7 +5059,29 @@ fn infer_literal_bindings_through_dependent_locals() {
             k < next
         }
     "#;
-    check_exports(src, "example.sum", "assert.equal(api.sum(), 12); assert.equal(api.increasing(), 1)");
+    check_exports(
+        src,
+        "example.sum",
+        r#"
+        assert.equal(api.sum(), 12)
+        assert.equal(api.increasing(), 1)
+        assert.equal(api.left(0), 306)
+        assert.equal(api.left(1), -92)
+        assert.equal(api.nested(0), -55)
+        assert.equal(api.nested(1), -59)
+    "#,
+    );
+}
+
+#[test]
+fn floating_point_arithmetic_cannot_fill_integer_elements() {
+    let src = br#"
+        namespace example
+        fn first(xs: [i32]) -> i32 { xs[0] }
+        @export("start")
+        fn start() -> i32 { first([1.5 + 2.5]) }
+    "#;
+    assert!(build_example(src, "example.start").is_err());
 }
 
 #[test]
@@ -5117,6 +5161,16 @@ fn slice_arguments_use_the_parameter_element_layout() {
             take(a)
         }
 
+        @export("wide_break")
+        fn wide_break(n: i64) -> i32 { second([loop { break n }; 2]) }
+
+        @export("nested_unsigned")
+        fn nested_unsigned() -> u64 {
+            let a = [(1, 2), (3, 4)]
+            let take = |ns: [(u64, u64)]| -> u64 { ns[1].1 }
+            take(a)
+        }
+
         @export("expression")
         fn expression(n: i64) -> i32 { second([1, n]) }
 
@@ -5137,6 +5191,8 @@ fn slice_arguments_use_the_parameter_element_layout() {
         assert.equal(api.local(), -3)
         assert.equal(api.pair(), 3)
         assert.equal(api.unsigned(), 2n)
+        assert.equal(api.wide_break(10n), 10)
+        assert.equal(api.nested_unsigned(), 4n)
         assert.equal(api.expression(21n), 21)
         assert.equal(api.indirect(), 13)
     "#,
