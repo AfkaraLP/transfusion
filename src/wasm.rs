@@ -90,6 +90,14 @@ impl Ty {
     fn is_int(&self) -> bool {
         matches!(self, Ty::Int(_) | Ty::IntLit)
     }
+    fn same_element_layout(&self, other: &Ty) -> bool {
+        match (self, other) {
+            (Ty::Int(a), Ty::Int(b)) => a.bits() == b.bits(),
+            (Ty::Array(a, n), Ty::Array(b, m)) => n == m && a.same_element_layout(b),
+            (Ty::Tuple(a), Ty::Tuple(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.same_element_layout(y)),
+            _ => self == other,
+        }
+    }
     fn concrete(&self) -> Option<Ty> {
         if self.is_lit() || *self == Ty::Never { None } else { Some(self.clone()) }
     }
@@ -1896,7 +1904,8 @@ impl<'w> Fx<'w> {
                     let res = self.loops[k].result.clone();
                     match res {
                         Some((t, Store::Reg(r))) => {
-                            self.expr(v, Some(&t))?;
+                            let got = self.expr(v, Some(&t))?;
+                            self.coerce_top(&got, &t, v.line)?;
                             self.write_reg(r, &t);
                         }
                         Some((t, Store::Mem(d))) => {
@@ -2180,8 +2189,10 @@ impl<'w> Fx<'w> {
             _ => {}
         }
         let ot = self.operand_type(a, b, if is_cmp(op) { None } else { want })?;
-        self.expr(a, Some(&ot))?;
-        self.expr(b, Some(&ot))?;
+        for operand in [a, b] {
+            let got = self.expr(operand, Some(&ot))?;
+            self.coerce_top(&got, &ot, operand.line)?;
+        }
         if is_cmp(op) {
             self.compare(op, &ot, line)?;
             return Ok(Ty::Bool);
@@ -3928,7 +3939,7 @@ impl<'w> Fx<'w> {
     fn call_arg(&mut self, e: &Expr, param: &Ty) -> CResult<()> {
         let got = self.expr(e, Some(param))?;
         if let (Ty::Array(actual, n), Ty::Slice(expected)) = (&got, param) {
-            if actual == expected || (actual.is_int() && expected.is_int() && int_bits(actual) == int_bits(expected)) {
+            if actual.same_element_layout(expected) {
                 self.i32c(*n as i32);
                 return Ok(());
             }
