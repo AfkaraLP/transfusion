@@ -48,7 +48,7 @@ for p in "${projects[@]}"; do
         cd "$dir/thorn"
         # psychoscript's deps.sh takes pkg/regex from anomalyco/blood-private, which is not public. Use
         # anomalyco's regex package as thermite vendors it (transfusion's pkg/regex) for the build.
-        sed -i "s|^  ./psychoscript/deps.sh\$|  rm -rf pkg/regex; cp -R '$here/pkg/regex' pkg/regex|" build.sh
+        sed -i "s|^  ./psychoscript/deps.sh\$|  rm -rf pkg/regex; mkdir -p pkg; cp -R '$here/pkg/regex' pkg/regex|" build.sh
         trap 'git checkout -q -- build.sh' EXIT
         ./build.sh >"$dir/thorn-build.log" 2>&1 || { echo "build failed (see $dir/thorn-build.log)"; exit 1; }
         tests/all.sh ${THORN_NETWORK:+--network}
