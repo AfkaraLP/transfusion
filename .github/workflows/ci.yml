@@ -29,11 +29,17 @@ jobs:
           name: transfusion
           path: target/release
       - run: chmod +x target/release/transfusion
-      - name: Install bsdtar
+      - name: Prepare bsdtar and the Thorn build sandbox
         if: matrix.project == 'thorn'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libarchive-tools
+          sudo apt-get install -y apparmor libarchive-tools
+          sudo apparmor_parser -r <<EOF
+          abi <abi/4.0>,
+          profile thorn-corpus "$GITHUB_WORKSPACE/corpus/thorn/{bin/thorn,.cache/library.????????/consumer,.cache/cache-trust/test.????????/bin/thorn}" flags=(unconfined) {
+              userns,
+          }
+          EOF
       - run: scripts/corpus.sh corpus ${{ matrix.project }}
         env:
           # the two psychoscript tests README.md lists under Limitations
