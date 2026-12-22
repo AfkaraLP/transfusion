@@ -90,6 +90,20 @@ impl Ty {
     fn is_int(&self) -> bool {
         matches!(self, Ty::Int(_) | Ty::IntLit)
     }
+    fn same_element_layout(&self, other: &Ty) -> bool {
+        match (self, other) {
+            (Ty::Int(a), Ty::Int(b)) => a.bits() == b.bits(),
+            (Ty::Array(a, n), Ty::Array(b, m)) => n == m && a.same_element_layout(b),
+            (Ty::Tuple(a), Ty::Tuple(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.same_element_layout(y)),
+            _ => self == other,
+        }
+    }
+    fn check_mutable_layout(&self, param: &Ty, line: u32) -> CResult<()> {
+        if self.same_element_layout(param) {
+            return Ok(());
+        }
+        err(line, format!("mutable argument has layout {:?}, expected {:?}; specify the parameter type on the binding", self, param))
+    }
     fn concrete(&self) -> Option<Ty> {
         if self.is_lit() || *self == Ty::Never { None } else { Some(self.clone()) }
     }
@@ -273,12 +287,16 @@ impl Wasm {
         if let ExprKind::Int(v, _) = &e.kind {
             return Ok(*v as u64);
         }
+        self.const_integer(ns, e).map(|v| v as u64)
+    }
+
+    fn const_integer(&mut self, ns: &[String], e: &Expr) -> CResult<i128> {
         let (node, nslots, errs) = crate::compile::Compiler::compile_expr_standalone(&self.prog, ns, e, "<len>");
         if !errs.is_empty() {
             return err(e.line, errs.join("; "));
         }
         let v = self.it.eval_standalone(&node, nslots).map_err(|_| format!("line {}: cannot evaluate a length", e.line))?;
-        v.as_int().map(|x| x as u64).ok_or_else(|| format!("line {}: a length must be an integer", e.line))
+        v.as_int().ok_or_else(|| format!("line {}: a length must be an integer", e.line))
     }
 
     fn struct_layout(&mut self, id: u32) -> CResult<Rc<StructLayout>> {
@@ -704,6 +722,7 @@ struct Fx<'w> {
     loops: Vec<LoopCx>,
     ret: Ty,
     sret: Option<u32>,
+    inferring_uses: bool,
     memo: HashMap<(usize, String), Ty>,
 }
 
@@ -732,23 +751,51 @@ fn settle(t: Ty) -> Ty {
     }
 }
 
+fn operation_type(left: &Ty, right: &Ty) -> (Ty, bool) {
+    if let (Ty::Int(a), Ty::Int(b)) = (left, right) {
+        if a.signed() != b.signed() {
+            let mixed_u64 = *a == IntTy::U64 || *b == IntTy::U64;
+            return (Ty::Int(if *a == IntTy::U64 { IntTy::U64 } else { IntTy::I64 }), mixed_u64);
+        }
+        if b.bits() == 64 {
+            return (right.clone(), false);
+        }
+    }
+    (left.clone(), false)
+}
+
 fn is_arith(op: &str) -> bool {
     matches!(op, "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^")
 }
 
-fn is_cmp(op: &str) -> bool {
-    matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=")
-}
-
-/// Literals, `name` and arithmetic of them: an expression that takes `name`'s type from its context.
-fn lit_or(e: &Expr, name: &str) -> bool {
+fn integer_arithmetic(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(_, None) | ExprKind::Float(_, None) => true,
-        ExprKind::Ident(n) => n == name,
-        ExprKind::Unary("-", x) => lit_or(x, name),
-        ExprKind::Binary(op, a, b) if is_arith(op) => lit_or(a, name) && lit_or(b, name),
+        ExprKind::Int(n, None) => *n <= u64::MAX as u128,
+        ExprKind::Unary("-", x) => integer_arithmetic(x),
+        ExprKind::Binary(op, a, b) if is_arith(op) || matches!(*op, "<<" | ">>") => integer_arithmetic(a) && integer_arithmetic(b),
+        ExprKind::Block(b) => matches!(&b.stmts[..], [Stmt::Expr(x)] if integer_arithmetic(x)),
         _ => false,
     }
+}
+
+fn literals_fit(e: &Expr, it: IntTy) -> bool {
+    let fits_block = |b: &Block| matches!(&b.stmts[..], [Stmt::Expr(x)] if literals_fit(x, it));
+    match &e.kind {
+        ExprKind::Int(n, None) => *n <= it.max() as u128,
+        ExprKind::Char(c) => *c as u128 <= it.max() as u128,
+        ExprKind::Unary("-", x) => match &x.kind {
+            ExprKind::Int(n, None) => *n <= (-it.min()) as u128,
+            _ => it.signed() && literals_fit(x, it),
+        },
+        ExprKind::Binary(op, a, b) => literals_fit(a, it) && (matches!(*op, "<<" | ">>") || literals_fit(b, it)),
+        ExprKind::If(_, t, Some(f)) => fits_block(t) && literals_fit(f, it),
+        ExprKind::Block(b) => fits_block(b),
+        _ => true,
+    }
+}
+
+fn is_cmp(op: &str) -> bool {
+    matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=")
 }
 
 fn mentions(e: &Expr, name: &str) -> bool {
@@ -758,10 +805,6 @@ fn mentions(e: &Expr, name: &str) -> bool {
         ExprKind::Binary(_, a, b) => mentions(a, name) || mentions(b, name),
         _ => false,
     }
-}
-
-fn bare(e: &Expr, name: &str) -> bool {
-    lit_or(e, name) && mentions(e, name)
 }
 
 fn attr_string(a: &Attr) -> Option<String> {
@@ -1109,7 +1152,7 @@ impl<'w> Fx<'w> {
         self.restore(s);
         let t = r?;
         // literal-only expressions keep their literal type so callers can retype them
-        let t = if self.is_literal(e) && want.and_then(|w| w.concrete()).is_none() {
+        let t = if (self.is_literal(e) || self.untyped_arithmetic(e)) && want.and_then(|w| w.concrete()).is_none() {
             if t.is_float() {
                 Ty::FloatLit
             } else if t.is_int() {
@@ -1162,10 +1205,25 @@ impl<'w> Fx<'w> {
         Ok(if fa.is_float() || fb.is_float() { Ty::F64 } else { Ty::Int(IntTy::I64) })
     }
 
+    fn untyped_arithmetic(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_, None) | ExprKind::Float(_, None) => true,
+            ExprKind::Ident(n) => self.find(n).is_some_and(|i| self.locals[i].ty.is_lit()),
+            ExprKind::Unary("-", x) => self.untyped_arithmetic(x),
+            ExprKind::Binary(op, a, b) if is_arith(op) => self.untyped_arithmetic(a) && self.untyped_arithmetic(b),
+            _ => false,
+        }
+    }
+
+    fn bare(&self, e: &Expr, name: &str) -> bool {
+        self.untyped_arithmetic(e) && mentions(e, name)
+    }
+
     /// The type a variable initialised by a bare literal takes, from its first use in `rest`.
     fn infer_from_uses(&mut self, name: &str, literal: &Ty, rest: &[Stmt]) -> Option<Ty> {
         // later statements are typed with their own variables declared: in a snapshot
         let snap = self.snapshot();
+        let previous = std::mem::replace(&mut self.inferring_uses, true);
         let saved = std::mem::take(&mut self.memo);
         self.scopes.push(vec![]);
         if let Ok(store) = self.storage(literal) {
@@ -1174,6 +1232,7 @@ impl<'w> Fx<'w> {
         let r = self.infer_stmts(name, rest);
         self.restore(snap);
         self.memo = saved;
+        self.inferring_uses = previous;
         r
     }
 
@@ -1185,7 +1244,7 @@ impl<'w> Fx<'w> {
                         if let Some(t) = self.use_in(name, init) {
                             return Some(t);
                         }
-                        if bare(init, name) {
+                        if self.bare(init, name) {
                             if let Some(te) = ty {
                                 let ns = self.ns.clone();
                                 if let Ok(t) = self.w.resolve_type(&ns, te, init.line) {
@@ -1201,7 +1260,7 @@ impl<'w> Fx<'w> {
                         let ns = self.ns.clone();
                         let t = match (ty, init) {
                             (Some(te), _) => self.w.resolve_type(&ns, te, 0).ok(),
-                            (None, Some(e)) => self.ty(e, None).ok().map(settle),
+                            (None, Some(e)) => self.ty(e, None).ok(),
                             _ => None,
                         };
                         if let Some(t) = t {
@@ -1229,17 +1288,24 @@ impl<'w> Fx<'w> {
         r
     }
 
+    fn numeric_peer(&mut self, e: &Expr) -> Option<Ty> {
+        match self.try_ty(e)? {
+            Ty::FloatLit => Some(Ty::F64),
+            t => t.concrete(),
+        }
+    }
+
     fn use_in(&mut self, name: &str, e: &Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::Binary(op, a, b) => {
                 if *op != "<<" && *op != ">>" && *op != "&&" && *op != "||" {
-                    if bare(a, name) && !self.is_literal(b) {
-                        if let Some(t) = self.try_ty(b).and_then(|t| t.concrete()) {
+                    if self.bare(a, name) && !self.is_literal(b) {
+                        if let Some(t) = self.numeric_peer(b) {
                             return Some(t);
                         }
                     }
-                    if bare(b, name) && !self.is_literal(a) {
-                        if let Some(t) = self.try_ty(a).and_then(|t| t.concrete()) {
+                    if self.bare(b, name) && !self.is_literal(a) {
+                        if let Some(t) = self.numeric_peer(a) {
                             return Some(t);
                         }
                     }
@@ -1248,12 +1314,12 @@ impl<'w> Fx<'w> {
             }
             ExprKind::Assign(op, l, r) => {
                 if *op != "<<=" && *op != ">>=" {
-                    if bare(r, name) {
+                    if self.bare(r, name) {
                         if let Some(t) = self.try_ty(l).and_then(|t| t.concrete()) {
                             return Some(t);
                         }
                     }
-                    if bare(l, name) && !self.is_literal(r) {
+                    if self.bare(l, name) && !self.is_literal(r) {
                         if let Some(t) = self.try_ty(r).and_then(|t| t.concrete()) {
                             return Some(t);
                         }
@@ -1262,11 +1328,12 @@ impl<'w> Fx<'w> {
                 self.use_in(name, l).or_else(|| self.use_in(name, r))
             }
             ExprKind::Index(b, i) => {
-                if bare(i, name) {
+                if self.bare(i, name) {
                     return Some(Ty::Int(IntTy::U64));
                 }
                 if let ExprKind::Range(lo, hi, _) = &i.kind {
-                    if lo.as_ref().map(|x| bare(x, name)).unwrap_or(false) || hi.as_ref().map(|x| bare(x, name)).unwrap_or(false) {
+                    if lo.as_ref().map(|x| self.bare(x, name)).unwrap_or(false) || hi.as_ref().map(|x| self.bare(x, name)).unwrap_or(false)
+                    {
                         return Some(Ty::Int(IntTy::U64));
                     }
                 }
@@ -1275,7 +1342,7 @@ impl<'w> Fx<'w> {
             ExprKind::Call(callee, args) => {
                 if let Some(ps) = self.param_types(callee) {
                     for (k, a) in args.iter().enumerate() {
-                        if bare(&a.expr, name) {
+                        if self.bare(&a.expr, name) {
                             if let Some(t) = ps.get(k) {
                                 return Some(t.clone());
                             }
@@ -1284,7 +1351,7 @@ impl<'w> Fx<'w> {
                 }
                 if let ExprKind::Field(recv, m) = &callee.kind {
                     if matches!(m.as_str(), "min" | "max" | "clamp" | "pow" | "atan2" | "hypot") {
-                        if bare(recv, name) {
+                        if self.bare(recv, name) {
                             for a in args {
                                 if let Some(t) = self.try_ty(&a.expr).and_then(|t| t.concrete()) {
                                     return Some(t);
@@ -1304,7 +1371,7 @@ impl<'w> Fx<'w> {
                 None
             }
             ExprKind::Return(Some(x)) => {
-                if bare(x, name) {
+                if self.bare(x, name) {
                     return self.ret.concrete();
                 }
                 self.use_in(name, x)
@@ -1699,14 +1766,14 @@ impl<'w> Fx<'w> {
         Ok((t, d))
     }
 
-    /// Evaluate an index into an i32 local, checking it against `bound` (a constant length when
-    /// non-negative, else -(local)-1 holding the length).
-    fn index_value(&mut self, i: &Expr, bound: i64) -> CResult<u32> {
+    fn index_operand(&mut self, i: &Expr) -> CResult<()> {
         let it = self.ty(i, Some(&Ty::Int(IntTy::U64)))?;
         let it = if it.is_lit() { Ty::Int(IntTy::U64) } else { it };
-        self.expr(i, Some(&it))?;
-        let idx = self.local(I32);
-        if int_bits(&it) == 64 {
+        let got = self.expr(i, Some(&it))?;
+        if !got.is_int() && got != Ty::Never {
+            return err(i.line, format!("expected integer index, found {:?}", got));
+        }
+        if int_bits(&got) == 64 {
             // an index beyond u32 is out of bounds
             let wide = self.local(I64);
             self.tee(wide);
@@ -1718,6 +1785,14 @@ impl<'w> Fx<'w> {
             self.get(wide);
             self.op(0xa7);
         }
+        Ok(())
+    }
+
+    /// Evaluate an index into an i32 local, checking it against `bound` (a constant length when
+    /// non-negative, else -(local)-1 holding the length).
+    fn index_value(&mut self, i: &Expr, bound: i64) -> CResult<u32> {
+        self.index_operand(i)?;
+        let idx = self.local(I32);
         self.tee(idx);
         if bound >= 0 {
             self.i32c(bound as i32);
@@ -1896,7 +1971,8 @@ impl<'w> Fx<'w> {
                     let res = self.loops[k].result.clone();
                     match res {
                         Some((t, Store::Reg(r))) => {
-                            self.expr(v, Some(&t))?;
+                            let got = self.expr(v, Some(&t))?;
+                            self.coerce_top(&got, &t, v.line)?;
                             self.write_reg(r, &t);
                         }
                         Some((t, Store::Mem(d))) => {
@@ -1923,7 +1999,8 @@ impl<'w> Fx<'w> {
                             self.gen_into(v, &ret, Dest { base: s, off: 0 })?;
                         }
                         None => {
-                            self.expr(v, Some(&ret))?;
+                            let got = self.expr(v, Some(&ret))?;
+                            self.coerce_top(&got, &ret, v.line)?;
                         }
                     }
                 }
@@ -2002,16 +2079,14 @@ impl<'w> Fx<'w> {
         let z = self.local(I32);
         match lo {
             Some(x) => {
-                self.expr(x, Some(&Ty::Int(IntTy::U64)))?;
-                self.op(0xa7);
+                self.index_operand(x)?;
             }
             None => self.i32c(0),
         }
         self.set(a);
         match hi {
             Some(x) => {
-                self.expr(x, Some(&Ty::Int(IntTy::U64)))?;
-                self.op(0xa7);
+                self.index_operand(x)?;
                 if incl {
                     self.i32c(1);
                     self.op(0x6a);
@@ -2028,6 +2103,11 @@ impl<'w> Fx<'w> {
         self.get(len);
         self.op(0x4b);
         self.op(0x72);
+        if incl && hi.is_some() {
+            self.get(z);
+            self.op(0x45);
+            self.op(0x72);
+        }
         self.open(0x04);
         self.trap("slice out of bounds");
         self.end();
@@ -2082,8 +2162,7 @@ impl<'w> Fx<'w> {
                             self.i32c(0);
                         }
                         self.get(tmp);
-                        self.op(if vt == I64 { 0x7d } else { 0x6b });
-                        self.normalize(&t);
+                        self.arith("-", &t, line)?;
                     }
                     _ => return err(line, format!("cannot negate {:?}", t)),
                 }
@@ -2129,7 +2208,7 @@ impl<'w> Fx<'w> {
     }
 
     fn gen_binary(&mut self, op: &str, a: &Expr, b: &Expr, want: Option<&Ty>, line: u32) -> CResult<Ty> {
-        match op {
+        let result = match op {
             "&&" => {
                 self.expr(a, Some(&Ty::Bool))?;
                 self.open_t(0x04, I32);
@@ -2149,45 +2228,268 @@ impl<'w> Fx<'w> {
                 return Ok(Ty::Bool);
             }
             "<<" | ">>" => {
-                let t = if self.is_literal(a) {
+                if self.is_literal(a) {
                     want.filter(|t| t.is_int()).cloned().unwrap_or(Ty::Int(IntTy::I64))
                 } else {
                     settle(self.ty(a, want)?)
-                };
-                self.expr(a, Some(&t))?;
-                let rt = if self.is_literal(b) { t.clone() } else { settle(self.ty(b, None)?) };
-                self.expr(b, Some(&rt))?;
-                let (lw, rw) = (int_bits(&t) == 64, int_bits(&rt) == 64);
-                if lw && !rw {
-                    self.op(0xad);
-                } else if !lw && rw {
-                    self.op(0xa7);
                 }
-                let code = match (op, lw, signed(&t)) {
-                    ("<<", false, _) => 0x74,
-                    (">>", false, true) => 0x75,
-                    (">>", false, false) => 0x76,
-                    ("<<", true, _) => 0x86,
-                    (">>", true, true) => 0x87,
-                    _ => 0x88,
-                };
-                self.op(code);
-                if op == "<<" {
-                    self.normalize(&t);
-                }
-                return Ok(t);
             }
-            _ => {}
-        }
-        let ot = self.operand_type(a, b, if is_cmp(op) { None } else { want })?;
-        self.expr(a, Some(&ot))?;
-        self.expr(b, Some(&ot))?;
+            _ => self.operand_type(a, b, if is_cmp(op) { None } else { want })?,
+        };
+        let context = self.literal_context(a, &result)?;
+        let got = self.expr(a, Some(&context))?;
+        self.binary_rhs(op, &context, &got, b, line)?;
         if is_cmp(op) {
-            self.compare(op, &ot, line)?;
             return Ok(Ty::Bool);
         }
-        self.arith(op, &ot, line)?;
-        Ok(ot)
+        if context != result && !self.is_literal(b) {
+            self.finish_binary(op, &context, &result, line)?;
+            return Ok(result);
+        }
+        Ok(context)
+    }
+
+    fn literal_context(&self, operand: &Expr, context: &Ty) -> CResult<Ty> {
+        if let Ty::Int(it) = context
+            && self.is_literal(operand)
+            && !literals_fit(operand, *it)
+        {
+            for wide in [IntTy::I64, IntTy::U64] {
+                if literals_fit(operand, wide) {
+                    return Ok(Ty::Int(wide));
+                }
+            }
+            return err(operand.line, "integer literal out of range");
+        }
+        Ok(context.clone())
+    }
+
+    fn coerce_operand(&mut self, got: &Ty, operation: &Ty, line: u32) -> CResult<()> {
+        if got.is_lit() && (operation.is_float() || (operation.is_int() && got.is_int())) {
+            return Ok(());
+        }
+        if got.is_int() && operation.is_int() && self.w.class(got) == self.w.class(operation) {
+            return Ok(());
+        }
+        self.coerce_top(got, operation, line)
+    }
+
+    fn shift_count(&mut self, r: &Expr, result: &Ty) -> CResult<()> {
+        if !result.is_int() {
+            return err(r.line, "shift needs an integer operand");
+        }
+        let bits = int_bits(result);
+        if let ExprKind::Int(n, None) = &r.kind {
+            if *n < bits as u128 || self.wrap {
+                let amount = (*n % bits as u128) as i32;
+                if bits == 64 {
+                    self.i64c(amount as i64);
+                } else {
+                    self.i32c(amount);
+                }
+            } else {
+                self.trap("shift count out of range");
+            }
+            return Ok(());
+        }
+        let count = self.expr(r, None)?;
+        if count == Ty::Never {
+            return Ok(());
+        }
+        if !count.is_int() {
+            return err(r.line, "shift count must be an integer");
+        }
+        let wide = int_bits(&count) == 64;
+        if !self.wrap {
+            let amount = self.local(if wide { I64 } else { I32 });
+            self.tee(amount);
+            if wide {
+                self.i64c(bits as i64);
+                self.op(0x5a);
+            } else {
+                self.i32c(bits as i32);
+                self.op(0x4f);
+            }
+            self.open(0x04);
+            self.trap("shift count out of range");
+            self.end();
+            self.get(amount);
+        }
+        if bits == 64 && !wide {
+            self.op(0xad);
+        } else if bits != 64 && wide {
+            self.op(0xa7);
+        }
+        if self.wrap && bits < 32 {
+            self.i32c(bits as i32 - 1);
+            self.op(0x71);
+        }
+        Ok(())
+    }
+
+    /// With the left operand on the stack, apply `op` with `r`.
+    fn binary_rhs(&mut self, op: &str, result: &Ty, left: &Ty, r: &Expr, line: u32) -> CResult<()> {
+        if op == "<<" || op == ">>" {
+            self.coerce_operand(left, result, line)?;
+            self.shift_count(r, result)?;
+            let lw = int_bits(result) == 64;
+            let code = match (op, lw, signed(result)) {
+                ("<<", false, _) => 0x74,
+                (">>", false, true) => 0x75,
+                (">>", false, false) => 0x76,
+                ("<<", true, _) => 0x86,
+                (">>", true, true) => 0x87,
+                _ => 0x88,
+            };
+            self.op(code);
+            if op == "<<" {
+                self.normalize(result);
+            }
+            return Ok(());
+        }
+        let context = self.literal_context(r, result)?;
+        let (operation, mixed_u64) = if result.is_int() && !self.is_literal(r) {
+            operation_type(result, &self.ty(r, Some(result))?)
+        } else {
+            operation_type(result, &context)
+        };
+        self.coerce_operand(left, &operation, line)?;
+        let right = self.expr(r, Some(&context))?;
+        self.coerce_operand(&right, &operation, r.line)?;
+        if mixed_u64 && !matches!(op, "&" | "|" | "^") {
+            self.mixed_u64(op, signed(result), line)?;
+        } else if is_cmp(op) {
+            self.compare(op, &operation, line)?;
+        } else {
+            self.arith(op, &operation, line)?;
+        }
+        if is_cmp(op) {
+            return Ok(());
+        }
+        self.finish_binary(op, &operation, result, line)
+    }
+
+    fn finish_binary(&mut self, op: &str, operation: &Ty, result: &Ty, line: u32) -> CResult<()> {
+        if let Ty::Int(it) = result
+            && result != operation
+        {
+            if !self.wrap && matches!(op, "+" | "-" | "*" | "/" | "%") {
+                if it.bits() == 64 {
+                    return err(line, "integer literal needs an explicit signed or unsigned type");
+                }
+                self.checked_narrow(*it);
+            } else {
+                self.convert(operation, result, line)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mixed_u64(&mut self, op: &str, left_signed: bool, line: u32) -> CResult<()> {
+        let unsigned = Ty::Int(IntTy::U64);
+        if self.wrap && matches!(op, "+" | "-" | "*") {
+            return self.arith(op, &unsigned, line);
+        }
+        let b = self.local(I64);
+        let a = self.local(I64);
+        self.set(b);
+        self.set(a);
+        let signed_arg = if left_signed { a } else { b };
+        let negative = self.local(I32);
+        self.get(signed_arg);
+        self.i64c(0);
+        self.op(0x53);
+        self.set(negative);
+        if is_cmp(op) {
+            self.get(negative);
+            self.open_t(0x04, I32);
+            let below = matches!(op, "<" | "<=");
+            let above = matches!(op, ">" | ">=");
+            self.i32c((op == "!=" || (left_signed && below) || (!left_signed && above)) as i32);
+            self.else_();
+            self.get(a);
+            self.get(b);
+            self.compare(op, &unsigned, line)?;
+            self.end();
+            return Ok(());
+        }
+        let r = self.local(I64);
+        if matches!(op, "+" | "-") {
+            self.get(a);
+            self.get(b);
+            self.op(if op == "+" { 0x7c } else { 0x7d });
+            self.tee(r);
+            self.get(a);
+            let domain = if left_signed { Ty::Int(IntTy::I64) } else { unsigned };
+            self.compare(if op == "+" { "<" } else { ">" }, &domain, line)?;
+            if !left_signed {
+                self.get(negative);
+                self.op(0x73);
+            }
+            self.open(0x04);
+            self.trap("arithmetic overflow");
+            self.end();
+            self.get(r);
+            return Ok(());
+        }
+        self.negate_if(signed_arg, negative);
+        self.get(a);
+        self.get(b);
+        self.arith(op, &unsigned, line)?;
+        self.set(r);
+        if !self.wrap && (op == "*" || (!left_signed && op == "/")) {
+            self.get(r);
+            if left_signed {
+                self.i64c(i64::MAX);
+                self.get(negative);
+                self.op(0xad);
+                self.op(0x7c);
+                self.op(0x56);
+            } else {
+                self.op(0x50);
+                self.op(0x45);
+                self.get(negative);
+                self.op(0x71);
+            }
+            self.open(0x04);
+            self.trap("arithmetic overflow");
+            self.end();
+        }
+        if left_signed || op != "%" {
+            self.negate_if(r, negative);
+        }
+        self.get(r);
+        Ok(())
+    }
+
+    fn negate_if(&mut self, value: u32, negative: u32) {
+        self.get(negative);
+        self.open(0x04);
+        self.i64c(0);
+        self.get(value);
+        self.op(0x7d);
+        self.set(value);
+        self.end();
+    }
+
+    fn compare_pair(&mut self, op: &str, left: &Ty, right: &Ty, line: u32) -> CResult<()> {
+        if !left.is_int() || !right.is_int() {
+            self.coerce_top(right, left, line)?;
+            return self.compare(op, left, line);
+        }
+        let (domain, mixed_u64) = operation_type(left, right);
+        if int_bits(&domain) == 64 {
+            if int_bits(right) < 64 {
+                self.convert(right, &domain, line)?;
+            }
+            if int_bits(left) < 64 {
+                let b = self.local(I64);
+                self.set(b);
+                self.convert(left, &domain, line)?;
+                self.get(b);
+            }
+        }
+        if mixed_u64 { self.mixed_u64(op, signed(left), line) } else { self.compare(op, &domain, line) }
     }
 
     fn compare(&mut self, op: &str, t: &Ty, line: u32) -> CResult<()> {
@@ -2214,6 +2516,22 @@ impl<'w> Fx<'w> {
         };
         self.op(code);
         Ok(())
+    }
+
+    fn checked_narrow(&mut self, it: IntTy) {
+        let r = self.local(I64);
+        self.tee(r);
+        self.i64c(it.min() as i64);
+        self.op(0x53);
+        self.get(r);
+        self.i64c(it.max() as i64);
+        self.op(0x55);
+        self.op(0x72);
+        self.open(0x04);
+        self.trap("arithmetic overflow");
+        self.end();
+        self.get(r);
+        self.op(0xa7);
     }
 
     /// Apply a binary arithmetic operator to the two values of type `t` on the stack.
@@ -2295,10 +2613,39 @@ impl<'w> Fx<'w> {
                     })
                 };
                 let code = plain(op).ok_or_else(|| format!("line {}: operator {} on integers", line, op))?;
-                let checked = !self.wrap && matches!(op, "+" | "-" | "*");
+                if self.wrap && op == "/" && sg && it.bits() >= 32 {
+                    let vt = if wide { I64 } else { I32 };
+                    let b = self.local(vt);
+                    let a = self.local(vt);
+                    self.set(b);
+                    self.set(a);
+                    self.get(b);
+                    if wide {
+                        self.i64c(-1);
+                    } else {
+                        self.i32c(-1);
+                    }
+                    self.op(if wide { 0x51 } else { 0x46 });
+                    self.open_t(0x04, vt);
+                    if wide {
+                        self.i64c(0);
+                    } else {
+                        self.i32c(0);
+                    }
+                    self.get(a);
+                    self.op(if wide { 0x7d } else { 0x6b });
+                    self.else_();
+                    self.get(a);
+                    self.get(b);
+                    self.op(code);
+                    self.end();
+                    return Ok(());
+                }
+                let narrow_division = op == "/" && sg && it.bits() < 32;
+                let checked = !self.wrap && (narrow_division || matches!(op, "+" | "-" | "*"));
                 if !checked {
                     self.op(code);
-                    if matches!(op, "+" | "-" | "*") {
+                    if narrow_division || matches!(op, "+" | "-" | "*" | "&" | "|" | "^") {
                         self.normalize(t);
                     }
                     return Ok(());
@@ -2315,19 +2662,7 @@ impl<'w> Fx<'w> {
                     self.get(b);
                     self.op(ext);
                     self.op(plain(op).map(|c| c + 0x12).unwrap());
-                    let r = self.local(I64);
-                    self.tee(r);
-                    self.i64c(it.min() as i64);
-                    self.op(0x53);
-                    self.get(r);
-                    self.i64c(it.max() as i64);
-                    self.op(0x55);
-                    self.op(0x72);
-                    self.open(0x04);
-                    self.trap("arithmetic overflow");
-                    self.end();
-                    self.get(r);
-                    self.op(0xa7);
+                    self.checked_narrow(*it);
                     return Ok(());
                 }
                 let b = self.local(I64);
@@ -2350,14 +2685,14 @@ impl<'w> Fx<'w> {
                         self.get(b);
                         self.op(0x54);
                     }
-                    ("*", false) => {
+                    ("*", _) => {
                         self.get(a);
                         self.op(0x50);
                         self.op(0x45);
                         self.open_t(0x04, I32);
                         self.get(r);
                         self.get(a);
-                        self.op(0x80);
+                        self.op(if sg { 0x7f } else { 0x80 });
                         self.get(b);
                         self.op(0x52);
                         self.else_();
@@ -2521,11 +2856,12 @@ impl<'w> Fx<'w> {
                 if let Some(t @ Ty::Array(..)) = want {
                     return Ok(t.clone());
                 }
-                let et = match items.first() {
-                    Some(x) => settle(self.ty(x, None)?),
-                    None => return err(e.line, "an empty array needs a type"),
+                let et = match (want, items.first()) {
+                    (Some(Ty::Slice(et)), _) => et.clone(),
+                    (_, Some(x)) => Rc::new(settle(self.ty(x, None)?)),
+                    _ => return err(e.line, "an empty array needs a type"),
                 };
-                Ok(Ty::Array(Rc::new(et), items.len() as u32))
+                Ok(Ty::Array(et, items.len() as u32))
             }
             ExprKind::Repeat(x, n) => {
                 if let Some(t @ Ty::Array(..)) = want {
@@ -2533,8 +2869,11 @@ impl<'w> Fx<'w> {
                 }
                 let ns = self.ns.clone();
                 let n = self.w.const_u64(&ns, n)?;
-                let et = settle(self.ty(x, None)?);
-                Ok(Ty::Array(Rc::new(et), n as u32))
+                let et = match want {
+                    Some(Ty::Slice(et)) => et.clone(),
+                    _ => Rc::new(settle(self.ty(x, None)?)),
+                };
+                Ok(Ty::Array(et, n as u32))
             }
             ExprKind::Tuple(items) => {
                 if let Some(t @ Ty::Tuple(_)) = want {
@@ -2557,6 +2896,7 @@ impl<'w> Fx<'w> {
             if got == Ty::Never {
                 return Ok(());
             }
+            self.coerce_top(&got, t, e.line)?;
             return self.store_to(t, d);
         }
         let line = e.line;
@@ -2564,8 +2904,12 @@ impl<'w> Fx<'w> {
             ExprKind::StructLit(p, fields, base) => {
                 let segs = path_of(p).ok_or_else(|| format!("line {}: bad struct literal", line))?;
                 match self.w.prog.lookup(&self.ns, &segs) {
-                    Some((ItemRef::Struct(s), n)) if n == segs.len() => self.struct_into(s, fields, base.as_deref(), d, line),
-                    Some((ItemRef::Enum(en), n)) if n + 1 == segs.len() => self.variant_into(en, &segs[n], VArgs::Named(fields), d, line),
+                    Some((ItemRef::Struct(s), n)) if n == segs.len() && *t == Ty::Struct(s) => {
+                        self.struct_into(s, fields, base.as_deref(), d, line)
+                    }
+                    Some((ItemRef::Enum(en), n)) if n + 1 == segs.len() && *t == Ty::Enum(en) => {
+                        self.variant_into(en, &segs[n], VArgs::Named(fields), d, line)
+                    }
                     _ => err(line, format!("unknown struct {}", segs.join("."))),
                 }
             }
@@ -2576,7 +2920,8 @@ impl<'w> Fx<'w> {
             },
             ExprKind::Array(items) => {
                 let et = match t {
-                    Ty::Array(et, _) => (**et).clone(),
+                    Ty::Array(et, n) if *n as usize == items.len() => (**et).clone(),
+                    Ty::Array(..) => return err(line, "wrong number of array elements"),
                     _ => return err(line, "array literal for a non-array"),
                 };
                 let (s, a) = self.w.size_align(&et)?;
@@ -2586,15 +2931,21 @@ impl<'w> Fx<'w> {
                 }
                 Ok(())
             }
-            ExprKind::Repeat(x, _) => {
+            ExprKind::Repeat(x, count) => {
                 let (et, n) = match t {
                     Ty::Array(et, n) => ((**et).clone(), *n),
                     _ => return err(line, "array literal for a non-array"),
                 };
+                if self.w.const_u64(&self.ns.clone(), count)? != n as u64 {
+                    return err(line, "wrong number of array elements");
+                }
                 let (s, a) = self.w.size_align(&et)?;
                 let stride = align_up(s, a);
                 if n == 0 {
-                    return Ok(());
+                    let snap = self.snapshot();
+                    let checked = self.gen_into(x, &et, d);
+                    self.restore(snap);
+                    return checked;
                 }
                 self.gen_into(x, &et, d)?;
                 if matches!(x.kind, ExprKind::Int(0, _) | ExprKind::Float(..)) && self.is_zero(x) {
@@ -2636,7 +2987,8 @@ impl<'w> Fx<'w> {
             }
             ExprKind::Tuple(items) => {
                 let ts = match t {
-                    Ty::Tuple(ts) => ts.clone(),
+                    Ty::Tuple(ts) if ts.len() == items.len() => ts.clone(),
+                    Ty::Tuple(_) => return err(line, "wrong number of tuple elements"),
                     _ => return err(line, "tuple for a non-tuple"),
                 };
                 let (offs, _, _) = self.w.tuple_layout(&ts)?;
@@ -2659,20 +3011,20 @@ impl<'w> Fx<'w> {
                 _ => err(line, format!(".{} for {:?}", name, t)),
             },
             ExprKind::Call(callee, args) => {
-                self.gen_call(callee, args, Some(t), Some(d), line)?;
-                Ok(())
+                let got = self.gen_call(callee, args, Some(t), Some(d), line)?;
+                self.coerce_top(&got, t, line)
             }
             ExprKind::Block(b) => {
-                self.gen_block(b, Some(t), Some(d))?;
-                Ok(())
+                let got = self.gen_block(b, Some(t), Some(d))?;
+                self.coerce_top(&got, t, line)
             }
             ExprKind::If(c, th, els) => {
-                self.gen_if(c, th, els.as_deref(), Some(t), Some(d))?;
-                Ok(())
+                let got = self.gen_if(c, th, els.as_deref(), Some(t), Some(d))?;
+                self.coerce_top(&got, t, line)
             }
             ExprKind::Match(s, arms) => {
-                self.gen_match(s, arms, Some(t), Some(d), line)?;
-                Ok(())
+                let got = self.gen_match(s, arms, Some(t), Some(d), line)?;
+                self.coerce_top(&got, t, line)
             }
             ExprKind::Attributed(attrs, x) => {
                 let saved = self.wrap;
@@ -2690,6 +3042,7 @@ impl<'w> Fx<'w> {
                 if got == Ty::Never {
                     return Ok(());
                 }
+                self.coerce_top(&got, t, line)?;
                 let (s, _) = self.w.size_align(t)?;
                 let src = self.local(I32);
                 self.set(src);
@@ -2899,6 +3252,7 @@ impl<'w> Fx<'w> {
                 if t.is_lit() {
                     let n = name.clone().unwrap_or_default();
                     match self.infer_from_uses(&n, &t, rest) {
+                        Some(Ty::Int(it)) if t == Ty::IntLit && !literals_fit(e, it) => settle(t),
                         Some(u) if (t == Ty::IntLit && (u.is_int() || u.is_float())) || (t == Ty::FloatLit && u.is_float()) => u,
                         _ => settle(t),
                     }
@@ -2930,7 +3284,7 @@ impl<'w> Fx<'w> {
 
     /// Reconcile a value's type with the type it is stored as (literals typed differently, Never).
     fn coerce_top(&mut self, got: &Ty, want: &Ty, line: u32) -> CResult<()> {
-        if got == want || *got == Ty::Never {
+        if got.same_element_layout(want) || *got == Ty::Never {
             return Ok(());
         }
         match (got, want) {
@@ -2956,7 +3310,7 @@ impl<'w> Fx<'w> {
                         self.write_reg(reg, &lt);
                     } else {
                         self.get(reg);
-                        self.compound(bin, &lt, r, line)?;
+                        self.binary_rhs(bin, &lt, &lt, r, line)?;
                         self.set(reg);
                     }
                     return Ok(());
@@ -2981,39 +3335,9 @@ impl<'w> Fx<'w> {
             self.coerce_top(&got, &lt, line)?;
         } else {
             self.load_from(&lt, d)?;
-            self.compound(bin, &lt, r, line)?;
+            self.binary_rhs(bin, &lt, &lt, r, line)?;
         }
         self.store_to(&lt, d)
-    }
-
-    /// With the left operand on the stack, apply `op` with `r`.
-    fn compound(&mut self, op: &str, t: &Ty, r: &Expr, line: u32) -> CResult<()> {
-        if op == "<<" || op == ">>" {
-            let rt = if self.is_literal(r) { t.clone() } else { settle(self.ty(r, None)?) };
-            self.expr(r, Some(&rt))?;
-            let (lw, rw) = (int_bits(t) == 64, int_bits(&rt) == 64);
-            if lw && !rw {
-                self.op(0xad);
-            } else if !lw && rw {
-                self.op(0xa7);
-            }
-            let code = match (op, lw, signed(t)) {
-                ("<<", false, _) => 0x74,
-                (">>", false, true) => 0x75,
-                (">>", false, false) => 0x76,
-                ("<<", true, _) => 0x86,
-                (">>", true, true) => 0x87,
-                _ => 0x88,
-            };
-            self.op(code);
-            if op == "<<" {
-                self.normalize(t);
-            }
-            return Ok(());
-        }
-        let got = self.expr(r, Some(t))?;
-        self.coerce_top(&got, t, line)?;
-        self.arith(op, t, line)
     }
 
     // ------------------------------------------------ control flow
@@ -3269,39 +3593,100 @@ impl<'w> Fx<'w> {
                 _ => return err(line, "a for range needs both ends"),
             };
             let ns = self.ns.clone();
+            let lower = self.ty(lo, None)?.concrete();
+            let upper = self.ty(hi, None)?.concrete();
             let t = match te {
                 Some(te) => self.w.resolve_type(&ns, te, line)?,
-                None => {
-                    let lt = self.ty(lo, None)?;
-                    let ht = self.ty(hi, None)?;
-                    match (lt.concrete(), ht.concrete()) {
-                        (Some(t), _) | (None, Some(t)) => t,
-                        _ => self.infer_from_uses(&name, &Ty::IntLit, &b.stmts).filter(|t| t.is_int()).unwrap_or(Ty::Int(IntTy::I64)),
-                    }
-                }
+                None => lower
+                    .clone()
+                    .or_else(|| upper.clone())
+                    .or_else(|| self.infer_from_uses(&name, &Ty::IntLit, &b.stmts).filter(|t| t.is_int()))
+                    .unwrap_or(Ty::Int(IntTy::I64)),
             };
-            let vt = if int_bits(&t) == 64 { I64 } else { I32 };
+            let mut bound = |expr: &Expr, ty: Option<Ty>| {
+                if let Some(ty) = ty {
+                    return (ty, None);
+                }
+                let value = match &expr.kind {
+                    ExprKind::Int(n, None) => Some(*n as i128),
+                    _ if integer_arithmetic(expr) => self.w.const_integer(&ns, expr).ok(),
+                    _ => None,
+                };
+                let ty = match (value, &t) {
+                    (Some(n), Ty::Int(it)) if (it.min()..=it.max()).contains(&n) => t.clone(),
+                    (Some(n), _) if n > i64::MAX as i128 => Ty::Int(IntTy::U64),
+                    (None, Ty::Int(IntTy::U64)) if self.is_literal(expr) => t.clone(),
+                    _ => Ty::Int(IntTy::I64),
+                };
+                (ty, value)
+            };
+            let (lower, low) = bound(lo, lower);
+            let (upper, high) = bound(hi, upper);
+            if !lower.is_int() || !upper.is_int() || !t.is_int() {
+                return err(line, "for range needs integer bounds and binding");
+            }
+            let (domain, mixed) = operation_type(&lower, &upper);
+            let counter = if mixed {
+                Ty::Int(IntTy::U64)
+            } else if int_bits(&domain) < 32 {
+                Ty::Int(if signed(&domain) { IntTy::I32 } else { IntTy::U32 })
+            } else {
+                domain
+            };
+            let vt = if int_bits(&counter) == 64 { I64 } else { I32 };
             let i = self.local(vt);
             let end = self.local(vt);
-            let g = self.expr(lo, Some(&t))?;
-            self.coerce_top(&g, &t, line)?;
-            self.set(i);
-            let g = self.expr(hi, Some(&t))?;
-            self.coerce_top(&g, &t, line)?;
-            self.set(end);
+            for (expr, ty, value, dest) in [(lo, &lower, low, i), (hi, &upper, high, end)] {
+                if let Some(n) = value {
+                    if vt == I64 {
+                        self.i64c(n as i64);
+                    } else {
+                        self.i32c(n as i32);
+                    }
+                } else {
+                    let got = self.expr(expr, Some(ty))?;
+                    self.coerce_operand(&got, &counter, line)?;
+                }
+                self.set(dest);
+            }
             self.open(0x02);
             let brk = self.depth;
+            let negative = if mixed && signed(&lower) {
+                let flag = self.local(I32);
+                self.get(i);
+                self.i64c(0);
+                self.op(0x53);
+                self.set(flag);
+                Some(flag)
+            } else {
+                if mixed {
+                    self.get(end);
+                    self.i64c(0);
+                    self.op(0x53);
+                    self.br_if(brk);
+                }
+                None
+            };
             self.open(0x03);
             let top = self.depth;
-            self.get(i);
-            self.get(end);
-            let cmp = if *incl { ">" } else { ">=" };
-            self.compare(cmp, &t, line)?;
-            self.br_if(brk);
+            let exit_if = |fx: &mut Self, cmp: &str| -> CResult<()> {
+                fx.get(i);
+                fx.get(end);
+                fx.compare(cmp, &counter, line)?;
+                if let Some(flag) = negative {
+                    fx.get(flag);
+                    fx.op(0x45);
+                    fx.op(0x71);
+                }
+                fx.br_if(brk);
+                Ok(())
+            };
+            exit_if(self, if *incl { ">" } else { ">=" })?;
             self.open(0x02);
             let cont = self.depth;
-            let v = self.local(vt);
+            let v = self.local(if int_bits(&t) == 64 { I64 } else { I32 });
             self.get(i);
+            self.convert(&counter, &t, line)?;
             self.set(v);
             self.declare(&name, t.clone(), Store::Reg(v));
             self.loops.push(LoopCx { label: label.clone(), brk, cont, result: None });
@@ -3313,10 +3698,7 @@ impl<'w> Fx<'w> {
             self.end();
             if *incl {
                 // stop after the last value without stepping past the type's range
-                self.get(i);
-                self.get(end);
-                self.compare("==", &t, line)?;
-                self.br_if(brk);
+                exit_if(self, "==")?;
             }
             self.get(i);
             if vt == I64 {
@@ -3327,6 +3709,14 @@ impl<'w> Fx<'w> {
                 self.op(0x6a);
             }
             self.set(i);
+            if let Some(flag) = negative {
+                self.get(flag);
+                self.get(i);
+                self.op(0x50);
+                self.op(0x45);
+                self.op(0x71);
+                self.set(flag);
+            }
             self.br(top);
             self.end();
             self.end();
@@ -3513,30 +3903,29 @@ impl<'w> Fx<'w> {
                 match self.w.prog.lookup(&self.ns, &[n.clone()]) {
                     Some((ItemRef::Const(_), 1)) if self.w.class(t) != Class::Agg => {
                         self.scrut_load(s, t)?;
-                        self.gen_path(&[n.clone()], line, Some(t))?;
-                        self.compare("==", t, line)?;
+                        let bound = self.gen_path(&[n.clone()], line, Some(t))?;
+                        self.compare_pair("==", t, &bound, line)?;
                     }
                     _ => self.i32c(1),
                 }
             }
             Pat::Lit(e) => {
                 self.scrut_load(s, t)?;
-                let g = self.expr(e, Some(t))?;
-                self.coerce_top(&g, t, line)?;
-                self.compare("==", t, line)?;
+                let bound = self.expr(e, Some(t))?;
+                self.compare_pair("==", t, &bound, line)?;
             }
             Pat::Range(lo, hi, incl) => {
                 let mut parts = 0;
                 if let Some(lo) = lo {
                     self.scrut_load(s, t)?;
-                    self.expr(lo, Some(t))?;
-                    self.compare(">=", t, line)?;
+                    let bound = self.expr(lo, Some(t))?;
+                    self.compare_pair(">=", t, &bound, line)?;
                     parts += 1;
                 }
                 if let Some(hi) = hi {
                     self.scrut_load(s, t)?;
-                    self.expr(hi, Some(t))?;
-                    self.compare(if *incl { "<=" } else { "<" }, t, line)?;
+                    let bound = self.expr(hi, Some(t))?;
+                    self.compare_pair(if *incl { "<=" } else { "<" }, t, &bound, line)?;
                     parts += 1;
                 }
                 match parts {
@@ -3559,8 +3948,8 @@ impl<'w> Fx<'w> {
                     None => {
                         // a constant path
                         self.scrut_load(s, t)?;
-                        self.gen_path(path, line, Some(t))?;
-                        self.compare("==", t, line)?;
+                        let bound = self.gen_path(path, line, Some(t))?;
+                        self.compare_pair("==", t, &bound, line)?;
                         return Ok(());
                     }
                 };
@@ -3907,13 +4296,27 @@ impl<'w> Fx<'w> {
         Ok(t.clone())
     }
 
+    fn call_arg(&mut self, e: &Expr, param: &Ty) -> CResult<()> {
+        let got = self.expr(e, Some(param))?;
+        if let (Ty::Array(actual, n), Ty::Slice(expected)) = (&got, param) {
+            if actual.same_element_layout(expected) {
+                self.i32c(*n as i32);
+                return Ok(());
+            }
+        }
+        self.coerce_top(&got, param, e.line)
+    }
+
     /// Call a Blood function; with an aggregate result, `dest` receives it.
     fn call_fn(&mut self, fid: u32, args: &[CallArg], dest: Option<Dest>, line: u32) -> CResult<Ty> {
         let sig = self.w.sig(fid)?;
-        let idx = self.w.fn_ref(fid);
         if args.len() != sig.params.len() {
             return err(line, format!("{} takes {} arguments, given {}", self.w.prog.fns[fid as usize].name, sig.params.len(), args.len()));
         }
+        if self.inferring_uses {
+            return Ok(sig.ret.clone());
+        }
+        let idx = self.w.fn_ref(fid);
         let ret_agg = self.w.class(&sig.ret) == Class::Agg;
         let mut rd = None;
         if ret_agg {
@@ -3941,6 +4344,7 @@ impl<'w> Fx<'w> {
                     if let Some(i) = self.find(n) {
                         if let Store::Reg(r) = self.locals[i].store.clone() {
                             let t = self.locals[i].ty.clone();
+                            t.check_mutable_layout(pt, e.line)?;
                             let (s, al) = self.w.size_align(&t)?;
                             let o = self.slot(s, al);
                             let d = self.fp_dest(o);
@@ -3952,21 +4356,12 @@ impl<'w> Fx<'w> {
                         }
                     }
                 }
-                let (_, d) = self.mem_of(e, Some(pt))?;
+                let (t, d) = self.mem_of(e, Some(pt))?;
+                t.check_mutable_layout(pt, e.line)?;
                 self.addr(d);
                 continue;
             }
-            if let Ty::Slice(_) = pt {
-                let at = self.ty(e, Some(pt))?;
-                if let Ty::Array(_, n) = at {
-                    let (_, d) = self.mem_of(e, None)?;
-                    self.addr(d);
-                    self.i32c(n as i32);
-                    continue;
-                }
-            }
-            let g = self.expr(e, Some(pt))?;
-            self.coerce_top(&g, pt, line)?;
+            self.call_arg(e, pt)?;
         }
         self.op(0x10);
         self.imm(idx);
@@ -4377,34 +4772,50 @@ impl<'w> Fx<'w> {
     fn int_math(&mut self, m: &str, t: &Ty, xs: &[&Expr], line: u32) -> CResult<Ty> {
         let t = settle(t.clone());
         let vt = if int_bits(&t) == 64 { I64 } else { I32 };
+        let arg = |k: usize| xs.get(k).copied().ok_or_else(|| format!("line {}: {} needs more arguments", line, m));
         let push = |fx: &mut Self, k: usize| -> CResult<()> {
-            let e = xs.get(k).copied().ok_or_else(|| format!("line {}: {} needs more arguments", line, m))?;
+            let e = arg(k)?;
             let g = fx.expr(e, Some(&t))?;
             fx.coerce_top(&g, &t, line)
         };
-        let lt = |fx: &mut Self| -> CResult<()> { fx.compare("<", &t, line) };
         match m {
             "min" | "max" | "clamp" => {
-                let mut steps: Vec<bool> = vec![m == "min"];
-                if m == "clamp" {
-                    steps = vec![false, true];
-                }
-                push(self, 0)?;
-                for (k, is_min) in steps.into_iter().enumerate() {
-                    push(self, k + 1)?;
-                    let b = self.local(vt);
-                    let a = self.local(vt);
-                    self.set(b);
-                    self.set(a);
-                    self.get(a);
-                    self.get(b);
-                    self.get(a);
-                    self.get(b);
-                    lt(self)?;
-                    if !is_min {
-                        self.op(0x45);
+                let save = |fx: &mut Self, k: usize| -> CResult<(u32, Ty)> {
+                    let e = arg(k)?;
+                    let actual = fx.expr(e, Some(&t))?;
+                    if !actual.is_int() && actual != Ty::Never {
+                        return err(e.line, format!("expected integer in {}, found {:?}", m, actual));
                     }
-                    self.op(0x1b);
+                    let actual = if actual == Ty::Never { t.clone() } else { settle(actual) };
+                    let r = fx.local(if int_bits(&actual) == 64 { I64 } else { I32 });
+                    fx.set(r);
+                    Ok((r, actual))
+                };
+                let choose = |fx: &mut Self, op: &str, a: &(u32, Ty), b: &(u32, Ty)| -> CResult<()> {
+                    fx.get(a.0);
+                    fx.convert(&a.1, &t, line)?;
+                    fx.get(b.0);
+                    fx.convert(&b.1, &t, line)?;
+                    fx.get(a.0);
+                    fx.get(b.0);
+                    fx.compare_pair(op, &a.1, &b.1, line)?;
+                    fx.op(0x1b);
+                    Ok(())
+                };
+                let value = save(self, 0)?;
+                let bound = save(self, 1)?;
+                if m == "clamp" {
+                    let high = save(self, 2)?;
+                    self.get(value.0);
+                    self.get(bound.0);
+                    self.compare_pair("<", &value.1, &bound.1, line)?;
+                    self.open_t(0x04, vt);
+                    choose(self, "<", &bound, &high)?;
+                    self.else_();
+                    choose(self, "<", &value, &high)?;
+                    self.end();
+                } else {
+                    choose(self, if m == "min" { "<" } else { ">" }, &value, &bound)?;
                 }
                 Ok(t)
             }
@@ -4517,6 +4928,7 @@ impl Wasm {
             loops: vec![],
             ret: sig.ret.clone(),
             sret: None,
+            inferring_uses: false,
             memo: HashMap::new(),
         };
         struct F<'a> {
@@ -4966,11 +5378,843 @@ pub fn build(prog: Rc<Program>, entry: &str) -> Result<Vec<u8>, String> {
     Ok(w.emit())
 }
 
-#[test]
-fn infer_literal_bindings_through_dependent_locals() {
+#[cfg(test)]
+fn build_example(src: &[u8], entry: &str) -> CResult<Vec<u8>> {
+    let mut prog = Program::new();
+    prog.load_source("example.blood", src, "example");
+    prog.finish();
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    build(Rc::new(prog), entry)
+}
+
+#[cfg(test)]
+fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    let wasm = build_example(src, entry).unwrap();
+    let check = format!(
+        r#"
+        const assert = require("node:assert/strict")
+        const mod = new WebAssembly.Module(require("node:fs").readFileSync(0))
+        const api = new WebAssembly.Instance(mod).exports
+        {assertions}
+    "#
+    );
+    let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
+    node.stdin.take().unwrap().write_all(&wasm).unwrap();
+    assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn shared_bindings_keep_initializers_that_exceed_the_requested_width() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(x: i32) -> i32 { x }
+            fn bit(x: u8) -> u8 { x }
+            @export("direct")
+            fn direct() -> i64 {
+                let a = 2147483648
+                let b = 2147483648
+                let _ = take(a - b)
+                a as i64
+            }
+            @export("branch")
+            fn branch(flag: bool) -> i64 {
+                let a = if flag { -2147483649 } else { -2147483648 }
+                let b = if flag { -2147483649 } else { -2147483648 }
+                let _ = take(a - b)
+                b as i64
+            }
+            @export("expression")
+            fn expression() -> i64 {
+                let a = 4294967296 + 2
+                let b = 4294967296 + 2
+                let _ = take(a - b)
+                a as i64
+            }
+            @export("small")
+            fn small() -> i64 {
+                let a = 256
+                let b = 256
+                let _ = bit(a - b)
+                (a >> 1) as i64
+            }
+        "#,
+        "example.direct",
+        r#"
+            assert.equal(api.direct(), 2147483648n)
+            assert.equal(api.branch(1), -2147483649n)
+            assert.equal(api.branch(0), -2147483648n)
+            assert.equal(api.expression(), 4294967298n)
+            assert.equal(api.small(), 128n)
+        "#,
+    );
+}
+
+#[test]
+fn shift_counts_respect_semantic_width_before_register_conversion() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(x: i32) -> i32 { x }
+            @export("shared")
+            fn shared() -> i64 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                (a << 40) as i64
+            }
+            @export("byte")
+            fn byte(x: u8, amount: i64) -> u8 { x << amount }
+            @export("word")
+            fn word(x: i64, amount: i32) -> i64 { x >>= amount; x }
+            @export("huge")
+            fn huge(x: i32) -> i32 { x << 4294967297 }
+            @export("right")
+            fn right(x: i8, amount: u32) -> i8 { x >>= amount; x }
+            @export("wrapped")
+            @overflow(wrap)
+            fn wrapped(x: u8, amount: i64) -> u8 { x <<= amount; x }
+        "#,
+        "example.shared",
+        r#"
+            assert.throws(() => api.shared(), WebAssembly.RuntimeError)
+            assert.throws(() => api.huge(1), WebAssembly.RuntimeError)
+            assert.equal(api.byte(1, 7n), 128)
+            for (const n of [-1n, 8n, 4294967297n]) {
+                assert.throws(() => api.byte(1, n), WebAssembly.RuntimeError)
+            }
+            assert.throws(() => api.right(-4, 8), WebAssembly.RuntimeError)
+            assert.equal(api.right(-4, 1), -2)
+            assert.equal(api.word(-4n, 63), -1n)
+            assert.throws(() => api.word(1n, 64), WebAssembly.RuntimeError)
+            assert.throws(() => api.word(1n, -1), WebAssembly.RuntimeError)
+            assert.equal(api.wrapped(1, 8n), 1)
+            assert.equal(api.wrapped(1, -1n), 128)
+        "#,
+    );
+}
+
+#[test]
+fn narrow_division_checks_the_quotient_before_store_or_widening() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i8) -> i8 { n }
+            @export("shared")
+            fn shared() -> i64 {
+                let a = -128
+                let b = 0
+                let _ = take(a + b)
+                let c = a / -1
+                let xs = [c]
+                xs[0] as i64
+            }
+            @export("short")
+            fn short(n: i16, d: i16) -> i64 { n /= d; n as i64 }
+            @export("wrapped")
+            @overflow(wrap)
+            fn wrapped(n: i8, d: i8) -> i64 { (n / d) as i64 }
+            @export("rest")
+            fn rest(n: i8) -> i8 { n % -1 }
+        "#,
+        "example.shared",
+        r#"
+            assert.throws(() => api.shared(), WebAssembly.RuntimeError)
+            assert.throws(() => api.short(-32768, -1), WebAssembly.RuntimeError)
+            assert.equal(api.short(-32767, -1), 32767n)
+            assert.equal(api.short(-32768, 1), -32768n)
+            assert.equal(api.short(-7, 2), -3n)
+            assert.throws(() => api.short(0, 0), WebAssembly.RuntimeError)
+            assert.equal(api.wrapped(-128, -1), -128n)
+            assert.throws(() => api.wrapped(1, 0), WebAssembly.RuntimeError)
+            assert.equal(api.rest(-128), 0)
+        "#,
+    );
+}
+
+#[test]
+fn provisional_mutable_arguments_keep_the_type_of_later_calls_visible() {
+    check_exports(
+        br#"
+            namespace example
+            fn widen(mut n: i64) -> f64 { n as f64 }
+            fn tune(mut n: f32) -> f32 { n += 0.25; n }
+            @export("start")
+            fn start() -> f64 {
+                let a = 1
+                let c = 2
+                let b = widen(c)
+                a + b
+            }
+            @export("float")
+            fn float() -> f32 {
+                let x = 1
+                let y = 2.5
+                let z = tune(mut y)
+                x + z + y
+            }
+        "#,
+        "example.start",
+        "assert.equal(api.start(), 3); assert.equal(api.float(), 6.5)",
+    );
+}
+
+#[test]
+fn shared_locals_compare_both_ways_without_truncating_integer_literals() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared() -> bool {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                a < 4294967296 && 4294967296 > b && a > -4294967296 && -4294967296 < b
+            }
+            @export("sum")
+            fn sum(a: i32) -> i32 { a += 4294967296; a }
+            @export("cancel")
+            fn cancel(a: i32) -> i32 { a + 2147483648 }
+            @export("left")
+            fn left(a: i32) -> i64 { (2147483648 + a) as i64 }
+            @export("left_wrap")
+            @overflow(wrap)
+            fn left_wrap(a: i32) -> i64 { (2147483648 + a) as i64 }
+            @export("negative")
+            fn negative(a: u32) -> bool { -1 < a && a > -1 }
+            @export("big")
+            fn big(a: i32) -> bool { a < 18446744073709551615 && 18446744073709551615 > a }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), 1)
+            assert.throws(() => api.sum(1), WebAssembly.RuntimeError)
+            assert.equal(api.cancel(-2147483648), 0)
+            assert.equal(api.left(-2147483648), 0n)
+            assert.throws(() => api.left(1), WebAssembly.RuntimeError)
+            assert.equal(api.left_wrap(1), -2147483647n)
+            assert.equal(api.negative(0), 1)
+            assert.equal(api.big(-1), 1)
+            assert.equal(api.big(1), 1)
+        "#,
+    );
+}
+
+#[test]
+fn unary_negation_checks_the_operand_width() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i8) -> i8 { n }
+            @export("shared")
+            fn shared() -> i64 {
+                let a = -128
+                let b = 0
+                let _ = take(a + b)
+                (-a) as i64
+            }
+            @export("wide")
+            fn wide(a: i64) -> i64 { -a }
+            @export("wrapped")
+            @overflow(wrap)
+            fn wrapped(a: i8) -> i64 { (-a) as i64 }
+        "#,
+        "example.shared",
+        r#"
+            assert.throws(() => api.shared(), WebAssembly.RuntimeError)
+            assert.throws(() => api.wide(-(1n << 63n)), WebAssembly.RuntimeError)
+            assert.equal(api.wide(-23n), 23n)
+            assert.equal(api.wrapped(-128), -128n)
+        "#,
+    );
+}
+
+#[test]
+fn wrapping_division_handles_minimum_signed_integers_but_still_traps_on_zero() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            @overflow(wrap)
+            fn shared() -> i64 {
+                let a = -2147483648
+                let b = 0
+                let _ = take(a + b)
+                (a / -1) as i64
+            }
+            @export("wide")
+            @overflow(wrap)
+            fn wide(a: i64, b: i64) -> i64 { a /= b; a }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), -2147483648n)
+            assert.equal(api.wide(-(1n << 63n), -1n), -(1n << 63n))
+            assert.equal(api.wide(24n, -1n), -24n)
+            assert.equal(api.wide(24n, -5n), -4n)
+            assert.throws(() => api.wide(24n, 0n), WebAssembly.RuntimeError)
+        "#,
+    );
+}
+
+#[test]
+fn narrow_bitwise_results_do_not_leak_upper_register_bits() {
+    check_exports(
+        br#"
+            namespace example
+            @export("set")
+            fn set() -> u32 {
+                let x: u8 = 1
+                let y: u32 = 256
+                x |= y
+                x as u32
+            }
+            @export("toggle")
+            fn toggle(x: i8, y: i32) -> i32 { x ^= y; x as i32 }
+            @export("clear")
+            fn clear(x: i16, y: i32) -> i32 { x &= y; x as i32 }
+            @export("both")
+            fn both(x: u16, y: u32) -> u32 { (x | y) as u32 }
+        "#,
+        "example.set",
+        r#"
+            assert.equal(api.set(), 1)
+            assert.equal(api.toggle(1, 128), -127)
+            assert.equal(api.clear(-1, 65535), -1)
+            assert.equal(api.both(1, 65536), 1)
+        "#,
+    );
+}
+
+#[test]
+fn unsigned_range_endpoints_keep_context_inside_literal_arithmetic() {
+    check_exports(
+        br#"
+            namespace example
+            @export("high")
+            fn high() -> i32 {
+                let n: i32 = 0
+                for i: u64 in 9223372036854775808..(9223372036854775808 + 2) {
+                    n += 1
+                    if n > 3 { break }
+                }
+                n
+            }
+            @export("top")
+            fn top() -> i32 {
+                let n: i32 = 0
+                for i: u64 in (18446744073709551615 - 1)..=18446744073709551615 {
+                    n += 1
+                    if n > 3 { break }
+                }
+                n
+            }
+            @export("negative")
+            fn negative() -> i32 {
+                for i: u64 in 0..(2 - 3) { return 1 }
+                0
+            }
+            @export("narrow")
+            fn narrow() -> i32 {
+                for i: u8 in 254..(255 + 1) { return 1 }
+                0
+            }
+            fn choose(mut calls: i32) -> bool { calls += 1; true }
+            @export("dynamic")
+            fn dynamic() -> i32 {
+                let calls: i32 = 0
+                let n: i32 = 0
+                for i: u64 in 9223372036854775808..(if choose(mut calls) { 9223372036854775808 + 1 } else { 0 }) {
+                    n += 1
+                    if n > 3 { break }
+                }
+                n * 10 + calls
+            }
+            @export("intermediate")
+            fn intermediate() -> i32 {
+                for i: u64 in 0..((9223372036854775807 + 1) / 9223372036854775808) { return 1 }
+                0
+            }
+            @export("ordinary")
+            fn ordinary(hi: u64) -> i32 {
+                for i in (9223372036854775808 + 1)..hi { return 1 }
+                0
+            }
+        "#,
+        "example.high",
+        r#"
+            assert.equal(api.negative(), 0)
+            assert.equal(api.narrow(), 1)
+            assert.equal(api.dynamic(), 11)
+            assert.equal(api.intermediate(), 1)
+            assert.equal(api.high(), 2)
+            assert.equal(api.top(), 2)
+            assert.equal(api.ordinary(9223372036854775809n), 0)
+            assert.equal(api.ordinary(9223372036854775810n), 1)
+        "#,
+    );
+}
+
+#[test]
+fn for_ranges_compare_endpoints_before_converting_the_loop_variable() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared() -> i32 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                for i in a..4294967296i64 { return 1 }
+                0
+            }
+            @export("wide")
+            fn wide(lo: i32, hi: i64) -> i32 {
+                let n: i32 = 0
+                for i in lo..=hi {
+                    n += 1
+                    if n > 4 { break }
+                }
+                n
+            }
+            @export("signed")
+            fn signed(lo: i64, hi: u64) -> i32 {
+                let n: i32 = 0
+                for i in lo..=hi {
+                    n += 1
+                    if n > 4 { break }
+                }
+                n
+            }
+            @export("unsigned")
+            fn unsigned(lo: u64, hi: i32) -> i32 {
+                for i in lo..hi { return 1 }
+                0
+            }
+            @export("narrow")
+            fn narrow(lo: u8, hi: u32) -> i64 {
+                let sum: i64 = 0
+                for i in lo..hi { sum += i as i64 }
+                sum
+            }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), 1)
+            assert.equal(api.wide(2147483647, 2147483648n), 2)
+            assert.equal(api.wide(0, -4294967296n), 0)
+            assert.equal(api.signed(-2n, 1n), 4)
+            assert.equal(api.signed(-1n, -1n), 5)
+            assert.equal(api.signed(9223372036854775807n, 9223372036854775808n), 2)
+            assert.equal(api.unsigned(1n, -1), 0)
+            assert.equal(api.unsigned(0n, 1), 1)
+            assert.equal(api.narrow(254, 258), 510n)
+        "#,
+    );
+}
+
+#[test]
+fn compound_assignments_preserve_the_right_operand_until_store() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared(delta: i64) -> i64 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                a += delta
+                a as i64
+            }
+            @export("narrow")
+            fn narrow(x: u8, d: u32) -> u8 { x /= d; x }
+            @export("stored")
+            fn stored(n: i64) -> i32 {
+                let xs: [i32; 2] = [7, 8]
+                xs[1] %= n
+                xs[1]
+            }
+            @export("unsigned")
+            fn unsigned(n: u64) -> i32 { let x: i32 = -1; x += n; x }
+            @overflow(wrap)
+            @export("wrap")
+            fn wrap(n: u64) -> u8 { let x: u8 = 2; x += n; x }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(-2147483649n), -2147483648n)
+            assert.throws(() => api.shared(4294967296n), WebAssembly.RuntimeError)
+            assert.equal(api.narrow(252, 257), 0)
+            assert.equal(api.stored(4294967299n), 8)
+            assert.equal(api.unsigned(2147483648n), 2147483647)
+            assert.throws(() => api.unsigned(-1n), WebAssembly.RuntimeError)
+            assert.equal(api.wrap(-1n), 1)
+        "#,
+    );
+}
+
+#[test]
+fn mutable_layout_matches_the_parameter_before_passing_an_address() {
+    for body in [
+        "let a = 1; let b = 2; let _ = take(a + b); inc(mut a, mut b)",
+        "let p = Pair { a: 1, b: 2 }; inc(mut p.a, mut p.b)",
+        "let v: [i32; 2] = [1, 2]; inc(mut v[0], mut v[1])",
+        "let a: i64 = 1; let b: i32 = 2; inc(mut a, mut b)",
+    ] {
+        let source = format!(
+            r#"
+                namespace example
+                struct Pair {{ a: i32, b: i32 }}
+                fn take(n: i32) -> i32 {{ n }}
+                fn inc(mut x: i64, mut y: i64) {{ x += 4294967296; y += 1 }}
+                @export("start")
+                fn start() {{ {body} }}
+            "#
+        );
+        let err = build_example(source.as_bytes(), "example.start").unwrap_err();
+        assert!(err.contains("mutable argument") && err.contains("I64") && err.contains("I32"), "{err}");
+    }
+}
+
+#[test]
+fn mutable_layout_allows_matching_parameters_in_registers_and_memory() {
+    check_exports(
+        br#"
+            namespace example
+            fn inc(mut x: i64, mut y: i64) { x += 4294967296; y += 1 }
+            @export("start")
+            fn start() -> i64 {
+                let x: i64 = 1
+                let v: [i64; 2] = [2, 3]
+                inc(mut x, mut v[0])
+                return x + v[0]
+            }
+        "#,
+        "example.start",
+        "assert.equal(api.start(), 4294967300n)",
+    );
+}
+
+#[test]
+fn pattern_width_keeps_numeric_bounds_and_literals_in_range() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared() -> i32 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                match a { 0i64..2i64 => 1, _ => 0 }
+            }
+            @export("bounds")
+            fn bounds(x: i32) -> i32 {
+                match x {
+                    4294967297i64 => 1,
+                    1i64..4294967296i64 => 2,
+                    -4294967296i64..=-1i64 => 3,
+                    _ => 4,
+                }
+            }
+            @export("unsigned")
+            fn unsigned(x: u64) -> i32 {
+                match x { -3i32..=1i32 => 1, _ => 2 }
+            }
+            @export("signed")
+            fn signed(x: i32) -> i32 {
+                match x { 0u64..=18446744073709551615u64 => 1, _ => 2 }
+            }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), 1)
+            assert.equal(api.bounds(1), 2)
+            assert.equal(api.bounds(2147483647), 2)
+            assert.equal(api.bounds(-1), 3)
+            assert.equal(api.bounds(-2147483648), 3)
+            assert.equal(api.bounds(0), 4)
+            assert.equal(api.unsigned(0n), 1)
+            assert.equal(api.unsigned(-1n), 2)
+            assert.equal(api.signed(-1), 2)
+            assert.equal(api.signed(1), 1)
+        "#,
+    );
+}
+
+#[test]
+fn selection_width_compares_before_converting_the_chosen_value() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared() -> i64 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                a.min(4294967296i64) as i64
+            }
+            @export("min")
+            fn lower(a: i32, b: u64) -> i32 { a.min(b) }
+            @export("max")
+            fn upper(a: u64, b: i32) -> u64 { a.max(b) }
+            @export("narrow")
+            fn narrow(a: i16, b: u16) -> i16 { a.max(b) }
+            @export("clamp")
+            fn limit(a: i8, low: i64, high: u64) -> i8 { a.clamp(low, high) }
+            @export("once")
+            fn once() -> i64 {
+                let n: i64 = 0
+                let a: i32 = 1
+                let b = a.clamp({ n = n * 10 + 3; -4294967294i64 }, { n = n * 10 + 7; 4294967296i64 })
+                return n * 10 + (b as i64)
+            }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(), 1n)
+            assert.equal(api.min(1, 4294967296n), 1)
+            assert.equal(api.min(-1, -1n), -1)
+            assert.equal(api.min(9, 3n), 3)
+            assert.equal(api.max(5n, -1), 5n)
+            assert.equal(api.max(-1n, 4), -1n)
+            assert.equal(api.narrow(-32768, 65535), -1)
+            assert.equal(api.clamp(1, -4294967294n, 4294967296n), 1)
+            assert.equal(api.clamp(1, 4294967296n, 4294967298n), 0)
+            assert.equal(api.clamp(127, -10n, 22n), 22)
+            assert.equal(api.clamp(-90, -10n, 22n), -10)
+            assert.equal(api.once(), 371n)
+        "#,
+    );
+}
+
+#[test]
+fn shared_locals_widen_at_explicit_returns() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+
+            @export("sum")
+            fn sum(flag: bool) -> i64 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                if flag { return a + b }
+                return a - b
+            }
+        "#,
+        "example.sum",
+        r#"
+            assert.equal(api.sum(1), 3n)
+            assert.equal(api.sum(0), -1n)
+        "#,
+    );
+}
+
+#[test]
+fn shared_locals_are_valid_slice_bounds() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+
+            @export("span")
+            fn span() -> u64 {
+                let lo = 1
+                let hi = 2
+                let _ = take(lo + hi)
+                let a = [3, 4, 5]
+                a[lo..hi].len()
+            }
+
+            @export("closed")
+            fn closed(lo: i32, hi: u64) -> u64 {
+                let a = [3, 4, 5]
+                a[lo..=hi].len()
+            }
+
+            @export("open")
+            fn open(lo: u64, hi: i32) -> u64 {
+                let a = [3, 4, 5]
+                a[lo..hi].len()
+            }
+        "#,
+        "example.span",
+        r#"
+            assert.equal(api.span(), 1n)
+            assert.equal(api.closed(1, 2n), 2n)
+            assert.equal(api.open(1n, 1), 0n)
+            assert.throws(() => api.open(1n << 32n, 1), WebAssembly.RuntimeError)
+            assert.throws(() => api.closed(0, 1n << 32n), WebAssembly.RuntimeError)
+            assert.throws(() => api.closed(0, 0xffff_ffffn), WebAssembly.RuntimeError)
+            assert.throws(() => api.closed(-1, 2n), WebAssembly.RuntimeError)
+        "#,
+    );
+}
+
+#[test]
+fn mixed_sign_operations_preserve_both_integer_domains() {
+    let src = br#"
+        namespace example
+
+        @export("before")
+        fn before(a: i16, b: u32) -> bool { a < b }
+        @export("fits")
+        fn fits(a: u32, b: i32) -> u32 { a + b }
+        @export("after")
+        fn after(a: u64, b: i64) -> bool { a > b }
+        @export("different")
+        fn different(a: i64, b: u64) -> bool { a != b }
+        @export("offset")
+        fn offset(a: i64, b: u64) -> i64 { a + b }
+        @export("distance")
+        fn distance(a: u64, b: i64) -> u64 { a - b }
+        @export("scale")
+        fn scale(a: i64, b: u64) -> i64 { a * b }
+        @export("divide")
+        fn divide(a: u64, b: i64) -> u64 { a / b }
+        @export("rem")
+        fn rem(a: i64, b: u64) -> i64 { a % b }
+    "#;
+    check_exports(
+        src,
+        "example.before",
+        r#"
+        const high = 1n << 63n
+        assert.equal(api.before(-3, 0xffffffff), 1)
+        assert.equal(api.fits(0xffffffff, -2), -3)
+        assert.throws(() => api.fits(0, -2), WebAssembly.RuntimeError)
+        assert.equal(api.after(0n, -1n), 1)
+        assert.equal(api.different(-1n, -1n), 1)
+        assert.equal(api.offset(-1n, high), high - 1n)
+        assert.throws(() => api.offset(0n, high), WebAssembly.RuntimeError)
+        assert.equal(api.distance(0n, -1n), 1n)
+        assert.throws(() => api.distance(-1n, -1n), WebAssembly.RuntimeError)
+        assert.equal(api.scale(-1n, high), -high)
+        assert.throws(() => api.scale(1n, high), WebAssembly.RuntimeError)
+        assert.equal(api.divide(2n, -3n), 0n)
+        assert.throws(() => api.divide(3n, -2n), WebAssembly.RuntimeError)
+        assert.equal(api.rem(-9n, 4n), -1n)
+    "#,
+    );
+}
+
+#[test]
+fn binary_operands_keep_their_full_values() {
+    let src = br#"
+        namespace example
+
+        @export("product")
+        fn product(a: i64, b: i64) -> i64 { a * b }
+
+        @export("scale")
+        fn scale(a: i8, b: i64) -> i8 { a * b }
+
+        @export("smaller")
+        fn smaller(big: u64) -> bool {
+            let small: u8 = 2
+            small < big
+        }
+
+        @export("subtract")
+        fn subtract(big: i64) -> i32 {
+            let start: i32 = 2147483647
+            start - big
+        }
+
+        @export("multiply")
+        fn multiply(big: u64) -> u8 {
+            let start: u8 = 2
+            start * big
+        }
+
+        @export("before")
+        fn before(big: u32) -> bool {
+            let small: u8 = 1
+            small < big
+        }
+
+        @export("add")
+        fn add(big: u16) -> u8 {
+            let small: u8 = 10
+            small + big
+        }
+
+        @export("signed")
+        fn signed(big: i32) -> bool {
+            let small: i8 = -1
+            small > big
+        }
+    "#;
+    check_exports(
+        src,
+        "example.before",
+        r#"
+        const min = -(1n << 63n)
+        assert.equal(api.product(0n, min), 0n)
+        assert.equal(api.product(-2n, 1n << 62n), min)
+        assert.throws(() => api.product(min, -1n), WebAssembly.RuntimeError)
+        assert.throws(() => api.product(-1n, min), WebAssembly.RuntimeError)
+        assert.throws(() => api.scale(2, min), WebAssembly.RuntimeError)
+        assert.equal(api.smaller(0x100000000n), 1)
+        assert.equal(api.smaller(2n), 0)
+        assert.equal(api.subtract(2147483650n), -3)
+        assert.throws(() => api.subtract(0x100000000n), WebAssembly.RuntimeError)
+        assert.throws(() => api.multiply(0x100000000n), WebAssembly.RuntimeError)
+        assert.equal(api.multiply(127n), 254)
+        assert.equal(api.before(256), 1)
+        assert.equal(api.before(0), 0)
+        assert.equal(api.signed(-256), 1)
+        assert.equal(api.signed(255), 0)
+        assert.equal(api.add(245), 255)
+        assert.throws(() => api.add(256), WebAssembly.RuntimeError)
+    "#,
+    );
+}
+
+#[test]
+fn dependent_float_initializers_keep_literal_constraints() {
+    let src = br#"
+        namespace example
+
+        fn take(n: f64) -> f64 { n }
+        fn narrow(n: f32) -> f32 { n }
+
+        @export("sum")
+        fn sum() -> f64 {
+            let a = 1
+            let b = a + 2.5
+            take(a + b)
+        }
+
+        @export("reverse")
+        fn reverse() -> f32 {
+            let a = 1
+            let b = 2.5 + a
+            narrow(b + a)
+        }
+    "#;
+    check_exports(
+        src,
+        "example.sum",
+        r#"
+        assert.equal(api.sum(), 4.5)
+        assert.equal(api.reverse(), 4.5)
+    "#,
+    );
+}
+
+#[test]
+fn infer_literal_bindings_through_dependent_locals() {
     let src = br#"
         namespace example
 
@@ -4986,6 +6230,44 @@ fn infer_literal_bindings_through_dependent_locals() {
             n
         }
 
+        fn take(n: i32) -> i32 { n }
+
+        @export("left")
+        fn left(flag: bool) -> i32 {
+            let x = if flag { 8 } else { 386 }
+            let w = if flag { 368 } else { 284 }
+            let button = if flag { 100 } else { 80 }
+            let _ = take(w - button)
+            let _ = take(x)
+            take(x - button)
+        }
+
+        @export("nested")
+        fn nested(flag: bool) -> i32 {
+            let start = 64
+            let span = 32
+            let margin = if flag { 5 } else { 9 }
+            let _ = take(start - (span + margin))
+            let _ = take(margin)
+            take(margin - start)
+        }
+
+        @export("mixed")
+        fn mixed() -> f64 {
+            let a = 1
+            let b = 2.5
+            a + b
+        }
+
+        fn take_f32(n: f32) -> f32 { n }
+
+        @export("later_f32")
+        fn later_f32() -> f32 {
+            let a = 1
+            let _ = a + 2.5
+            take_f32(a)
+        }
+
         @export("increasing")
         fn increasing() -> bool {
             let k = 2
@@ -4993,21 +6275,156 @@ fn infer_literal_bindings_through_dependent_locals() {
             k < next
         }
     "#;
-    let mut prog = Program::new();
-    prog.load_source("example.blood", src, "example");
-    prog.finish();
-    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
-    let wasm = build(Rc::new(prog), "example.sum").unwrap();
-    let check = r#"
-        const assert = require("node:assert/strict")
-        const mod = new WebAssembly.Module(require("node:fs").readFileSync(0))
-        const { sum, increasing } = new WebAssembly.Instance(mod).exports
-        assert.equal(sum(), 12)
-        assert.equal(increasing(), 1)
+    check_exports(
+        src,
+        "example.sum",
+        r#"
+        assert.equal(api.sum(), 12)
+        assert.equal(api.increasing(), 1)
+        assert.equal(api.mixed(), 3.5)
+        assert.equal(api.later_f32(), 1)
+        assert.equal(api.left(0), 306)
+        assert.equal(api.left(1), -92)
+        assert.equal(api.nested(0), -55)
+        assert.equal(api.nested(1), -59)
+    "#,
+    );
+}
+
+#[test]
+fn floating_point_arithmetic_cannot_fill_integer_elements() {
+    let src = br#"
+        namespace example
+        fn first(xs: [i32]) -> i32 { xs[0] }
+        @export("start")
+        fn start() -> i32 { first([1.5 + 2.5]) }
     "#;
-    let mut node = Command::new("node").args(["-e", check]).stdin(Stdio::piped()).spawn().unwrap();
-    node.stdin.take().unwrap().write_all(&wasm).unwrap();
-    assert!(node.wait().unwrap().success());
+    assert!(build_example(src, "example.start").is_err());
+}
+
+#[test]
+fn an_existing_array_cannot_change_its_stride() {
+    let src = br#"
+        namespace example
+
+        fn second(xs: [i32]) -> i32 { xs[1] }
+
+        @export("start")
+        fn start() -> i32 {
+            let a: [i64; 2] = [1, 2]
+            second(a)
+        }
+    "#;
+    let err = build_example(src, "example.start").unwrap_err();
+    assert!(err.contains("expected Slice(Int(I32)), found Array(Int(I64), 2)"), "{err}");
+}
+
+#[test]
+fn slice_literals_check_the_shape_of_each_element() {
+    for argument in
+        ["[(1, 2, 3)]", "[(1, 2), (3,)]", "[1]", "[{ () }]", "[if true { () } else { (1, 2) }]", "[bad; 0]", "[second(); 0]", "[1; 0]"]
+    {
+        let src = format!(
+            r#"
+            namespace example
+            fn second(xs: [i32]) -> i32 {{ xs[1] }}
+
+            @export("start")
+            fn start() -> i32 {{
+                let take = |ns: [(i32, i32)]| -> i32 {{ 7 }}
+                take({argument})
+            }}
+        "#
+        );
+        assert!(build_example(src.as_bytes(), "example.start").is_err(), "{argument}");
+    }
+}
+
+#[test]
+fn slice_arguments_use_the_parameter_element_layout() {
+    let src = br#"
+        namespace example
+
+        fn second(xs: [i32]) -> i32 { xs[1] }
+        fn count(xs: [i32]) -> u64 { xs.len() }
+        fn tail(xs: [u8]) -> u8 { xs[2] }
+        fn sample(xs: [f32]) -> f32 { xs[1] }
+
+        @export("direct")
+        fn direct() -> i32 { second([1, 2]) }
+
+        @export("repeated")
+        fn repeated() -> u8 { tail([37; 3]) }
+
+        @export("empty")
+        fn empty() -> u64 { count([]) }
+
+        @export("floats")
+        fn floats() -> f32 { sample([1.5, 2.25]) }
+
+        @export("local")
+        fn local() -> i32 {
+            let a: [i32; 2] = [2, -3]
+            second(a)
+        }
+
+        @export("pair")
+        fn pair() -> i32 {
+            let take = |ns: [(i32, i32)]| -> i32 { ns[1].0 }
+            take([(1, 2), (3, 4)])
+        }
+
+        @export("unsigned")
+        fn unsigned() -> u64 {
+            let a = [1, 2]
+            let take = |ns: [u64]| -> u64 { ns[1] }
+            take(a)
+        }
+
+        @export("wide_break")
+        fn wide_break(n: i64) -> i32 { second([loop { break n }; 2]) }
+
+        @export("nested_unsigned")
+        fn nested_unsigned() -> u64 {
+            let a = [(1, 2), (3, 4)]
+            let take = |ns: [(u64, u64)]| -> u64 { ns[1].1 }
+            take(a)
+        }
+
+        @export("row")
+        fn row() -> u64 {
+            let p = [1, 2]
+            let take = |ns: [[u64; 2]]| -> u64 { ns[0][1] }
+            take([p])
+        }
+
+        @export("expression")
+        fn expression(n: i64) -> i32 { second([1, n]) }
+
+        @export("indirect")
+        fn indirect() -> i32 {
+            let take = |ns: [i32]| -> i32 { ns[1] }
+            take([8, 13])
+        }
+    "#;
+    check_exports(
+        src,
+        "example.direct",
+        r#"
+        assert.equal(api.direct(), 2)
+        assert.equal(api.repeated(), 37)
+        assert.equal(api.empty(), 0n)
+        assert.equal(api.floats(), 2.25)
+        assert.equal(api.local(), -3)
+        assert.equal(api.pair(), 3)
+        assert.equal(api.unsigned(), 2n)
+        assert.equal(api.wide_break(10n), 10)
+        assert.equal(api.nested_unsigned(), 4n)
+        assert.equal(api.row(), 2n)
+        assert.equal(api.expression(21n), 21)
+        assert.equal(api.indirect(), 13)
+    "#,
+    );
 }
 
 fn ty_name(t: &Ty) -> String {
@@ -5269,8 +6686,7 @@ impl<'w> Fx<'w> {
         }
         self.get(env);
         for (k, a) in args.iter().enumerate() {
-            let g = self.expr(&a.expr, Some(&ps[k]))?;
-            self.coerce_top(&g, &ps[k], line)?;
+            self.call_arg(&a.expr, &ps[k])?;
         }
         self.get(tidx);
         self.op(0x11);
