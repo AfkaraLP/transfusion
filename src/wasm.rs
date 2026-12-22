@@ -2176,7 +2176,7 @@ impl<'w> Fx<'w> {
     }
 
     fn gen_binary(&mut self, op: &str, a: &Expr, b: &Expr, want: Option<&Ty>, line: u32) -> CResult<Ty> {
-        match op {
+        let result = match op {
             "&&" => {
                 self.expr(a, Some(&Ty::Bool))?;
                 self.open_t(0x04, I32);
@@ -2196,72 +2196,83 @@ impl<'w> Fx<'w> {
                 return Ok(Ty::Bool);
             }
             "<<" | ">>" => {
-                let t = if self.is_literal(a) {
+                if self.is_literal(a) {
                     want.filter(|t| t.is_int()).cloned().unwrap_or(Ty::Int(IntTy::I64))
                 } else {
                     settle(self.ty(a, want)?)
-                };
-                self.expr(a, Some(&t))?;
-                let rt = if self.is_literal(b) { t.clone() } else { settle(self.ty(b, None)?) };
-                self.expr(b, Some(&rt))?;
-                let (lw, rw) = (int_bits(&t) == 64, int_bits(&rt) == 64);
-                if lw && !rw {
-                    self.op(0xad);
-                } else if !lw && rw {
-                    self.op(0xa7);
                 }
-                let code = match (op, lw, signed(&t)) {
-                    ("<<", false, _) => 0x74,
-                    (">>", false, true) => 0x75,
-                    (">>", false, false) => 0x76,
-                    ("<<", true, _) => 0x86,
-                    (">>", true, true) => 0x87,
-                    _ => 0x88,
-                };
-                self.op(code);
-                if op == "<<" {
-                    self.normalize(&t);
-                }
-                return Ok(t);
             }
-            _ => {}
+            _ => self.operand_type(a, b, if is_cmp(op) { None } else { want })?,
+        };
+        let got = self.expr(a, Some(&result))?;
+        self.binary_rhs(op, &result, &got, b, line)?;
+        Ok(if is_cmp(op) { Ty::Bool } else { result })
+    }
+
+    fn coerce_operand(&mut self, got: &Ty, operation: &Ty, line: u32) -> CResult<()> {
+        if got.is_lit() && (operation.is_float() || (operation.is_int() && got.is_int())) {
+            return Ok(());
         }
-        let result = self.operand_type(a, b, if is_cmp(op) { None } else { want })?;
-        let (operation, mixed_u64) = if result.is_int() && !self.is_literal(b) {
-            operation_type(&result, &self.ty(b, Some(&result))?)
+        if got.is_int() && operation.is_int() && self.w.class(got) == self.w.class(operation) {
+            return Ok(());
+        }
+        self.coerce_top(got, operation, line)
+    }
+
+    /// With the left operand on the stack, apply `op` with `r`.
+    fn binary_rhs(&mut self, op: &str, result: &Ty, left: &Ty, r: &Expr, line: u32) -> CResult<()> {
+        if op == "<<" || op == ">>" {
+            self.coerce_operand(left, result, line)?;
+            let rt = if self.is_literal(r) { result.clone() } else { settle(self.ty(r, None)?) };
+            self.expr(r, Some(&rt))?;
+            let (lw, rw) = (int_bits(result) == 64, int_bits(&rt) == 64);
+            if lw && !rw {
+                self.op(0xad);
+            } else if !lw && rw {
+                self.op(0xa7);
+            }
+            let code = match (op, lw, signed(result)) {
+                ("<<", false, _) => 0x74,
+                (">>", false, true) => 0x75,
+                (">>", false, false) => 0x76,
+                ("<<", true, _) => 0x86,
+                (">>", true, true) => 0x87,
+                _ => 0x88,
+            };
+            self.op(code);
+            if op == "<<" {
+                self.normalize(result);
+            }
+            return Ok(());
+        }
+        let (operation, mixed_u64) = if result.is_int() && !self.is_literal(r) {
+            operation_type(result, &self.ty(r, Some(result))?)
         } else {
             (result.clone(), false)
         };
-        for operand in [a, b] {
-            let got = self.expr(operand, Some(&result))?;
-            if got.is_lit() && (operation.is_float() || (operation.is_int() && got.is_int())) {
-                continue;
-            }
-            if got.is_int() && operation.is_int() && self.w.class(&got) == self.w.class(&operation) {
-                continue;
-            }
-            self.coerce_top(&got, &operation, operand.line)?;
-        }
+        self.coerce_operand(left, &operation, line)?;
+        let right = self.expr(r, Some(result))?;
+        self.coerce_operand(&right, &operation, r.line)?;
         if mixed_u64 && !matches!(op, "&" | "|" | "^") {
-            self.mixed_u64(op, signed(&result), line)?;
+            self.mixed_u64(op, signed(result), line)?;
         } else if is_cmp(op) {
             self.compare(op, &operation, line)?;
         } else {
             self.arith(op, &operation, line)?;
         }
         if is_cmp(op) {
-            return Ok(Ty::Bool);
+            return Ok(());
         }
         if let Ty::Int(it) = result
-            && result != operation
+            && *result != operation
         {
             if !self.wrap && matches!(op, "+" | "-" | "*" | "/" | "%") {
-                self.checked_narrow(it);
+                self.checked_narrow(*it);
             } else {
-                self.convert(&operation, &result, line)?;
+                self.convert(&operation, result, line)?;
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     fn mixed_u64(&mut self, op: &str, left_signed: bool, line: u32) -> CResult<()> {
@@ -3159,7 +3170,7 @@ impl<'w> Fx<'w> {
                         self.write_reg(reg, &lt);
                     } else {
                         self.get(reg);
-                        self.compound(bin, &lt, r, line)?;
+                        self.binary_rhs(bin, &lt, &lt, r, line)?;
                         self.set(reg);
                     }
                     return Ok(());
@@ -3184,39 +3195,9 @@ impl<'w> Fx<'w> {
             self.coerce_top(&got, &lt, line)?;
         } else {
             self.load_from(&lt, d)?;
-            self.compound(bin, &lt, r, line)?;
+            self.binary_rhs(bin, &lt, &lt, r, line)?;
         }
         self.store_to(&lt, d)
-    }
-
-    /// With the left operand on the stack, apply `op` with `r`.
-    fn compound(&mut self, op: &str, t: &Ty, r: &Expr, line: u32) -> CResult<()> {
-        if op == "<<" || op == ">>" {
-            let rt = if self.is_literal(r) { t.clone() } else { settle(self.ty(r, None)?) };
-            self.expr(r, Some(&rt))?;
-            let (lw, rw) = (int_bits(t) == 64, int_bits(&rt) == 64);
-            if lw && !rw {
-                self.op(0xad);
-            } else if !lw && rw {
-                self.op(0xa7);
-            }
-            let code = match (op, lw, signed(t)) {
-                ("<<", false, _) => 0x74,
-                (">>", false, true) => 0x75,
-                (">>", false, false) => 0x76,
-                ("<<", true, _) => 0x86,
-                (">>", true, true) => 0x87,
-                _ => 0x88,
-            };
-            self.op(code);
-            if op == "<<" {
-                self.normalize(t);
-            }
-            return Ok(());
-        }
-        let got = self.expr(r, Some(t))?;
-        self.coerce_top(&got, t, line)?;
-        self.arith(op, t, line)
     }
 
     // ------------------------------------------------ control flow
@@ -5213,6 +5194,47 @@ fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
     node.stdin.take().unwrap().write_all(&wasm).unwrap();
     assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn compound_assignments_preserve_the_right_operand_until_store() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(n: i32) -> i32 { n }
+            @export("shared")
+            fn shared(delta: i64) -> i64 {
+                let a = 1
+                let b = 2
+                let _ = take(a + b)
+                a += delta
+                a as i64
+            }
+            @export("narrow")
+            fn narrow(x: u8, d: u32) -> u8 { x /= d; x }
+            @export("stored")
+            fn stored(n: i64) -> i32 {
+                let xs: [i32; 2] = [7, 8]
+                xs[1] %= n
+                xs[1]
+            }
+            @export("unsigned")
+            fn unsigned(n: u64) -> i32 { let x: i32 = -1; x += n; x }
+            @overflow(wrap)
+            @export("wrap")
+            fn wrap(n: u64) -> u8 { let x: u8 = 2; x += n; x }
+        "#,
+        "example.shared",
+        r#"
+            assert.equal(api.shared(-2147483649n), -2147483648n)
+            assert.throws(() => api.shared(4294967296n), WebAssembly.RuntimeError)
+            assert.equal(api.narrow(252, 257), 0)
+            assert.equal(api.stored(4294967299n), 8)
+            assert.equal(api.unsigned(2147483648n), 2147483647)
+            assert.throws(() => api.unsigned(-1n), WebAssembly.RuntimeError)
+            assert.equal(api.wrap(-1n), 1)
+        "#,
+    );
 }
 
 #[test]
