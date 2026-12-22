@@ -2569,8 +2569,12 @@ impl<'w> Fx<'w> {
             ExprKind::StructLit(p, fields, base) => {
                 let segs = path_of(p).ok_or_else(|| format!("line {}: bad struct literal", line))?;
                 match self.w.prog.lookup(&self.ns, &segs) {
-                    Some((ItemRef::Struct(s), n)) if n == segs.len() => self.struct_into(s, fields, base.as_deref(), d, line),
-                    Some((ItemRef::Enum(en), n)) if n + 1 == segs.len() => self.variant_into(en, &segs[n], VArgs::Named(fields), d, line),
+                    Some((ItemRef::Struct(s), n)) if n == segs.len() && *t == Ty::Struct(s) => {
+                        self.struct_into(s, fields, base.as_deref(), d, line)
+                    }
+                    Some((ItemRef::Enum(en), n)) if n + 1 == segs.len() && *t == Ty::Enum(en) => {
+                        self.variant_into(en, &segs[n], VArgs::Named(fields), d, line)
+                    }
                     _ => err(line, format!("unknown struct {}", segs.join("."))),
                 }
             }
@@ -2581,7 +2585,8 @@ impl<'w> Fx<'w> {
             },
             ExprKind::Array(items) => {
                 let et = match t {
-                    Ty::Array(et, _) => (**et).clone(),
+                    Ty::Array(et, n) if *n as usize == items.len() => (**et).clone(),
+                    Ty::Array(..) => return err(line, "wrong number of array elements"),
                     _ => return err(line, "array literal for a non-array"),
                 };
                 let (s, a) = self.w.size_align(&et)?;
@@ -2591,15 +2596,21 @@ impl<'w> Fx<'w> {
                 }
                 Ok(())
             }
-            ExprKind::Repeat(x, _) => {
+            ExprKind::Repeat(x, count) => {
                 let (et, n) = match t {
                     Ty::Array(et, n) => ((**et).clone(), *n),
                     _ => return err(line, "array literal for a non-array"),
                 };
+                if self.w.const_u64(&self.ns.clone(), count)? != n as u64 {
+                    return err(line, "wrong number of array elements");
+                }
                 let (s, a) = self.w.size_align(&et)?;
                 let stride = align_up(s, a);
                 if n == 0 {
-                    return Ok(());
+                    let snap = self.snapshot();
+                    let checked = self.gen_into(x, &et, d);
+                    self.restore(snap);
+                    return checked;
                 }
                 self.gen_into(x, &et, d)?;
                 if matches!(x.kind, ExprKind::Int(0, _) | ExprKind::Float(..)) && self.is_zero(x) {
@@ -2641,7 +2652,8 @@ impl<'w> Fx<'w> {
             }
             ExprKind::Tuple(items) => {
                 let ts = match t {
-                    Ty::Tuple(ts) => ts.clone(),
+                    Ty::Tuple(ts) if ts.len() == items.len() => ts.clone(),
+                    Ty::Tuple(_) => return err(line, "wrong number of tuple elements"),
                     _ => return err(line, "tuple for a non-tuple"),
                 };
                 let (offs, _, _) = self.w.tuple_layout(&ts)?;
@@ -2664,8 +2676,8 @@ impl<'w> Fx<'w> {
                 _ => err(line, format!(".{} for {:?}", name, t)),
             },
             ExprKind::Call(callee, args) => {
-                self.gen_call(callee, args, Some(t), Some(d), line)?;
-                Ok(())
+                let got = self.gen_call(callee, args, Some(t), Some(d), line)?;
+                self.coerce_top(&got, t, line)
             }
             ExprKind::Block(b) => {
                 self.gen_block(b, Some(t), Some(d))?;
@@ -2695,6 +2707,7 @@ impl<'w> Fx<'w> {
                 if got == Ty::Never {
                     return Ok(());
                 }
+                self.coerce_top(&got, t, line)?;
                 let (s, _) = self.w.size_align(t)?;
                 let src = self.local(I32);
                 self.set(src);
@@ -3915,7 +3928,7 @@ impl<'w> Fx<'w> {
     fn call_arg(&mut self, e: &Expr, param: &Ty) -> CResult<()> {
         let got = self.expr(e, Some(param))?;
         if let (Ty::Array(actual, n), Ty::Slice(expected)) = (&got, param) {
-            if actual == expected {
+            if actual == expected || (actual.is_int() && expected.is_int() && int_bits(actual) == int_bits(expected)) {
                 self.i32c(*n as i32);
                 return Ok(());
             }
@@ -5045,6 +5058,25 @@ fn an_existing_array_cannot_change_its_stride() {
 }
 
 #[test]
+fn slice_literals_check_the_shape_of_each_element() {
+    for argument in ["[(1, 2, 3)]", "[(1, 2), (3,)]", "[1]", "[bad; 0]", "[second(); 0]", "[1; 0]"] {
+        let src = format!(
+            r#"
+            namespace example
+            fn second(xs: [i32]) -> i32 {{ xs[1] }}
+
+            @export("start")
+            fn start() -> i32 {{
+                let take = |ns: [(i32, i32)]| -> i32 {{ 7 }}
+                take({argument})
+            }}
+        "#
+        );
+        assert!(build_example(src.as_bytes(), "example.start").is_err(), "{argument}");
+    }
+}
+
+#[test]
 fn slice_arguments_use_the_parameter_element_layout() {
     let src = br#"
         namespace example
@@ -5072,6 +5104,19 @@ fn slice_arguments_use_the_parameter_element_layout() {
             second(a)
         }
 
+        @export("pair")
+        fn pair() -> i32 {
+            let take = |ns: [(i32, i32)]| -> i32 { ns[1].0 }
+            take([(1, 2), (3, 4)])
+        }
+
+        @export("unsigned")
+        fn unsigned() -> u64 {
+            let a = [1, 2]
+            let take = |ns: [u64]| -> u64 { ns[1] }
+            take(a)
+        }
+
         @export("expression")
         fn expression(n: i64) -> i32 { second([1, n]) }
 
@@ -5090,6 +5135,8 @@ fn slice_arguments_use_the_parameter_element_layout() {
         assert.equal(api.empty(), 0n)
         assert.equal(api.floats(), 2.25)
         assert.equal(api.local(), -3)
+        assert.equal(api.pair(), 3)
+        assert.equal(api.unsigned(), 2n)
         assert.equal(api.expression(21n), 21)
         assert.equal(api.indirect(), 13)
     "#,
