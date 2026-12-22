@@ -1236,17 +1236,24 @@ impl<'w> Fx<'w> {
         r
     }
 
+    fn numeric_peer(&mut self, e: &Expr) -> Option<Ty> {
+        match self.try_ty(e)? {
+            Ty::FloatLit => Some(Ty::F64),
+            t => t.concrete(),
+        }
+    }
+
     fn use_in(&mut self, name: &str, e: &Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::Binary(op, a, b) => {
                 if *op != "<<" && *op != ">>" && *op != "&&" && *op != "||" {
                     if self.bare(a, name) && !self.is_literal(b) {
-                        if let Some(t) = self.try_ty(b).and_then(|t| t.concrete()) {
+                        if let Some(t) = self.numeric_peer(b) {
                             return Some(t);
                         }
                     }
                     if self.bare(b, name) && !self.is_literal(a) {
-                        if let Some(t) = self.try_ty(a).and_then(|t| t.concrete()) {
+                        if let Some(t) = self.numeric_peer(a) {
                             return Some(t);
                         }
                     }
@@ -2959,7 +2966,7 @@ impl<'w> Fx<'w> {
 
     /// Reconcile a value's type with the type it is stored as (literals typed differently, Never).
     fn coerce_top(&mut self, got: &Ty, want: &Ty, line: u32) -> CResult<()> {
-        if got == want || *got == Ty::Never {
+        if got.same_element_layout(want) || *got == Ty::Never {
             return Ok(());
         }
         match (got, want) {
@@ -5063,6 +5070,22 @@ fn infer_literal_bindings_through_dependent_locals() {
             take(margin - start)
         }
 
+        @export("mixed")
+        fn mixed() -> f64 {
+            let a = 1
+            let b = 2.5
+            a + b
+        }
+
+        fn take_f32(n: f32) -> f32 { n }
+
+        @export("later_f32")
+        fn later_f32() -> f32 {
+            let a = 1
+            let _ = a + 2.5
+            take_f32(a)
+        }
+
         @export("increasing")
         fn increasing() -> bool {
             let k = 2
@@ -5076,6 +5099,8 @@ fn infer_literal_bindings_through_dependent_locals() {
         r#"
         assert.equal(api.sum(), 12)
         assert.equal(api.increasing(), 1)
+        assert.equal(api.mixed(), 3.5)
+        assert.equal(api.later_f32(), 1)
         assert.equal(api.left(0), 306)
         assert.equal(api.left(1), -92)
         assert.equal(api.nested(0), -55)
@@ -5184,6 +5209,13 @@ fn slice_arguments_use_the_parameter_element_layout() {
             take(a)
         }
 
+        @export("row")
+        fn row() -> u64 {
+            let p = [1, 2]
+            let take = |ns: [[u64; 2]]| -> u64 { ns[0][1] }
+            take([p])
+        }
+
         @export("expression")
         fn expression(n: i64) -> i32 { second([1, n]) }
 
@@ -5206,6 +5238,7 @@ fn slice_arguments_use_the_parameter_element_layout() {
         assert.equal(api.unsigned(), 2n)
         assert.equal(api.wide_break(10n), 10)
         assert.equal(api.nested_unsigned(), 4n)
+        assert.equal(api.row(), 2n)
         assert.equal(api.expression(21n), 21)
         assert.equal(api.indirect(), 13)
     "#,
