@@ -2195,23 +2195,41 @@ impl<'w> Fx<'w> {
             }
             _ => {}
         }
-        let ot = self.operand_type(a, b, if is_cmp(op) { None } else { want })?;
+        let result = self.operand_type(a, b, if is_cmp(op) { None } else { want })?;
+        let mut operation = result.clone();
+        if let Ty::Int(left) = result
+            && left.bits() < 64
+            && !self.is_literal(b)
+            && let Ty::Int(right) = self.ty(b, Some(&result))?
+            && right.bits() == 64
+        {
+            operation = Ty::Int(right);
+        }
         for operand in [a, b] {
-            let got = self.expr(operand, Some(&ot))?;
-            if got.is_lit() && (ot.is_float() || (ot.is_int() && got.is_int())) {
+            let got = self.expr(operand, Some(&result))?;
+            if got.is_lit() && (operation.is_float() || (operation.is_int() && got.is_int())) {
                 continue;
             }
-            if got.is_int() && ot.is_int() && self.w.class(&got) == self.w.class(&ot) {
+            if got.is_int() && operation.is_int() && self.w.class(&got) == self.w.class(&operation) {
                 continue;
             }
-            self.coerce_top(&got, &ot, operand.line)?;
+            self.coerce_top(&got, &operation, operand.line)?;
         }
         if is_cmp(op) {
-            self.compare(op, &ot, line)?;
+            self.compare(op, &operation, line)?;
             return Ok(Ty::Bool);
         }
-        self.arith(op, &ot, line)?;
-        Ok(ot)
+        self.arith(op, &operation, line)?;
+        if let Ty::Int(it) = result
+            && result != operation
+        {
+            if !self.wrap && matches!(op, "+" | "-" | "*") {
+                self.checked_narrow(it);
+            } else {
+                self.convert(&operation, &result, line)?;
+            }
+        }
+        Ok(result)
     }
 
     fn compare(&mut self, op: &str, t: &Ty, line: u32) -> CResult<()> {
@@ -2238,6 +2256,22 @@ impl<'w> Fx<'w> {
         };
         self.op(code);
         Ok(())
+    }
+
+    fn checked_narrow(&mut self, it: IntTy) {
+        let r = self.local(I64);
+        self.tee(r);
+        self.i64c(it.min() as i64);
+        self.op(0x53);
+        self.get(r);
+        self.i64c(it.max() as i64);
+        self.op(0x55);
+        self.op(0x72);
+        self.open(0x04);
+        self.trap("arithmetic overflow");
+        self.end();
+        self.get(r);
+        self.op(0xa7);
     }
 
     /// Apply a binary arithmetic operator to the two values of type `t` on the stack.
@@ -2339,19 +2373,7 @@ impl<'w> Fx<'w> {
                     self.get(b);
                     self.op(ext);
                     self.op(plain(op).map(|c| c + 0x12).unwrap());
-                    let r = self.local(I64);
-                    self.tee(r);
-                    self.i64c(it.min() as i64);
-                    self.op(0x53);
-                    self.get(r);
-                    self.i64c(it.max() as i64);
-                    self.op(0x55);
-                    self.op(0x72);
-                    self.open(0x04);
-                    self.trap("arithmetic overflow");
-                    self.end();
-                    self.get(r);
-                    self.op(0xa7);
+                    self.checked_narrow(*it);
                     return Ok(());
                 }
                 let b = self.local(I64);
@@ -5042,6 +5064,24 @@ fn binary_operands_keep_their_full_values() {
     let src = br#"
         namespace example
 
+        @export("smaller")
+        fn smaller(big: u64) -> bool {
+            let small: u8 = 2
+            small < big
+        }
+
+        @export("subtract")
+        fn subtract(big: i64) -> i32 {
+            let start: i32 = 2147483647
+            start - big
+        }
+
+        @export("multiply")
+        fn multiply(big: u64) -> u8 {
+            let start: u8 = 2
+            start * big
+        }
+
         @export("before")
         fn before(big: u32) -> bool {
             let small: u8 = 1
@@ -5064,6 +5104,12 @@ fn binary_operands_keep_their_full_values() {
         src,
         "example.before",
         r#"
+        assert.equal(api.smaller(0x100000000n), 1)
+        assert.equal(api.smaller(2n), 0)
+        assert.equal(api.subtract(2147483650n), -3)
+        assert.throws(() => api.subtract(0x100000000n), WebAssembly.RuntimeError)
+        assert.throws(() => api.multiply(0x100000000n), WebAssembly.RuntimeError)
+        assert.equal(api.multiply(127n), 254)
         assert.equal(api.before(256), 1)
         assert.equal(api.before(0), 0)
         assert.equal(api.signed(-256), 1)
