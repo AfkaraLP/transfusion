@@ -59,6 +59,7 @@ pub struct FieldDef {
 }
 
 pub struct StructDef {
+    pub file: Rc<str>,
     pub name: String,
     pub ns: Vec<String>,
     pub ast: StructDecl,
@@ -79,6 +80,7 @@ pub struct VariantDef {
 }
 
 pub struct EnumDef {
+    pub file: Rc<str>,
     pub name: String,
     pub ns: Vec<String>,
     pub ast: EnumDecl,
@@ -224,6 +226,25 @@ impl Program {
         }
     }
 
+    fn duplicate_type(&mut self, name: &str, file: &str, line: u32) -> bool {
+        let (first, at) = match self.items.get(name) {
+            Some(ItemRef::Struct(id)) => {
+                let def = &self.structs[*id as usize];
+                (def.file.as_ref(), def.ast.line)
+            }
+            Some(ItemRef::Enum(id)) => {
+                let def = &self.enums[*id as usize];
+                (def.file.as_ref(), def.ast.line)
+            }
+            _ => return false,
+        };
+        if first == PRELUDE_FILE {
+            return false;
+        }
+        self.errors.push(format!("{file}:{line}: duplicate type `{name}` (first defined at {first}:{at})"));
+        true
+    }
+
     pub fn add_item(&mut self, item: Item, ns: &[String], file: &Rc<str>, package: &str) {
         match item {
             Item::Fn(f) => {
@@ -253,8 +274,12 @@ impl Program {
             Item::Struct(s) => {
                 let full = self.full_name(ns, &s.name);
                 let name = join(&full);
+                if self.duplicate_type(&name, file, s.line) {
+                    return;
+                }
                 let id = self.structs.len() as u32;
                 self.structs.push(StructDef {
+                    file: file.clone(),
                     name: name.clone(),
                     ns: ns.to_vec(),
                     copy: s.copy,
@@ -269,8 +294,12 @@ impl Program {
             Item::Enum(e) => {
                 let full = self.full_name(ns, &e.name);
                 let name = join(&full);
+                if self.duplicate_type(&name, file, e.line) {
+                    return;
+                }
                 let id = self.enums.len() as u32;
                 self.enums.push(EnumDef {
+                    file: file.clone(),
                     name: name.clone(),
                     ns: ns.to_vec(),
                     copy: e.copy,
@@ -741,6 +770,51 @@ pub fn package_deps(dir: &Path) -> Vec<(String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_structs_report_both_sites_and_keep_the_original_layout() {
+        let mut p = Program::default();
+        p.load_source("axis.blood", b"namespace example\n\nstruct Span { start: u64, widths: Vec<f64> }", "example");
+        let first = p.items["example.Span"];
+        p.load_source("sight.blood", b"namespace example\nstruct Span { start: f64, end: f64 }", "example");
+        assert_eq!(p.errors, ["sight.blood:2: duplicate type `example.Span` (first defined at axis.blood:3)"]);
+        assert_eq!(p.items["example.Span"], first);
+        assert_eq!(p.structs.len(), 1);
+    }
+
+    #[test]
+    fn structs_and_enums_share_the_resolved_type_name() {
+        for first in ["struct Shape(u8)", "struct Shape", "copy enum Shape { Round }"] {
+            for second in ["struct example.Shape {}", "enum example.Shape { Flat }"] {
+                let mut p = Program::default();
+                let source = format!("namespace example\n{first}\n{second}");
+                p.load_source("types.blood", source.as_bytes(), "example");
+                assert_eq!(p.errors, ["types.blood:3: duplicate type `example.Shape` (first defined at types.blood:2)"]);
+                assert_eq!(p.structs.len() + p.enums.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn same_type_name_in_a_different_namespace_is_independent() {
+        let mut p = Program::default();
+        p.load_source("a.blood", b"namespace example.a\nstruct Span {}", "example");
+        p.load_source("b.blood", b"namespace example.b\nenum Span { Empty }", "example");
+        assert!(p.errors.is_empty());
+        assert_ne!(p.items["example.a.Span"], p.items["example.b.Span"]);
+    }
+
+    #[test]
+    fn types_can_replace_a_prelude_definition_once() {
+        let mut p = Program::default();
+        p.load_source(PRELUDE_FILE, b"namespace std\nenum Ordering { Less, Equal, Greater }", "std");
+        p.load_source("order.blood", b"namespace std\ncopy enum Ordering { Less, Equal, Greater }", "std");
+        assert!(p.errors.is_empty());
+        let first = p.items["std.Ordering"];
+        p.load_source("extra.blood", b"namespace std\nenum Ordering { Other }", "std");
+        assert_eq!(p.errors, ["extra.blood:2: duplicate type `std.Ordering` (first defined at order.blood:2)"]);
+        assert_eq!(p.items["std.Ordering"], first);
+    }
 
     #[test]
     fn duplicate_functions_report_both_sites_and_keep_the_first_body() {

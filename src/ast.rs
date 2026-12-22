@@ -118,6 +118,7 @@ pub struct Field {
 
 #[derive(Clone, Debug)]
 pub struct StructDecl {
+    pub line: u32,
     pub name: Vec<String>,
     pub fields: Vec<Field>,
     pub copy: bool,
@@ -141,6 +142,7 @@ pub struct Variant {
 
 #[derive(Clone, Debug)]
 pub struct EnumDecl {
+    pub line: u32,
     pub name: Vec<String>,
     pub variants: Vec<Variant>,
     pub copy: bool,
