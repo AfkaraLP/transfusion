@@ -2396,14 +2396,14 @@ impl<'w> Fx<'w> {
                         self.get(b);
                         self.op(0x54);
                     }
-                    ("*", false) => {
+                    ("*", _) => {
                         self.get(a);
                         self.op(0x50);
                         self.op(0x45);
                         self.open_t(0x04, I32);
                         self.get(r);
                         self.get(a);
-                        self.op(0x80);
+                        self.op(if sg { 0x7f } else { 0x80 });
                         self.get(b);
                         self.op(0x52);
                         self.else_();
@@ -5064,6 +5064,12 @@ fn binary_operands_keep_their_full_values() {
     let src = br#"
         namespace example
 
+        @export("product")
+        fn product(a: i64, b: i64) -> i64 { a * b }
+
+        @export("scale")
+        fn scale(a: i8, b: i64) -> i8 { a * b }
+
         @export("smaller")
         fn smaller(big: u64) -> bool {
             let small: u8 = 2
@@ -5104,6 +5110,12 @@ fn binary_operands_keep_their_full_values() {
         src,
         "example.before",
         r#"
+        const min = -(1n << 63n)
+        assert.equal(api.product(0n, min), 0n)
+        assert.equal(api.product(-2n, 1n << 62n), min)
+        assert.throws(() => api.product(min, -1n), WebAssembly.RuntimeError)
+        assert.throws(() => api.product(-1n, min), WebAssembly.RuntimeError)
+        assert.throws(() => api.scale(2, min), WebAssembly.RuntimeError)
         assert.equal(api.smaller(0x100000000n), 1)
         assert.equal(api.smaller(2n), 0)
         assert.equal(api.subtract(2147483650n), -3)
