@@ -1025,7 +1025,7 @@ impl Interp {
 
     fn slice_len(&self, whole: &Value) -> R<usize> {
         match whole {
-            Value::Bytes(b) | Value::Str(b) => Ok(b.len()),
+            Value::Bytes(b) | Value::Str(b) | Value::CStr(b) => Ok(b.len()),
             Value::List(l) => Ok(l.len()),
             other => trap(format!("cannot take a mutable slice of {}", self.debug_value(other))),
         }
@@ -1306,7 +1306,9 @@ fn slice_value(whole: &Value, window: std::ops::Range<usize>, kind: SliceKind) -
 
 fn write_slice(whole: &mut Value, at: usize, val: &Value) -> R<()> {
     match (&mut *whole, val) {
-        (Value::Bytes(_) | Value::Str(_), Value::Bytes(b) | Value::Str(b)) => crate::methods::write_at(whole, at, b),
+        (Value::Bytes(_) | Value::Str(_) | Value::CStr(_), Value::Bytes(b) | Value::Str(b) | Value::CStr(b)) => {
+            crate::methods::write_at(whole, at, b)
+        }
         (Value::List(l), Value::List(n)) => {
             let l = Rc::make_mut(l);
             if at + n.len() > l.len() {
@@ -3422,6 +3424,21 @@ mod tests {
                 assert rows[1][2] == 50
                 assert rows[0][2] == 0
             }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_c_string_ranges_expose_and_replace_bytes() {
+        run(r#"
+            fn set(mut part: [u8]) {
+                assert part.len() == 2
+                part[0] = 90u8
+            }
+            fn main() {
+                let text = c"abcd"
+                set(mut text[1..3])
+                assert text == c"aZcd"
+            }"#)
         .unwrap();
     }
 
