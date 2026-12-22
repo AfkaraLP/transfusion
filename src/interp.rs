@@ -95,6 +95,7 @@ pub struct ParamBinding {
 
 struct ParamSlot {
     slot: u32,
+    owner: std::sync::Weak<()>,
     value: RefCell<SavedParam>,
     binding: RefCell<std::sync::Weak<ParamBinding>>,
     component: RefCell<std::sync::Weak<Component>>,
@@ -137,6 +138,12 @@ impl SavedParam {
 
     fn save(value: Value, binding: &Rc<ParamBinding>) -> Self {
         let Value::Closure(mut callback) = value else { return Self::Plain(value) };
+        if binding.state.owner.strong_count() == 0 {
+            let group = binding.component.borrow().clone();
+            if let Some(group) = group {
+                return Self::mutual(callback, &group);
+            }
+        }
         if let Some(index) = callback.params.iter().position(|p| Rc::ptr_eq(p, binding)) {
             Rc::make_mut(&mut callback).params.remove(index);
             Self::Recursive { template: callback, index }
@@ -181,9 +188,10 @@ impl SavedParam {
 }
 
 impl ParamBinding {
-    fn new(slot: u32, value: Value) -> Rc<Self> {
+    fn new(slot: u32, value: Value, owner: &Rc<()>) -> Rc<Self> {
         Rc::new(ParamSlot {
             slot,
+            owner: Rc::downgrade(owner),
             value: RefCell::new(SavedParam::Plain(value)),
             binding: RefCell::default(),
             component: RefCell::default(),
@@ -198,7 +206,7 @@ impl ParamBinding {
     fn snapshot(self: &Rc<Self>) -> SavedParam {
         let saved = self.state.value.borrow();
         match &*saved {
-            SavedParam::Mutual { .. } => SavedParam::save(saved.clone().restore(self), self),
+            SavedParam::Mutual { .. } if self.state.owner.strong_count() != 0 => SavedParam::save(saved.clone().restore(self), self),
             _ => saved.clone(),
         }
     }
@@ -285,15 +293,16 @@ impl ParamBinding {
 
 type SavedParams = std::collections::HashMap<usize, (std::sync::Weak<ParamSlot>, Option<SavedParam>)>;
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct ClosureParams {
+    owner: Rc<()>,
     active: Vec<(usize, Vec<Rc<ParamBinding>>)>,
     saved: Vec<SavedParams>,
 }
 
 impl ClosureParams {
     fn fork(&self) -> Self {
-        let mut child = self.clone();
+        let mut child = Self { active: self.active.clone(), saved: self.saved.clone(), ..Self::default() };
         for frame in &mut child.saved {
             frame.retain(|_, (key, value)| {
                 let Some(binding) = key.upgrade().and_then(|slot| slot.live_binding()) else { return false };
@@ -346,7 +355,7 @@ impl ClosureParams {
         self.exchange(index, frame, &self.current(index).to_vec());
         let mut active = cv.params.clone();
         for &slot in &cv.def.captured {
-            let binding = ParamBinding::new(slot, Value::Unit);
+            let binding = ParamBinding::new(slot, Value::Unit, &self.owner);
             self.snapshot(index, &binding, false);
             active.push(binding);
         }
@@ -500,9 +509,9 @@ impl Interp {
                 Ok(Err(_)) => Err(Value::string("\u{0}TRAP:loop control escaped a task".to_string())),
                 Err(_) => Err(Value::string("\u{0}TRAP:panic in task".to_string())),
             };
+            drop(child);
             *cell.borrow_mut() = NativeObj::Task(Some(out));
             drop(cell);
-            drop(child);
             crate::gil::TASKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             crate::gil::notify();
         });
@@ -3784,7 +3793,7 @@ mod tests {
         let first = Rc::new(vec![42u8; 1024]);
         for i in 0..128 {
             let data = if i == 0 { first.clone() } else { Rc::new(vec![]) };
-            let scope = [ParamBinding::new(0, Value::Bytes(data))];
+            let scope = [ParamBinding::new(0, Value::Bytes(data), &Rc::new(()))];
             params.exchange(0, &mut frame, &scope);
             params.exchange(0, &mut frame, &scope);
         }
@@ -3901,8 +3910,7 @@ mod tests {
         assert!(bindings.iter().all(|binding| binding.upgrade().is_none()));
     }
 
-    #[test]
-    fn discarded_mutual_callbacks_release_their_captured_data() {
+    fn mutual_factory() -> (Interp, u32) {
         let mut prog = Program::new();
         let source = b"namespace captures
             fn make(data: [u8]) -> || -> u8 {
@@ -3924,7 +3932,35 @@ mod tests {
         prog.load_source("main.blood", source, "captures");
         prog.finish();
         let fid = prog.fn_by_name("captures.make").unwrap();
-        let mut it = Interp::new(Rc::new(prog));
+        (Interp::new(Rc::new(prog)), fid)
+    }
+
+    #[test]
+    fn discarded_joined_pairs_do_not_pin_their_private_snapshots() {
+        let (source, fid) = mutual_factory();
+        let mut receiver = source.fork_child();
+        let slots = receiver.compiled(fid).ok().unwrap().nslots;
+        receiver.frames.push(vec![Value::Unit; slots as usize]);
+        let first = Rc::new(vec![23, 42]);
+        let mut keep = None;
+        for i in 0..128 {
+            let data = if i == 0 { first.clone() } else { Rc::new(vec![23, 42]) };
+            let mut child = source.fork_child();
+            let Ok((Value::Closure(cb), _)) = child.call_fn(fid, vec![Value::Bytes(data)]) else { panic!("expected callback") };
+            drop(child);
+            assert_eq!(receiver.call_closure(&cb, vec![]).ok().unwrap().0.as_int(), Some(23));
+            assert_eq!(receiver.fork_child().call_closure(&cb, vec![]).ok().unwrap().0.as_int(), Some(23));
+            if i == 1 {
+                keep = Some(cb);
+            }
+        }
+        assert_eq!(Rc::strong_count(&first), 1);
+        assert_eq!(receiver.call_closure(&keep.unwrap(), vec![]).ok().unwrap().0.as_int(), Some(23));
+    }
+
+    #[test]
+    fn discarded_mutual_callbacks_release_their_captured_data() {
+        let (mut it, fid) = mutual_factory();
         let data = Rc::new(vec![23, 42]);
         let Ok((Value::Closure(cb), _)) = it.call_fn(fid, vec![Value::Bytes(data.clone())]) else { panic!("expected callback") };
         assert!(Rc::strong_count(&data) > 1);
