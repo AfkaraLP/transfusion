@@ -637,12 +637,47 @@ impl Interp {
             bounds.push(self.eval_bounds(lo, hi, inclusive)?);
         }
         if let Place::Slice(_, lo, hi) = p {
-            let mut b = self.eval_bounds(Some(lo), hi.as_deref(), false)?;
-            b.start = b.start.max(0);
-            b.end = b.end.map(|end| end.max(0));
-            bounds.push(b);
+            bounds.push(self.eval_bounds(Some(lo), hi.as_deref(), false)?);
         }
         Ok(Some((target, bounds)))
+    }
+
+    fn resolve_ranges(
+        &mut self,
+        mut base: Place,
+        bounds: Vec<Bounds>,
+        view: bool,
+        value: &mut Value,
+    ) -> R<(Place, Option<std::ops::Range<usize>>)> {
+        if bounds.is_empty() {
+            return Ok((base, None));
+        }
+        let mut whole = self.peek_place(&base)?;
+        let mut ranges = bounds.into_iter();
+        while let Value::Map(map) = &whole {
+            if view && ranges.len() == 1 {
+                break;
+            }
+            let Some(bound) = ranges.next() else { return Ok((base, None)) };
+            let key = make_range(bound.lo, bound.hi, bound.inclusive)?;
+            whole = map.get(&key).cloned().ok_or_else(|| Ctrl::Trap("map key not found".into()))?;
+            let elem = PathElem::Index(Box::new(Node::Lit(key)));
+            match &mut base {
+                Place::Path(_, path) => path.push(elem),
+                _ => base = Place::Path(Box::new(base), vec![elem]),
+            }
+        }
+        if ranges.len() == 0 {
+            return Ok((base, None));
+        }
+        let mut window = 0..self.slice_len(&whole)?;
+        while let Some(bound) = ranges.next() {
+            let part = bound.check(window.len(), view && ranges.len() == 0)?;
+            window = window.start + part.start..window.start + part.end;
+        }
+        let kind = if view { SliceKind::View } else { SliceKind::Range };
+        *value = slice_value(&whole, window.clone(), kind);
+        Ok((base, Some(window)))
     }
 
     fn eval_args(&mut self, args: &[Arg]) -> R<(Vec<Value>, Vec<ArgPlace>)> {
@@ -665,22 +700,8 @@ impl Interp {
         }
         let mut places = Vec::with_capacity(pending.len());
         for (index, base, bounds) in pending {
-            let window = if bounds.is_empty() {
-                None
-            } else {
-                let whole = self.peek_place(&base)?;
-                let mut window = 0..self.slice_len(&whole)?;
-                for bound in bounds {
-                    let part = bound.check(window.len())?;
-                    window = window.start + part.start..window.start + part.end;
-                }
-                let kind = match args[index].place {
-                    Some(Place::Slice(..)) => SliceKind::View,
-                    _ => SliceKind::Range,
-                };
-                vals[index] = slice_value(&whole, window.clone(), kind);
-                Some(window)
-            };
+            let view = matches!(args[index].place, Some(Place::Slice(..)));
+            let (base, window) = self.resolve_ranges(base, bounds, view, &mut vals[index])?;
             places.push(ArgPlace { index, base, window });
         }
         let mut resolved = places.iter().peekable();
@@ -999,10 +1020,9 @@ impl Interp {
     }
 
     fn eval_bounds(&mut self, lo: Option<&Node>, hi: Option<&Node>, inclusive: bool) -> R<Bounds> {
-        let mut eval = |n: &Node| self.eval(n).map(|v| v.as_int().unwrap_or(0));
-        let start = lo.map(&mut eval).transpose()?.unwrap_or(0);
-        let end = hi.map(eval).transpose()?;
-        Ok(Bounds { start, end, inclusive })
+        let lo = lo.map(|n| self.eval(n)).transpose()?;
+        let hi = hi.map(|n| self.eval(n)).transpose()?;
+        Ok(Bounds { lo, hi, inclusive })
     }
 
     fn slice_bounds(&mut self, start: &Node, end: &Option<Box<Node>>, len: usize) -> R<(usize, usize)> {
@@ -1262,15 +1282,19 @@ fn add_line(e: Ctrl, _fname: &str, _line: u32) -> Ctrl {
 }
 
 struct Bounds {
-    start: i128,
-    end: Option<i128>,
+    lo: Option<Value>,
+    hi: Option<Value>,
     inclusive: bool,
 }
 
 impl Bounds {
-    fn check(&self, len: usize) -> R<std::ops::Range<usize>> {
-        let start = self.start;
-        let end = self.end.unwrap_or(len as i128) + self.inclusive as i128;
+    fn check(&self, len: usize, view: bool) -> R<std::ops::Range<usize>> {
+        let index = |v: &Value| {
+            let n = v.as_int().unwrap_or(0);
+            if view { n.max(0) } else { n }
+        };
+        let start = self.lo.as_ref().map(index).unwrap_or(0);
+        let end = self.hi.as_ref().map(index).unwrap_or(len as i128) + self.inclusive as i128;
         if start < 0 || end > len as i128 || start > end {
             return trap(format!("slice index {}..{} out of range for length {}", start, end, len));
         }
@@ -2093,7 +2117,7 @@ impl Interp {
                 Value::List(l) => l.len(),
                 _ => return trap(format!("cannot slice {}", bv.kind_name())),
             };
-            let window = self.eval_bounds(lo.as_deref(), hi.as_deref(), *incl)?.check(len)?;
+            let window = self.eval_bounds(lo.as_deref(), hi.as_deref(), *incl)?.check(len, false)?;
             return Ok(match &bv {
                 Value::Str(s) => Value::Str(Rc::new(s[window].to_vec())),
                 Value::Bytes(s) => Value::Bytes(Rc::new(s[window].to_vec())),
@@ -3423,6 +3447,57 @@ mod tests {
                 assert i == 3
                 assert rows[1][2] == 50
                 assert rows[0][2] == 0
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_keys_address_map_entries() {
+        run("
+            fn inc(mut n: i32) { n += 1 }
+            fn next(mut n: i32) -> i32 { n += 1; n }
+            fn main() {
+                let m = Map.new()
+                m.insert(1i32..3i32, 10)
+                m.insert(2.., 20)
+                let n = 0
+                inc(mut m[next(mut n)..=2])
+                inc(mut m[2..])
+                assert n == 1
+                assert (m.get(1i32..3i32) ?? 0) == 11
+                assert (m.get(2..) ?? 0) == 21
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_slice_can_follow_a_range_key() {
+        run("
+            fn set(mut part: [i32]) { part[0] = 9 }
+            fn main() {
+                let m = Map.new()
+                m.insert(1..3, [0,1,2])
+                set(mut m[1..3][1..2])
+                set(mut m[1..3].slice_mut(2, 3))
+                let result = m.get(1..3) ?? [0,0,0]
+                assert result == [0,9,9]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn nested_range_keys_remain_distinct_from_windows() {
+        run("
+            fn inc(mut n: i32) { n += 1 }
+            fn main() {
+                let inner = Map.new()
+                inner.insert(3..7, 9)
+                let outer = Map.new()
+                outer.insert(1..3, inner)
+                inc(mut outer[1..3][3..7])
+                let changed = outer.get(1..3) ?? Map.new()
+                assert (changed.get(3..7) ?? 0) == 10
+                assert (inner.get(3..7) ?? 0) == 9
             }")
         .unwrap();
     }
