@@ -777,6 +777,22 @@ fn integer_arithmetic(e: &Expr) -> bool {
     }
 }
 
+fn literals_fit(e: &Expr, it: IntTy) -> bool {
+    let fits_block = |b: &Block| matches!(&b.stmts[..], [Stmt::Expr(x)] if literals_fit(x, it));
+    match &e.kind {
+        ExprKind::Int(n, None) => *n <= it.max() as u128,
+        ExprKind::Char(c) => *c as u128 <= it.max() as u128,
+        ExprKind::Unary("-", x) => match &x.kind {
+            ExprKind::Int(n, None) => *n <= (-it.min()) as u128,
+            _ => it.signed() && literals_fit(x, it),
+        },
+        ExprKind::Binary(op, a, b) => literals_fit(a, it) && (matches!(*op, "<<" | ">>") || literals_fit(b, it)),
+        ExprKind::If(_, t, Some(f)) => fits_block(t) && literals_fit(f, it),
+        ExprKind::Block(b) => fits_block(b),
+        _ => true,
+    }
+}
+
 fn is_cmp(op: &str) -> bool {
     matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=")
 }
@@ -3127,6 +3143,7 @@ impl<'w> Fx<'w> {
                 if t.is_lit() {
                     let n = name.clone().unwrap_or_default();
                     match self.infer_from_uses(&n, &t, rest) {
+                        Some(Ty::Int(it)) if t == Ty::IntLit && !literals_fit(e, it) => settle(t),
                         Some(u) if (t == Ty::IntLit && (u.is_int() || u.is_float())) || (t == Ty::FloatLit && u.is_float()) => u,
                         _ => settle(t),
                     }
@@ -5274,6 +5291,53 @@ fn check_exports(src: &[u8], entry: &str, assertions: &str) {
     let mut node = Command::new("node").args(["-e", &check]).stdin(Stdio::piped()).spawn().unwrap();
     node.stdin.take().unwrap().write_all(&wasm).unwrap();
     assert!(node.wait().unwrap().success());
+}
+
+#[test]
+fn shared_bindings_keep_initializers_that_exceed_the_requested_width() {
+    check_exports(
+        br#"
+            namespace example
+            fn take(x: i32) -> i32 { x }
+            fn bit(x: u8) -> u8 { x }
+            @export("direct")
+            fn direct() -> i64 {
+                let a = 2147483648
+                let b = 2147483648
+                let _ = take(a - b)
+                a as i64
+            }
+            @export("branch")
+            fn branch(flag: bool) -> i64 {
+                let a = if flag { -2147483649 } else { -2147483648 }
+                let b = if flag { -2147483649 } else { -2147483648 }
+                let _ = take(a - b)
+                b as i64
+            }
+            @export("expression")
+            fn expression() -> i64 {
+                let a = 4294967296 + 2
+                let b = 4294967296 + 2
+                let _ = take(a - b)
+                a as i64
+            }
+            @export("small")
+            fn small() -> i64 {
+                let a = 256
+                let b = 256
+                let _ = bit(a - b)
+                (a >> 1) as i64
+            }
+        "#,
+        "example.direct",
+        r#"
+            assert.equal(api.direct(), 2147483648n)
+            assert.equal(api.branch(1), -2147483649n)
+            assert.equal(api.branch(0), -2147483648n)
+            assert.equal(api.expression(), 4294967298n)
+            assert.equal(api.small(), 128n)
+        "#,
+    );
 }
 
 #[test]
