@@ -6,6 +6,12 @@ use crate::shared::Cell;
 use crate::shared::Rc;
 use crate::value::*;
 
+struct ClosureParams {
+    own: std::ops::Range<u32>,
+    captured: Vec<u32>,
+    outer: Vec<u32>,
+}
+
 pub struct Compiler<'p> {
     pub prog: &'p Program,
     pub ns: Vec<String>,
@@ -17,6 +23,7 @@ pub struct Compiler<'p> {
     pub errors: Vec<String>,
     file: Rc<str>,
     loop_state: Vec<bool>,
+    closure_params: Vec<ClosureParams>,
 }
 
 pub fn has_attr(attrs: &[ast::Attr], name: &str) -> bool {
@@ -61,6 +68,7 @@ impl<'p> Compiler<'p> {
             errors: vec![],
             file,
             loop_state: vec![],
+            closure_params: vec![],
         }
     }
 
@@ -96,6 +104,22 @@ impl<'p> Compiler<'p> {
             }
         }
         None
+    }
+    fn used_local(&mut self, name: &str) -> Option<u32> {
+        let slot = self.local(name)?;
+        if let Some(owner) = self.closure_params.iter().rposition(|p| p.own.contains(&slot)) {
+            let (parents, nested) = self.closure_params.split_at_mut(owner + 1);
+            let captured = &mut parents[owner].captured;
+            if !nested.is_empty() && !captured.contains(&slot) {
+                captured.push(slot);
+            }
+            for p in nested {
+                if !p.outer.contains(&slot) {
+                    p.outer.push(slot);
+                }
+            }
+        }
+        Some(slot)
     }
     fn layer_var(&self, name: &str) -> Option<u32> {
         self.layer_vars.iter().rev().find(|(n, _)| n == name).map(|(_, s)| *s)
@@ -235,7 +259,7 @@ impl<'p> Compiler<'p> {
         if matches!(place, Place::Temp(_)) {
             return None;
         }
-        let view = self.local(name)?;
+        let view = self.used_local(name)?;
         let off = self.declare(&format!("\u{0}view_off{}", view));
         let snap = self.declare(&format!("\u{0}view_snap{}", view));
         let off_expr = match args.first() {
@@ -268,7 +292,7 @@ impl<'p> Compiler<'p> {
     fn place(&mut self, e: &Expr) -> Place {
         match &e.kind {
             ExprKind::Ident(n) => {
-                if let Some(s) = self.local(n) {
+                if let Some(s) = self.used_local(n) {
                     return Place::Local(s);
                 }
                 if let Some(s) = self.layer_var(n) {
@@ -604,17 +628,20 @@ impl<'p> Compiler<'p> {
             ExprKind::Assert(c, _) => Node::Assert(Box::new(self.expr(c)), line, self.file.clone()),
             ExprKind::Closure(cl) => {
                 self.push_scope();
+                let first = self.nslots;
                 let mut params = vec![];
                 for p in &cl.params {
                     let s = self.declare(&p.name);
                     params.push((s, p.mode, self.rtype(&p.ty)));
                 }
+                self.closure_params.push(ClosureParams { own: first..self.nslots, captured: vec![], outer: vec![] });
                 self.loop_state.push(false);
                 let body = self.block(&cl.body);
                 self.loop_state.pop();
+                let ClosureParams { captured, outer, .. } = self.closure_params.pop().unwrap();
                 self.pop_scope();
                 let ret = self.rtype(&cl.ret);
-                Node::Closure(Rc::new(ClosureDef { params, ret, body }))
+                Node::Closure(Rc::new(ClosureDef { params, captured, outer, ret, body }))
             }
             ExprKind::Move(inner) => self.expr(inner),
             ExprKind::Cast(inner, t) => {
@@ -665,7 +692,7 @@ impl<'p> Compiler<'p> {
     }
 
     fn ident(&mut self, name: &str, line: u32) -> Node {
-        if let Some(s) = self.local(name) {
+        if let Some(s) = self.used_local(name) {
             return Node::Local(s);
         }
         if let Some(s) = self.layer_var(name) {

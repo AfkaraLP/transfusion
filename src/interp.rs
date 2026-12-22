@@ -86,6 +86,302 @@ pub fn start_profiler() {
     }
 }
 
+type Component = Vec<Rc<ParamSlot>>;
+
+pub struct ParamBinding {
+    state: Rc<ParamSlot>,
+    component: RefCell<Option<Rc<Component>>>,
+}
+
+struct ParamSlot {
+    slot: u32,
+    owner: std::sync::Weak<()>,
+    value: RefCell<SavedParam>,
+    binding: RefCell<std::sync::Weak<ParamBinding>>,
+    component: RefCell<std::sync::Weak<Component>>,
+}
+
+impl ParamSlot {
+    fn bind(self: &Rc<Self>) -> Rc<ParamBinding> {
+        let mut current = self.binding.borrow_mut();
+        if let Some(binding) = current.upgrade() {
+            return binding;
+        }
+        let binding = Rc::new(ParamBinding { state: self.clone(), component: RefCell::new(self.component.borrow().upgrade()) });
+        *current = Rc::downgrade(&binding);
+        binding
+    }
+
+    fn live_binding(self: &Rc<Self>) -> Option<Rc<ParamBinding>> {
+        let binding = self.binding.borrow().upgrade();
+        binding.or_else(|| {
+            let _component = self.component.borrow().upgrade()?;
+            Some(self.bind())
+        })
+    }
+}
+
+#[derive(Clone)]
+enum SavedParam {
+    Plain(Value),
+    Recursive { template: Rc<ClosureVal>, index: usize },
+    Mutual { template: Rc<ClosureVal>, links: Vec<(usize, std::sync::Weak<ParamSlot>)> },
+}
+
+impl SavedParam {
+    fn captures(&self) -> &[Rc<ParamBinding>] {
+        match self {
+            Self::Plain(Value::Closure(c)) | Self::Recursive { template: c, .. } | Self::Mutual { template: c, .. } => &c.params,
+            _ => &[],
+        }
+    }
+
+    fn save(value: Value, binding: &Rc<ParamBinding>) -> Self {
+        let Value::Closure(mut callback) = value else { return Self::Plain(value) };
+        if binding.state.owner.strong_count() == 0 {
+            let group = binding.component.borrow().clone();
+            if let Some(group) = group {
+                return Self::mutual(callback, &group);
+            }
+        }
+        if let Some(index) = callback.params.iter().position(|p| Rc::ptr_eq(p, binding)) {
+            Rc::make_mut(&mut callback).params.remove(index);
+            Self::Recursive { template: callback, index }
+        } else {
+            Self::Plain(Value::Closure(callback))
+        }
+    }
+
+    fn mutual(mut template: Rc<ClosureVal>, component: &Rc<Component>) -> Self {
+        let params = &mut Rc::make_mut(&mut template).params;
+        let mut links = Vec::new();
+        for index in (0..params.len()).rev() {
+            if params[index].component.borrow().as_ref().is_some_and(|group| Rc::ptr_eq(group, component)) {
+                let p = params.remove(index);
+                links.push((index, Rc::downgrade(&p.state)));
+            }
+        }
+        Self::Mutual { template, links }
+    }
+
+    fn restore(self, binding: &Rc<ParamBinding>) -> Value {
+        match self {
+            Self::Plain(value) => value,
+            Self::Recursive { mut template, index } => {
+                Rc::make_mut(&mut template).params.insert(index, binding.clone());
+                Value::Closure(template)
+            }
+            Self::Mutual { mut template, links } => {
+                let params = &mut Rc::make_mut(&mut template).params;
+                for (index, link) in links.into_iter().rev() {
+                    params.insert(index, link.upgrade().expect("component owns its callback slots").bind());
+                }
+                Value::Closure(template)
+            }
+        }
+    }
+
+    fn exchange(&mut self, slot: &mut Value, binding: &Rc<ParamBinding>) {
+        let saved = Self::save(std::mem::take(slot), binding);
+        *slot = std::mem::replace(self, saved).restore(binding);
+    }
+}
+
+impl ParamBinding {
+    fn new(slot: u32, value: Value, owner: &Rc<()>) -> Rc<Self> {
+        Rc::new(ParamSlot {
+            slot,
+            owner: Rc::downgrade(owner),
+            value: RefCell::new(SavedParam::Plain(value)),
+            binding: RefCell::default(),
+            component: RefCell::default(),
+        })
+        .bind()
+    }
+
+    fn key(&self) -> usize {
+        Rc::as_ptr(&self.state).addr()
+    }
+
+    fn snapshot(self: &Rc<Self>) -> SavedParam {
+        let saved = self.state.value.borrow();
+        match &*saved {
+            SavedParam::Mutual { .. } if self.state.owner.strong_count() != 0 => SavedParam::save(saved.clone().restore(self), self),
+            _ => saved.clone(),
+        }
+    }
+
+    fn regroup(members: &[Rc<Self>], component: Option<Rc<Component>>) {
+        for p in members {
+            *p.state.component.borrow_mut() = component.as_ref().map(Rc::downgrade).unwrap_or_default();
+            *p.component.borrow_mut() = component.clone();
+        }
+        for p in members {
+            let mut saved = p.state.value.borrow_mut();
+            let current = std::mem::replace(&mut *saved, SavedParam::Plain(Value::Unit));
+            let value = current.restore(p);
+            *saved = match (&component, value) {
+                (Some(group), Value::Closure(c)) => SavedParam::mutual(c, group),
+                (_, value) => SavedParam::save(value, p),
+            };
+        }
+    }
+
+    fn exchange(self: &Rc<Self>, slot: &mut Value, saved: &SavedParams) {
+        let saving = matches!(slot, Value::Closure(_));
+        self.state.value.borrow_mut().exchange(slot, self);
+        let group = self.component.borrow().clone();
+        if let Some(group) = group {
+            let members: Vec<_> = group.iter().map(ParamSlot::bind).collect();
+            Self::regroup(&members, None);
+            for p in &members {
+                if p.component.borrow().is_none() {
+                    p.close_cycle(saved);
+                }
+            }
+        } else if saving {
+            self.close_cycle(saved);
+        }
+    }
+
+    fn has_edges(&self) -> bool {
+        self.component.borrow().is_some() || !self.state.value.borrow().captures().is_empty()
+    }
+
+    fn close_cycle(self: &Rc<Self>, saved: &SavedParams) {
+        if !self.state.value.borrow().captures().iter().any(|p| p.has_edges()) {
+            return;
+        }
+        let mut incoming = std::collections::HashMap::<usize, Vec<Rc<Self>>>::new();
+        let mut pending = vec![self.clone()];
+        while let Some(p) = pending.pop() {
+            let mut visit = |next: &Rc<Self>| {
+                if !matches!(saved.get(&next.key()), Some((_, None))) {
+                    return;
+                }
+                let parents = incoming.entry(next.key()).or_default();
+                if parents.is_empty() && !Rc::ptr_eq(self, next) {
+                    pending.push(next.clone());
+                }
+                parents.push(p.clone());
+            };
+            let value = p.state.value.borrow();
+            for next in value.captures() {
+                visit(next);
+            }
+            if let SavedParam::Mutual { links, .. } = &*value {
+                for (_, link) in links {
+                    visit(&link.upgrade().expect("component owns its callback slots").bind());
+                }
+            }
+        }
+        if !incoming.contains_key(&self.key()) {
+            return;
+        }
+        let mut members = Vec::new();
+        pending.push(self.clone());
+        while let Some(p) = pending.pop() {
+            if let Some(parents) = incoming.remove(&p.key()) {
+                pending.extend(parents);
+                members.push(p);
+            }
+        }
+        let component = Rc::new(members.iter().map(|p| p.state.clone()).collect::<Component>());
+        Self::regroup(&members, Some(component));
+    }
+}
+
+type SavedParams = std::collections::HashMap<usize, (std::sync::Weak<ParamSlot>, Option<SavedParam>)>;
+
+#[derive(Default)]
+struct ClosureParams {
+    owner: Rc<()>,
+    active: Vec<(usize, Vec<Rc<ParamBinding>>)>,
+    saved: Vec<SavedParams>,
+}
+
+impl ClosureParams {
+    fn fork(&self) -> Self {
+        let mut child = Self { active: self.active.clone(), saved: self.saved.clone(), ..Self::default() };
+        for frame in &mut child.saved {
+            frame.retain(|_, (key, value)| {
+                let Some(binding) = key.upgrade().and_then(|slot| slot.live_binding()) else { return false };
+                value.get_or_insert_with(|| binding.snapshot());
+                true
+            });
+        }
+        child
+    }
+
+    fn current(&self, frame: usize) -> &[Rc<ParamBinding>] {
+        self.active.iter().rev().find(|(f, _)| *f == frame).map_or(&[], |(_, scope)| scope)
+    }
+
+    fn capture(&self, frame: usize, slots: &[u32]) -> Vec<Rc<ParamBinding>> {
+        self.current(frame).iter().filter(|b| slots.contains(&b.state.slot)).cloned().collect()
+    }
+
+    fn snapshot(&mut self, index: usize, p: &Rc<ParamBinding>, imported: bool) -> &mut Option<SavedParam> {
+        if self.saved.len() <= index {
+            self.saved.resize_with(index + 1, SavedParams::new);
+        }
+        let saved = &mut self.saved[index];
+        if saved.len() == saved.capacity() && !saved.contains_key(&p.key()) {
+            saved.retain(|_, (key, _)| key.strong_count() != 0);
+        }
+        let (_, value) = saved.entry(p.key()).or_insert_with(|| (Rc::downgrade(&p.state), imported.then(|| p.snapshot())));
+        value
+    }
+
+    fn exchange(&mut self, index: usize, frame: &mut [Value], scope: &[Rc<ParamBinding>]) {
+        for p in scope {
+            let local = self.snapshot(index, p, true);
+            let slot = &mut frame[p.state.slot as usize];
+            if let Some(copy) = local {
+                copy.exchange(slot, p);
+            } else {
+                p.exchange(slot, &self.saved[index]);
+            }
+        }
+    }
+
+    fn enter(&mut self, frame: &mut [Value], cv: &ClosureVal, args: &mut Vec<Value>) -> R<()> {
+        let index = cv.fn_id as usize;
+        if cv.def.params.last().is_some_and(|p| p.0 as usize >= frame.len())
+            || cv.params.iter().any(|b| b.state.slot as usize >= frame.len())
+        {
+            return trap("closure called after its frame ended");
+        }
+        self.exchange(index, frame, &self.current(index).to_vec());
+        let mut active = cv.params.clone();
+        for &slot in &cv.def.captured {
+            let binding = ParamBinding::new(slot, Value::Unit, &self.owner);
+            self.snapshot(index, &binding, false);
+            active.push(binding);
+        }
+        self.exchange(index, frame, &active);
+        args.resize(cv.def.params.len(), Value::Unit);
+        for (arg, (slot, ..)) in args.iter_mut().zip(&cv.def.params) {
+            std::mem::swap(&mut frame[*slot as usize], arg);
+        }
+        self.active.push((index, active));
+        Ok(())
+    }
+
+    fn leave(&mut self, frame: &mut [Value], cv: &ClosureVal, args: &mut [Value]) {
+        let (index, active) = self.active.pop().unwrap();
+        for (arg, (slot, ..)) in args.iter_mut().zip(&cv.def.params) {
+            std::mem::swap(&mut frame[*slot as usize], arg);
+        }
+        for &slot in &cv.def.captured {
+            let offset = (slot - cv.def.params[0].0) as usize;
+            frame[slot as usize] = args[offset].clone();
+        }
+        self.exchange(index, frame, &active);
+        self.exchange(index, frame, &self.current(index).to_vec());
+    }
+}
+
 pub struct Interp {
     /// The `mut` parameters' values when a call failed: passed by reference, their changes stay.
     pub err_finals: Option<Vec<Value>>,
@@ -106,6 +402,7 @@ pub struct Interp {
     pub wrap: bool,
     pub scope_tasks: Vec<Vec<Value>>,
     pub stack: Vec<u32>,
+    closure_params: ClosureParams,
 }
 
 thread_local! {
@@ -142,6 +439,7 @@ impl Interp {
             wrap: false,
             scope_tasks: vec![],
             stack: vec![],
+            closure_params: ClosureParams::default(),
         }
     }
 
@@ -178,6 +476,7 @@ impl Interp {
             wrap: self.wrap,
             scope_tasks: vec![],
             stack: self.stack.clone(),
+            closure_params: self.closure_params.fork(),
         }
     }
 
@@ -210,9 +509,9 @@ impl Interp {
                 Ok(Err(_)) => Err(Value::string("\u{0}TRAP:loop control escaped a task".to_string())),
                 Err(_) => Err(Value::string("\u{0}TRAP:panic in task".to_string())),
             };
+            drop(child);
             *cell.borrow_mut() = NativeObj::Task(Some(out));
             drop(cell);
-            drop(child);
             crate::gil::TASKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             crate::gil::notify();
         });
@@ -357,7 +656,7 @@ impl Interp {
         self.cur = self.frames.len() - 1;
         let r = f(self);
         self.cur = saved;
-        let frame = self.frames.pop().unwrap();
+        let frame = self.pop_frame();
         self.free_frame(frame);
         r
     }
@@ -367,6 +666,12 @@ impl Interp {
         let mut f = self.spare_frames.pop().unwrap_or_default();
         f.resize(n, Value::Unit);
         f
+    }
+
+    pub fn pop_frame(&mut self) -> Vec<Value> {
+        let values = self.frames.pop().unwrap();
+        self.closure_params.saved.truncate(self.frames.len());
+        values
     }
 
     fn free_frame(&mut self, mut f: Vec<Value>) {
@@ -435,7 +740,7 @@ impl Interp {
         }
         self.cur = saved;
         self.wrap = saved_wrap;
-        let mut frame = self.frames.pop().unwrap();
+        let mut frame = self.pop_frame();
         self.stack.pop();
         self.depth -= 1;
         if let Err(Ctrl::Trap(m)) = &mut res {
@@ -470,17 +775,20 @@ impl Interp {
     }
 
     pub fn call_closure(&mut self, cv: &Rc<ClosureVal>, args: Vec<Value>) -> R<(Value, Vec<Value>)> {
+        let (result, params) = self.eval_closure(cv, args)?;
+        Ok((result?, params))
+    }
+
+    fn eval_closure(&mut self, cv: &Rc<ClosureVal>, mut args: Vec<Value>) -> R<(R<Value>, Vec<Value>)> {
         let def = cv.def.clone();
         let fidx = cv.fn_id as usize;
         if fidx >= self.frames.len() {
             return trap("closure called after its frame ended");
         }
-        for (i, a) in args.into_iter().enumerate() {
-            if let Some((slot, _, ty)) = def.params.get(i) {
-                let v = self.coerce(a, ty)?;
-                self.frames[fidx][*slot as usize] = v;
-            }
+        for (arg, (_, _, ty)) in args.iter_mut().zip(&def.params) {
+            *arg = self.coerce(std::mem::take(arg), ty)?;
         }
+        self.closure_params.enter(&mut self.frames[fidx], cv, &mut args)?;
         let saved = self.cur;
         self.cur = fidx;
         let saved_l = std::mem::replace(&mut self.cur_layer, cv.layer.clone());
@@ -493,10 +801,9 @@ impl Interp {
         self.cur = saved;
         self.cur_layer = saved_l;
         self.handlers = saved_h;
-        let v = r?;
-        let v = self.coerce(v, &def.ret)?;
-        let params = def.params.iter().map(|p| self.frames[fidx][p.0 as usize].clone()).collect();
-        Ok((v, params))
+        let result = r.and_then(|v| self.coerce(v, &def.ret));
+        self.closure_params.leave(&mut self.frames[fidx], cv, &mut args);
+        Ok((result, args))
     }
 
     /// Call any callable value (closure or function reference).
@@ -579,50 +886,172 @@ impl Interp {
         trap(format!("service {} is not provided (calling {})", sd.name, sym_str(m)))
     }
 
-    fn eval_args(&mut self, args: &[Arg]) -> R<Vec<Value>> {
-        // Non-mut args first, then take mut places.
-        let mut vals: Vec<Value> = Vec::with_capacity(args.len());
-        for a in args {
-            if a.mode == Mode::Mut {
-                vals.push(Value::Unit);
-            } else {
-                vals.push(self.eval(&a.node)?);
-            }
+    fn resolve_arg(&mut self, p: &Place) -> R<Option<(Place, Vec<ArgStep>)>> {
+        let base = match p {
+            Place::Slice(base, ..) => base.as_ref(),
+            Place::Path(..) => p,
+            _ => return Ok(None),
+        };
+        let (root, elems): (_, &[PathElem]) = match base {
+            Place::Path(root, elems) => (root.as_ref(), elems),
+            _ => (base, &[]),
+        };
+        if !matches!(p, Place::Slice(..)) && !elems.iter().any(|e| matches!(e, PathElem::Index(_))) {
+            return Ok(None);
         }
-        for (i, a) in args.iter().enumerate() {
-            if a.mode == Mode::Mut {
-                let p = a.place.as_ref().unwrap();
-                vals[i] = self.take_place(p)?;
-            }
+        let target = match root {
+            Place::Local(s) => Place::Local(*s),
+            Place::LayerVar(s) => Place::LayerVar(*s),
+            _ => return Ok(None),
+        };
+        let mut path = Vec::with_capacity(elems.len());
+        for elem in elems {
+            path.push(match elem {
+                PathElem::Field(f, cache) => ArgStep::Field(*f, Cell::new(cache.get())),
+                PathElem::Index(index) => match &**index {
+                    Node::Range(lo, hi, incl) => ArgStep::Range(self.eval_bounds(lo.as_deref(), hi.as_deref(), *incl)?),
+                    _ => match self.eval(index)? {
+                        Value::Range(r) => ArgStep::Range(Bounds::Computed(r)),
+                        i => ArgStep::Index(i),
+                    },
+                },
+            });
         }
-        Ok(vals)
+        if let Place::Slice(_, lo, hi) = p {
+            path.push(ArgStep::Range(self.eval_bounds(Some(lo), hi.as_deref(), false)?));
+        }
+        Ok(Some((target, path)))
     }
 
-    fn write_back(&mut self, args: &[Arg], finals: &[Value], originals: Option<&mut Vec<Value>>) -> R<()> {
-        let _ = originals;
-        for (i, a) in args.iter().enumerate() {
-            if a.mode == Mode::Mut {
-                let v = finals.get(i).cloned().unwrap_or(Value::Unit);
-                self.put_place(a.place.as_ref().unwrap(), v)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn restore_mut_args(&mut self, args: &[Arg], vals: Vec<Value>) {
-        for (i, a) in args.iter().enumerate() {
-            if a.mode == Mode::Mut {
-                if let Some(v) = vals.get(i) {
-                    let _ = self.put_place(a.place.as_ref().unwrap(), v.clone());
+    fn resolve_ranges(
+        &mut self,
+        mut base: Place,
+        path: Vec<ArgStep>,
+        view: bool,
+        value: &mut Value,
+    ) -> R<(Place, Option<std::ops::Range<usize>>)> {
+        let mut window: Option<std::ops::Range<usize>> = None;
+        let mut path = path.into_iter();
+        while let Some(step) = path.next() {
+            let key = match step {
+                ArgStep::Field(f, cache) => {
+                    if window.is_some() {
+                        if sym_str(f) == "items" {
+                            continue;
+                        }
+                        return trap("cannot take a mutable field of a slice");
+                    }
+                    base = extend_place(base, PathElem::Field(f, cache));
+                    continue;
                 }
+                ArgStep::Index(i) => {
+                    if let Some(w) = window.take() {
+                        let Some(n) = i.as_int() else { return trap("non-integer index") };
+                        if n < 0 || n >= w.len() as i128 {
+                            return trap(format!("index out of bounds: the len is {} but the index is {}", w.len(), n));
+                        }
+                        Value::int(w.start as i128 + n, IntTy::U64)
+                    } else {
+                        i
+                    }
+                }
+                ArgStep::Range(range) => {
+                    let is_view = view && path.len() == 0;
+                    let whole = self.peek_place(&base)?;
+                    if let Value::Map(map) = &whole
+                        && !is_view
+                    {
+                        let key = range.key()?;
+                        if map.get(&key).is_none() {
+                            return trap("map key not found");
+                        }
+                        key
+                    } else {
+                        let w = match window {
+                            Some(w) => w,
+                            None => 0..self.slice_len(&whole)?,
+                        };
+                        let part = range.check(w.len(), is_view)?;
+                        window = Some(w.start + part.start..w.start + part.end);
+                        continue;
+                    }
+                }
+            };
+            base = extend_place(base, PathElem::Index(Box::new(Node::Lit(key))));
+        }
+        if let Some(w) = &window {
+            let kind = if view { SliceKind::View } else { SliceKind::Range };
+            *value = slice_value(&self.peek_place(&base)?, w.clone(), kind);
+        }
+        Ok((base, window))
+    }
+
+    fn eval_args(&mut self, args: &[Arg]) -> R<(Vec<Value>, Vec<ArgPlace>)> {
+        let mut vals = Vec::with_capacity(args.len());
+        let mut pending = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if a.mode != Mode::Mut {
+                vals.push(self.eval(&a.node)?);
+                continue;
+            }
+            let place = a.place.as_ref().unwrap();
+            if let Place::Temp(expr) = place {
+                vals.push(self.eval(expr)?);
+                continue;
+            }
+            vals.push(Value::Unit);
+            if let Some((base, path)) = self.resolve_arg(place)? {
+                pending.push((i, base, path));
             }
         }
+        let mut places = Vec::with_capacity(pending.len());
+        for (index, base, path) in pending {
+            let view = matches!(args[index].place, Some(Place::Slice(..)));
+            let (base, window) = self.resolve_ranges(base, path, view, &mut vals[index])?;
+            places.push(ArgPlace { index, base, window });
+        }
+        let mut resolved = places.iter().peekable();
+        for (i, a) in args.iter().enumerate() {
+            if a.mode != Mode::Mut || matches!(a.place, Some(Place::Temp(_))) {
+                continue;
+            }
+            match resolved.next_if(|p| p.index == i) {
+                Some(p) if p.window.is_some() => {}
+                Some(p) => vals[i] = self.take_place(&p.base)?,
+                None => vals[i] = self.take_place(a.place.as_ref().unwrap())?,
+            }
+        }
+        Ok((vals, places))
+    }
+
+    fn write_back(&mut self, args: &[Arg], finals: &[Value], places: &[ArgPlace]) -> R<()> {
+        let mut resolved = places.iter().peekable();
+        let mut result = Ok(());
+        for (i, a) in args.iter().enumerate() {
+            if a.mode != Mode::Mut {
+                continue;
+            }
+            let v = finals.get(i).cloned().unwrap_or(Value::Unit);
+            result = result.and(match resolved.next_if(|p| p.index == i) {
+                Some(ArgPlace { base, window: Some(w), .. }) => self.write_range(base, w, v),
+                Some(p) => self.put_place(&p.base, v),
+                None => self.put_place(a.place.as_ref().unwrap(), v),
+            });
+        }
+        result
+    }
+
+    fn write_range(&mut self, base: &Place, window: &std::ops::Range<usize>, val: Value) -> R<()> {
+        if self.slice_len(&val)? > window.len() {
+            return trap("slice write-back out of range");
+        }
+        self.modify_place(base, |whole| write_slice(whole, window.start, &val))
     }
 
     fn eval_call(&mut self, callee: &Callee, args: &[Arg], line: u32) -> R<Value> {
         match callee {
             Callee::Fn(fid) => {
-                let vals = self.eval_args(args)?;
+                let (vals, places) = self.eval_args(args)?;
                 let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
                 // a callee with `mut` parameters hands their final values back, even when it fails; only
                 // a callee without them needs the caller's copy (holding one would make every change
@@ -635,50 +1064,50 @@ impl Interp {
                         if has_mut {
                             if finals.is_empty() {
                                 if let Some(b) = backup {
-                                    self.restore_mut_args(args, b);
+                                    let _ = self.write_back(args, &b, &places);
                                 }
                             } else {
-                                self.write_back(args, &finals, None)?;
+                                self.write_back(args, &finals, &places)?;
                             }
                         }
                         Ok(v)
                     }
                     Err(e) => {
                         if let Some(b) = backup {
-                            self.restore_mut_args(args, b);
+                            let _ = self.write_back(args, &b, &places);
                         } else if let Some(f) = self.err_finals.take() {
-                            let _ = self.write_back(args, &f, None);
+                            let _ = self.write_back(args, &f, &places);
                         }
                         Err(add_line(e, &self.prog.fns[*fid as usize].name, line))
                     }
                 }
             }
             Callee::Native(id, targs) => {
-                let mut vals = self.eval_args(args)?;
+                let (mut vals, places) = self.eval_args(args)?;
                 let r = crate::stdlib::call_native(self, *id, &mut vals, targs);
                 if args.iter().any(|a| a.mode == Mode::Mut) {
-                    self.write_back(args, &vals, None)?;
+                    self.write_back(args, &vals, &places)?;
                 }
                 r
             }
             Callee::Service(sid, m) => {
-                let vals = self.eval_args(args)?;
+                let (vals, places) = self.eval_args(args)?;
                 let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
                 let backup = if has_mut { Some(vals.clone()) } else { None };
                 match self.call_service(*sid, *m, vals, line) {
                     Ok((v, finals)) => {
                         if has_mut {
                             if finals.len() < args.len() {
-                                self.restore_mut_args(args, backup.unwrap());
+                                let _ = self.write_back(args, &backup.unwrap(), &places);
                             } else {
-                                self.write_back(args, &finals, None)?;
+                                self.write_back(args, &finals, &places)?;
                             }
                         }
                         Ok(v)
                     }
                     Err(e) => {
                         if let Some(b) = backup {
-                            self.restore_mut_args(args, b);
+                            let _ = self.write_back(args, &b, &places);
                         }
                         Err(e)
                     }
@@ -686,24 +1115,18 @@ impl Interp {
             }
             Callee::Value(f) => {
                 let fv = self.eval(f)?;
-                let vals = self.eval_args(args)?;
-                match &fv {
-                    Value::Closure(c) => {
-                        let c = c.clone();
-                        let (v, finals) = self.call_closure(&c, vals)?;
-                        if args.iter().any(|a| a.mode == Mode::Mut) {
-                            self.write_back(args, &finals, None)?;
-                        }
-                        Ok(v)
-                    }
-                    Value::Native(_) | Value::Unit | _ => {
-                        if let Some(fid) = fn_ref_id(&fv) {
-                            let (v, _) = self.call_fn(fid, vals)?;
-                            return Ok(v);
-                        }
-                        trap(format!("line {}: calling non-function {}", line, self.debug_value(&fv)))
-                    }
+                if let Some(fid) = fn_ref_id(&fv) {
+                    return self.eval_call(&Callee::Fn(fid), args, line);
                 }
+                let (vals, places) = self.eval_args(args)?;
+                let Value::Closure(c) = &fv else {
+                    return trap(format!("line {}: calling non-function {}", line, self.debug_value(&fv)));
+                };
+                let (result, finals) = self.eval_closure(c, vals)?;
+                if args.iter().any(|a| a.mode == Mode::Mut) {
+                    self.write_back(args, &finals, &places)?;
+                }
+                result
             }
             Callee::Variant(en, var) => {
                 let mut vals = Vec::new();
@@ -757,7 +1180,7 @@ impl Interp {
 
     fn eval_method(&mut self, recv: &Place, m: Sym, args: &[Arg], line: u32) -> R<Value> {
         // Evaluate args first (they may read the receiver), then take the receiver.
-        let mut vals = self.eval_args(args)?;
+        let (mut vals, places) = self.eval_args(args)?;
         let has_mut = args.iter().any(|a| a.mode == Mode::Mut);
         // a receiver that is not a place is evaluated exactly once
         let mut tmp: Option<Value> = if temp_rooted(recv) { Some(self.peek_place(recv)?) } else { None };
@@ -772,7 +1195,7 @@ impl Interp {
         if let (Some(mut rv), MethodTarget::Builtin) = (shared.clone(), target) {
             let r = crate::methods::call_method(self, &mut rv, m, &mut vals, line);
             if has_mut {
-                self.write_back(args, &vals, None)?;
+                self.write_back(args, &vals, &places)?;
             }
             return r;
         }
@@ -782,7 +1205,7 @@ impl Interp {
             all.extend(vals);
             let r = crate::stdlib::call_native(self, nid, &mut all, &[]);
             if has_mut {
-                self.write_back(args, &all[1..], None)?;
+                self.write_back(args, &all[1..], &places)?;
             }
             return r;
         }
@@ -811,10 +1234,10 @@ impl Interp {
                         if has_mut {
                             if finals.is_empty() {
                                 if let Some(b) = backup {
-                                    self.restore_mut_args(args, b);
+                                    let _ = self.write_back(args, &b, &places);
                                 }
                             } else {
-                                self.write_back(args, &finals[1..], None)?;
+                                self.write_back(args, &finals[1..], &places)?;
                             }
                         }
                         Ok(v)
@@ -827,10 +1250,10 @@ impl Interp {
                             }
                         }
                         if let Some(b) = backup {
-                            self.restore_mut_args(args, b);
+                            let _ = self.write_back(args, &b, &places);
                         } else if has_mut {
                             if let Some(f) = &finals {
-                                let _ = self.write_back(args, &f[1..], None);
+                                let _ = self.write_back(args, &f[1..], &places);
                             }
                         }
                         Err(add_line(e, &self.prog.fns[fid as usize].name, line))
@@ -852,7 +1275,7 @@ impl Interp {
                     self.put_place(recv, rv)?;
                 }
                 if has_mut {
-                    self.write_back(args, &all[1..], None)?;
+                    self.write_back(args, &all[1..], &places)?;
                 }
                 r
             }
@@ -871,7 +1294,7 @@ impl Interp {
                     self.put_place(recv, rv)?;
                 }
                 if has_mut {
-                    self.write_back(args, &vals, None)?;
+                    self.write_back(args, &vals, &places)?;
                 }
                 r
             }
@@ -902,6 +1325,12 @@ impl Interp {
         }
     }
 
+    fn eval_bounds(&mut self, lo: Option<&Node>, hi: Option<&Node>, inclusive: bool) -> R<Bounds> {
+        let lo = lo.map(|n| self.eval(n)).transpose()?;
+        let hi = hi.map(|n| self.eval(n)).transpose()?;
+        Ok(Bounds::Literal { lo, hi, inclusive })
+    }
+
     fn slice_bounds(&mut self, start: &Node, end: &Option<Box<Node>>, len: usize) -> R<(usize, usize)> {
         let a = self.eval(start)?.as_int().unwrap_or(0).max(0) as usize;
         let b = match end {
@@ -916,15 +1345,14 @@ impl Interp {
 
     fn slice_of(&mut self, base: &Place, start: &Node, end: &Option<Box<Node>>) -> R<Value> {
         let whole = self.peek_place(base)?;
-        match &whole {
-            Value::Bytes(b) | Value::Str(b) => {
-                let (x, y) = self.slice_bounds(start, end, b.len())?;
-                Ok(Value::bytes(b[x..y].to_vec()))
-            }
-            Value::List(l) => {
-                let (x, y) = self.slice_bounds(start, end, l.len())?;
-                Ok(Value::list(l[x..y].to_vec()))
-            }
+        let (x, y) = self.slice_bounds(start, end, self.slice_len(&whole)?)?;
+        Ok(slice_value(&whole, x..y, SliceKind::View))
+    }
+
+    fn slice_len(&self, whole: &Value) -> R<usize> {
+        match whole {
+            Value::Bytes(b) | Value::Str(b) | Value::CStr(b) => Ok(b.len()),
+            Value::List(l) => Ok(l.len()),
             other => trap(format!("cannot take a mutable slice of {}", self.debug_value(other))),
         }
     }
@@ -945,30 +1373,7 @@ impl Interp {
         }
         if let Place::Slice(base, start, _) = p {
             let at = self.eval(start)?.as_int().unwrap_or(0).max(0) as usize;
-            return self.modify_place(base, |whole| match (&mut *whole, &val) {
-                (Value::Bytes(_) | Value::Str(_), Value::Bytes(b) | Value::Str(b)) => crate::methods::write_at(whole, at, b),
-                (Value::List(l), Value::List(n)) => {
-                    let l = Rc::make_mut(l);
-                    if at + n.len() > l.len() {
-                        return trap("slice write-back out of range");
-                    }
-                    for (k, x) in n.iter().enumerate() {
-                        l[at + k] = x.clone();
-                    }
-                    Ok(())
-                }
-                (Value::List(l), Value::Bytes(n)) => {
-                    let l = Rc::make_mut(l);
-                    if at + n.len() > l.len() {
-                        return trap("slice write-back out of range");
-                    }
-                    for (k, x) in n.iter().enumerate() {
-                        l[at + k] = Value::u8(*x);
-                    }
-                    Ok(())
-                }
-                _ => Ok(()),
-            });
+            return self.modify_place(base, |whole| write_slice(whole, at, &val));
         }
         let mut val = Some(val);
         let r = self.modify_place(p, |v| {
@@ -1182,6 +1587,111 @@ fn add_line(e: Ctrl, _fname: &str, _line: u32) -> Ctrl {
     e
 }
 
+enum ArgStep {
+    Field(Sym, Cell<(u32, u32)>),
+    Index(Value),
+    Range(Bounds),
+}
+
+enum Bounds {
+    Literal { lo: Option<Value>, hi: Option<Value>, inclusive: bool },
+    Computed(Rc<(i128, i128, IntTy)>),
+}
+
+impl Bounds {
+    fn key(self) -> R<Value> {
+        match self {
+            Self::Literal { lo, hi, inclusive } => make_range(lo, hi, inclusive),
+            Self::Computed(r) => Ok(Value::Range(r)),
+        }
+    }
+
+    fn check(&self, len: usize, view: bool) -> R<std::ops::Range<usize>> {
+        let index = |v: &Value| {
+            let n = v.as_int().unwrap_or(0);
+            if view { n.max(0) } else { n }
+        };
+        match self {
+            Self::Computed(r) => computed_window(r, len),
+            Self::Literal { lo, hi, inclusive } => {
+                let start = lo.as_ref().map(index).unwrap_or(0);
+                let end = hi.as_ref().map(index).unwrap_or(len as i128) + *inclusive as i128;
+                checked_window(start, end, len)
+            }
+        }
+    }
+}
+
+fn extend_place(base: Place, elem: PathElem) -> Place {
+    if let Place::Path(root, mut path) = base {
+        path.push(elem);
+        Place::Path(root, path)
+    } else {
+        Place::Path(Box::new(base), vec![elem])
+    }
+}
+
+fn computed_window(r: &(i128, i128, IntTy), len: usize) -> R<std::ops::Range<usize>> {
+    let end = if r.1 == i64::MAX as i128 { len as i128 } else { r.1 };
+    checked_window(r.0, end, len)
+}
+
+fn checked_window(start: i128, end: i128, len: usize) -> R<std::ops::Range<usize>> {
+    if start < 0 || end > len as i128 || start > end {
+        return trap(format!("slice index {}..{} out of range for length {}", start, end, len));
+    }
+    Ok(start as usize..end as usize)
+}
+
+struct ArgPlace {
+    index: usize,
+    base: Place,
+    window: Option<std::ops::Range<usize>>,
+}
+
+enum SliceKind {
+    Range,
+    View,
+}
+
+fn slice_value(whole: &Value, window: std::ops::Range<usize>, kind: SliceKind) -> Value {
+    match whole {
+        Value::Str(b) if matches!(kind, SliceKind::Range) => Value::bytes_str(b[window].to_vec()),
+        Value::Bytes(b) | Value::Str(b) | Value::CStr(b) => Value::bytes(b[window].to_vec()),
+        Value::List(l) => Value::list(l[window].to_vec()),
+        _ => unreachable!(),
+    }
+}
+
+fn write_slice(whole: &mut Value, at: usize, val: &Value) -> R<()> {
+    match (&mut *whole, val) {
+        (Value::Bytes(_) | Value::Str(_) | Value::CStr(_), Value::Bytes(b) | Value::Str(b) | Value::CStr(b)) => {
+            crate::methods::write_at(whole, at, b)
+        }
+        (Value::List(l), Value::List(n)) => {
+            let l = Rc::make_mut(l);
+            if at + n.len() > l.len() {
+                return trap("slice write-back out of range");
+            }
+            for (k, x) in n.iter().enumerate() {
+                l[at + k] = x.clone();
+            }
+            Ok(())
+        }
+        (Value::List(l), Value::Bytes(n)) => {
+            let l = Rc::make_mut(l);
+            if at + n.len() > l.len() {
+                return trap("slice write-back out of range");
+            }
+            for (k, x) in n.iter().enumerate() {
+                l[at + k] = Value::u8(*x);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 enum RootRef {
     Local(u32),
     Layer(u32),
@@ -1210,6 +1720,10 @@ pub fn field_index(prog: &Program, v: &Value, f: Sym) -> Option<usize> {
     }
 }
 
+fn items_alias(v: &Value, field: Sym) -> bool {
+    sym_str(field) == "items" && matches!(v, Value::List(_) | Value::Bytes(_) | Value::Str(_) | Value::CStr(_) | Value::Unit)
+}
+
 fn navigate<'a>(prog: &Program, mut v: &'a mut Value, keys: &[PathKey], _elems: &[PathElem]) -> R<&'a mut Value> {
     for k in keys {
         v = match k {
@@ -1221,7 +1735,7 @@ fn navigate<'a>(prog: &Program, mut v: &'a mut Value, keys: &[PathKey], _elems: 
                             sym_str(*f).parse::<usize>().unwrap_or(usize::MAX)
                         } else if matches!(v, Value::Struct(_) | Value::Enum(_)) {
                             return trap(format!("no field {} on {}", sym_str(*f), describe(prog, v)));
-                        } else if sym_str(*f) == "items" && matches!(v, Value::List(_) | Value::Bytes(_) | Value::Unit) {
+                        } else if items_alias(v, *f) {
                             // `buf.items` is the buffer itself
                             continue;
                         } else {
@@ -1280,7 +1794,7 @@ fn navigate_ref<'a>(prog: &Program, mut v: &'a Value, keys: &[PathKey]) -> R<&'a
                             sym_str(*f).parse::<usize>().unwrap_or(usize::MAX)
                         } else if matches!(v, Value::Struct(_) | Value::Enum(_)) {
                             return trap(format!("no field {} on {}", sym_str(*f), describe(prog, v)));
-                        } else if sym_str(*f) == "items" && matches!(v, Value::List(_) | Value::Bytes(_) | Value::Unit) {
+                        } else if items_alias(v, *f) {
                             continue;
                         } else {
                             return trap("PSEUDO_FIELD");
@@ -1729,6 +2243,7 @@ impl Interp {
                 layer: self.cur_layer.clone(),
                 handlers: self.handlers.clone(),
                 fn_id: self.cur as u32,
+                params: self.closure_params.capture(self.cur, &def.outer),
             }))),
             Node::Interp(segs) => {
                 let mut out = Vec::new();
@@ -1941,27 +2456,13 @@ impl Interp {
                 Value::Str(s) | Value::Bytes(s) | Value::CStr(s) => s.len(),
                 Value::List(l) => l.len(),
                 _ => return trap(format!("cannot slice {}", bv.kind_name())),
-            } as i128;
-            let l = match lo {
-                Some(x) => self.eval(x)?.as_int().unwrap_or(0),
-                None => 0,
             };
-            let mut h = match hi {
-                Some(x) => self.eval(x)?.as_int().unwrap_or(0),
-                None => len,
-            };
-            if *incl {
-                h += 1;
-            }
-            if l < 0 || h > len || l > h {
-                return trap(format!("slice index {}..{} out of range for length {}", l, h, len));
-            }
-            let (l, h) = (l as usize, h as usize);
+            let window = self.eval_bounds(lo.as_deref(), hi.as_deref(), *incl)?.check(len, false)?;
             return Ok(match &bv {
-                Value::Str(s) => Value::Str(Rc::new(s[l..h].to_vec())),
-                Value::Bytes(s) => Value::Bytes(Rc::new(s[l..h].to_vec())),
-                Value::CStr(s) => Value::Bytes(Rc::new(s[l..h].to_vec())),
-                Value::List(v) => Value::List(Rc::new(v[l..h].to_vec())),
+                Value::Str(s) => Value::Str(Rc::new(s[window].to_vec())),
+                Value::Bytes(s) => Value::Bytes(Rc::new(s[window].to_vec())),
+                Value::CStr(s) => Value::Bytes(Rc::new(s[window].to_vec())),
+                Value::List(v) => Value::List(Rc::new(v[window].to_vec())),
                 _ => unreachable!(),
             });
         }
@@ -2221,7 +2722,7 @@ impl Interp {
                 }
                 self.cur_layer = saved_l;
                 self.cur = saved;
-                let vars = self.frames.pop().unwrap();
+                let vars = self.pop_frame();
                 *inst.vars.borrow_mut() = vars;
                 res?;
                 for s in imps {
@@ -2268,7 +2769,7 @@ impl Interp {
                 let _ = self.eval(node);
                 self.cur_layer = saved_l;
                 self.cur = saved_c;
-                self.frames.pop();
+                self.pop_frame();
             }
             let _ = li;
         }
@@ -2325,7 +2826,7 @@ impl Interp {
             let apply = |v: &mut Value| -> R<()> {
                 let target = navigate(&prog, v, init, elems)?;
                 match target {
-                    Value::Bytes(b) | Value::Str(b) => {
+                    Value::Bytes(b) | Value::Str(b) | Value::CStr(b) => {
                         let b = Rc::make_mut(b);
                         if ix < 0 || ix as usize >= b.len() {
                             return trap(format!("index out of bounds: the len is {} but the index is {}", b.len(), ix));
@@ -2935,23 +3436,12 @@ fn index_ref<'a>(bv: &'a Value, iv: &Value) -> Option<&'a Value> {
 
 pub fn index_value(bv: &Value, iv: &Value) -> R<Value> {
     if let Value::Range(r) = iv {
-        let (l, h) = (r.0, r.1);
         let len = match bv {
             Value::Str(s) | Value::Bytes(s) | Value::CStr(s) => s.len(),
             Value::List(l) => l.len(),
             _ => return trap(format!("cannot slice {}", bv.kind_name())),
-        } as i128;
-        let h = if h == i64::MAX as i128 { len } else { h };
-        if l < 0 || h > len || l > h {
-            return trap(format!("slice index {}..{} out of range for length {}", l, h, len));
-        }
-        let (l, h) = (l as usize, h as usize);
-        return Ok(match bv {
-            Value::Str(s) => Value::Str(Rc::new(s[l..h].to_vec())),
-            Value::Bytes(s) | Value::CStr(s) => Value::Bytes(Rc::new(s[l..h].to_vec())),
-            Value::List(v) => Value::List(Rc::new(v[l..h].to_vec())),
-            _ => unreachable!(),
-        });
+        };
+        return Ok(slice_value(bv, computed_window(r, len)?, SliceKind::Range));
     }
     match bv {
         Value::Map(m) => match m.get(iv) {
@@ -3222,5 +3712,901 @@ fn temp_rooted(p: &Place) -> bool {
         Place::Temp(_) => true,
         Place::Path(root, _) | Place::Slice(root, ..) => temp_rooted(root),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> Result<(), String> {
+        let mut prog = Program::new();
+        let src = format!("namespace slices\n{src}");
+        prog.load_source("main.blood", src.as_bytes(), "slices");
+        prog.finish();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        let fid = prog.fn_by_name("slices.main").unwrap();
+        match Interp::new(Rc::new(prog)).call_fn(fid, vec![]) {
+            Ok(_) => Ok(()),
+            Err(Ctrl::Trap(m)) => Err(m),
+            Err(_) => panic!("unexpected control flow"),
+        }
+    }
+
+    #[test]
+    fn mutable_range_writes_back_only_the_selected_elements() {
+        run("
+            fn set(mut a: [i32]) {
+                assert a.len == 2
+                a[0] = 50
+                a[1] = 60
+            }
+            fn main() {
+                let a: [i32; 4] = [7; 4]
+                set(mut a[1..3])
+                assert a == [7, 50, 60, 7]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_byte_ranges_allow_open_and_inclusive_bounds() {
+        run("
+            fn set(mut a: [u8], n: u64) {
+                assert a.len == n
+                if n > 0 { a[0] = 42u8 }
+            }
+            fn main() {
+                let a: [u8; 4] = [0u8; 4]
+                set(mut a[..=0], 1)
+                set(mut a[2..], 2)
+                assert a[0] == 42 && a[1] == 0 && a[2] == 42 && a[3] == 0
+                set(mut a[..], 4)
+                set(mut a[4..], 0)
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_evaluates_indices_once() {
+        run("
+            fn next(mut i: i32) -> i32 {
+                i += 1
+                i
+            }
+            fn set(mut a: [i32]) { a[0] = 50 }
+            fn main() {
+                let rows = [[0; 4]; 2]
+                let i: i32 = 0
+                set(mut rows[next(mut i)][next(mut i)..next(mut i)])
+                assert i == 3
+                assert rows[1][2] == 50
+                assert rows[0][2] == 0
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn discarded_foreign_parameters_release_their_snapshots() {
+        let mut params = ClosureParams::default();
+        let mut frame = [Value::Unit];
+        let first = Rc::new(vec![42u8; 1024]);
+        for i in 0..128 {
+            let data = if i == 0 { first.clone() } else { Rc::new(vec![]) };
+            let scope = [ParamBinding::new(0, Value::Bytes(data), &Rc::new(()))];
+            params.exchange(0, &mut frame, &scope);
+            params.exchange(0, &mut frame, &scope);
+        }
+        assert_eq!(Rc::strong_count(&first), 1);
+    }
+
+    #[test]
+    fn c_string_bytes_are_writable_through_an_items_alias() {
+        run(r#"
+            fn inspect(mut b: u8) { assert b == 97 }
+            fn set(mut b: u8) { b = 90u8 }
+            fn main() {
+                let text = c"abcd"
+                inspect(mut text.items[0])
+                let original = text
+                set(mut text.items[1])
+                assert text == c"aZcd" && original == c"abcd"
+                let names = [c"abc", c"def"]
+                set(mut names[1][2])
+                assert names[1] == c"deZ"
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn evaluated_ranges_are_relative_to_the_original_buffer() {
+        run(r#"
+            fn upper(mut part: str) { part = part.to_uppercase() }
+            fn inc(mut byte: u8) { byte += 1 }
+            fn main() {
+                let text = "abcd"
+                let r = 1..3
+                let tail = 1..
+                upper(mut text[r][0..1])
+                assert text == "aBcd"
+                upper(mut text[r][tail])
+                assert text == "aBCd"
+                inc(mut text[1..3][0])
+                assert text == "aCCd"
+                let rows = [[1u8,2u8,3u8], [4u8,5u8,6u8]]
+                inc(mut rows[1][r].items[0])
+                assert rows[1][1] == 6
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_computed_range_key_can_precede_a_computed_window() {
+        run("
+            fn inc(mut value: i32) { value += 1 }
+            fn set(mut part: [i32]) { part[0] = 9 }
+            fn main() {
+                let m = Map.new()
+                let key = 1i32..=2i32
+                m.insert(key, [2,3,4,5])
+                let span = 1..3
+                set(mut m[key][span])
+                inc(mut m[key][span][1])
+                let result = m.get(key) ?? [0,0,0,0]
+                assert result == [2,9,5,5]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn range_valued_index_expressions_evaluate_once_in_order() {
+        run("
+            fn get(mut n: i32) { n += 1; n..3 }
+            fn set(mut part: [i32]) { part[0] = 9 }
+            fn main() {
+                let n = 0i32
+                let a = [0,1,2,3]
+                set(mut a[get(mut n)][0..1])
+                assert a == [0,9,2,3]
+                assert n == 1
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn an_index_after_a_range_cannot_escape_the_window() {
+        let r = run("
+            fn inc(mut n: i32) { n += 1 }
+            fn main() {
+                let a = [1,2,3]
+                let r = 0..1
+                inc(mut a[r][1])
+            }");
+        assert!(matches!(r, Err(m) if m.contains("index out of bounds")));
+    }
+
+    #[test]
+    fn discarded_self_referential_callbacks_release_their_captured_data() {
+        let mut prog = Program::new();
+        let source = b"namespace captures
+            fn make() -> || -> u8 {
+                let factory = |cb: || -> u8, data: [u8]| {
+                    cb = || { assert data.len == 4; cb() }
+                    cb
+                }
+                factory(|| 9u8, [2u8, 3u8, 4u8, 5u8])
+            }";
+        prog.load_source("main.blood", source, "captures");
+        prog.finish();
+        let fid = prog.fn_by_name("captures.make").unwrap();
+        let mut it = Interp::new(Rc::new(prog));
+        let Ok((Value::Closure(cb), _)) = it.call_fn(fid, vec![]) else { panic!("expected callback") };
+        let weak = Rc::downgrade(&cb);
+        let bindings: Vec<_> = cb.params.iter().map(Rc::downgrade).collect();
+        assert_eq!(bindings.len(), 2);
+        drop(cb);
+        drop(it);
+        assert!(weak.upgrade().is_none());
+        assert!(bindings.iter().all(|binding| binding.upgrade().is_none()));
+    }
+
+    fn mutual_factory() -> (Interp, u32) {
+        let mut prog = Program::new();
+        let source = b"namespace captures
+            fn make(data: [u8]) -> || -> u8 {
+                let install = |a: |u8| -> u8, b: |u8| -> u8, buffer: [u8]| {
+                    a = |n: u8| {
+                        if n == 0 { return buffer[0] }
+                        b(n - 1)
+                    };
+                    b = |n: u8| {
+                        if n == 0 { return buffer[1] }
+                        a(n - 1)
+                    };
+                    assert a(3) == 42
+                    assert b(3) == 23
+                    return || a(2)
+                }
+                install(|n: u8| n, |n: u8| n, data)
+            }";
+        prog.load_source("main.blood", source, "captures");
+        prog.finish();
+        let fid = prog.fn_by_name("captures.make").unwrap();
+        (Interp::new(Rc::new(prog)), fid)
+    }
+
+    #[test]
+    fn discarded_joined_pairs_do_not_pin_their_private_snapshots() {
+        let (source, fid) = mutual_factory();
+        let mut receiver = source.fork_child();
+        let slots = receiver.compiled(fid).ok().unwrap().nslots;
+        receiver.frames.push(vec![Value::Unit; slots as usize]);
+        let first = Rc::new(vec![23, 42]);
+        let mut keep = None;
+        for i in 0..128 {
+            let data = if i == 0 { first.clone() } else { Rc::new(vec![23, 42]) };
+            let mut child = source.fork_child();
+            let Ok((Value::Closure(cb), _)) = child.call_fn(fid, vec![Value::Bytes(data)]) else { panic!("expected callback") };
+            drop(child);
+            assert_eq!(receiver.call_closure(&cb, vec![]).ok().unwrap().0.as_int(), Some(23));
+            assert_eq!(receiver.fork_child().call_closure(&cb, vec![]).ok().unwrap().0.as_int(), Some(23));
+            if i == 1 {
+                keep = Some(cb);
+            }
+        }
+        assert_eq!(Rc::strong_count(&first), 1);
+        assert_eq!(receiver.call_closure(&keep.unwrap(), vec![]).ok().unwrap().0.as_int(), Some(23));
+    }
+
+    #[test]
+    fn discarded_mutual_callbacks_release_their_captured_data() {
+        let (mut it, fid) = mutual_factory();
+        let data = Rc::new(vec![23, 42]);
+        let Ok((Value::Closure(cb), _)) = it.call_fn(fid, vec![Value::Bytes(data.clone())]) else { panic!("expected callback") };
+        assert!(Rc::strong_count(&data) > 1);
+        drop(cb);
+        assert_eq!(Rc::strong_count(&data), 1);
+    }
+
+    #[test]
+    fn either_member_can_keep_mutual_callbacks_alive_across_calls_and_forks() {
+        run("
+            fn main() {
+                let install = |a: |i32| -> i32, b: |i32| -> i32, n: i32| {
+                    a = |x: i32| {
+                        if x == 0 { return n }
+                        b(x - 1) + 1
+                    };
+                    b = |x: i32| {
+                        if x == 0 { return n + 100 }
+                        a(x - 1) + 1
+                    };
+                    if n == 7 { return |x: i32| a(x) }
+                    return |x: i32| b(x)
+                }
+                let first = install(|n: i32| n, |n: i32| n, 7)
+                let second = install(|n: i32| n, |n: i32| n, 9)
+                let child = fork { first(3) + second(3) }
+                assert first(4) == 11
+                assert second(4) == 113
+                assert (child.join_ok() ?? 0) == 122
+                assert first(3) == 110
+                assert second(3) == 12
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn nested_callback_replacement_preserves_the_forked_pair() {
+        run("
+            fn main() {
+                let change = |n: i32| {}
+                let make = |a: |i32| -> i32| {
+                    change = |seed: i32| {
+                        let inner = |b: |i32| -> i32| {
+                            a = |x: i32| {
+                                if x == 0 { return 7 }
+                                b(x - 1)
+                            };
+                            b = |x: i32| {
+                                if x == 0 { return seed }
+                                a(x - 1)
+                            };
+                        }
+                        inner(|n: i32| n)
+                    }
+                    return |n: i32| a(n)
+                }
+                let call = make(|n: i32| n)
+                change(23)
+                assert call(3) == 23
+                let child = fork { call(3) }
+                change(42)
+                assert call(3) == 42
+                assert (child.join_ok() ?? 0) == 23
+                assert call(2) == 7
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn sibling_can_reenter_a_recursive_callback_after_the_factory_returns() {
+        run("
+            fn main() {
+                let install = |before: i32, cb: |i32| -> i32, after: i32| {
+                    cb = |n: i32| {
+                        if n == 0 { return before + after }
+                        cb(n - 1) + 1
+                    };
+                    || cb(3)
+                }
+                let call = install(10, |n: i32| n, 5)
+                assert call() == 18
+                let child = fork { call() }
+                assert (child.join_ok() ?? 0) == 18
+                assert call() == 18
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_keys_address_map_entries() {
+        run("
+            fn inc(mut n: i32) { n += 1 }
+            fn next(mut n: i32) -> i32 { n += 1; n }
+            fn main() {
+                let m = Map.new()
+                m.insert(1i32..3i32, 10)
+                m.insert(2.., 20)
+                let n = 0
+                inc(mut m[next(mut n)..=2])
+                inc(mut m[2..])
+                assert n == 1
+                assert (m.get(1i32..3i32) ?? 0) == 11
+                assert (m.get(2..) ?? 0) == 21
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_slice_can_follow_a_range_key() {
+        run("
+            fn set(mut part: [i32]) { part[0] = 9 }
+            fn main() {
+                let m = Map.new()
+                m.insert(1..3, [0,1,2])
+                set(mut m[1..3][1..2])
+                set(mut m[1..3].slice_mut(2, 3))
+                let result = m.get(1..3) ?? [0,0,0]
+                assert result == [0,9,9]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn nested_range_keys_remain_distinct_from_windows() {
+        run("
+            fn inc(mut n: i32) { n += 1 }
+            fn main() {
+                let inner = Map.new()
+                inner.insert(3..7, 9)
+                let outer = Map.new()
+                outer.insert(1..3, inner)
+                inc(mut outer[1..3][3..7])
+                let changed = outer.get(1..3) ?? Map.new()
+                assert (changed.get(3..7) ?? 0) == 10
+                assert (inner.get(3..7) ?? 0) == 9
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_c_string_ranges_expose_and_replace_bytes() {
+        run(r#"
+            fn set(mut part: [u8]) {
+                assert part.len() == 2
+                part[0] = 90u8
+            }
+            fn main() {
+                let text = c"abcd"
+                set(mut text[1..3])
+                assert text == c"aZcd"
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_brackets_preserve_text_through_nested_ranges() {
+        run(r#"
+            fn upper(mut part: str) {
+                part = part.to_uppercase()
+            }
+            fn main() {
+                let text = "abcde"
+                upper(mut text[1..3])
+                assert text == "aBCde"
+                upper(mut text[2..][1..=1])
+                assert text == "aBCDe"
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_ranges_follow_text_items_aliases() {
+        run(r#"
+            fn inspect(mut part: str) { assert part == "bc" }
+            fn upper(mut part: str) { part = part.to_uppercase() }
+            fn set(mut part: [u8]) { part[0] = 90u8 }
+            fn main() {
+                let text = "abcd"
+                inspect(mut text.items[1..3])
+                assert text == "abcd"
+                upper(mut text.items[1..3])
+                assert text == "aBCd"
+                let names = [c"abcd", c"efgh"]
+                set(mut names[1].items[1..3])
+                assert names[1] == c"eZgh"
+                assert names[0] == c"abcd"
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn items_on_a_struct_remains_a_field() {
+        run(r#"
+            struct Label { items: str, other: str }
+            fn upper(mut part: str) { part = part.to_uppercase() }
+            fn main() {
+                let label = Label { items: "abcd", other: "efgh" }
+                upper(mut label.items[1..3])
+                assert label.items == "aBCd"
+                assert label.other == "efgh"
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_views_of_text_still_expose_bytes() {
+        run(r#"
+            fn set(mut part: [u8]) {
+                part[0] = 90u8
+            }
+            fn main() {
+                let text = "abcd"
+                set(mut text.slice_mut(1, 3))
+                assert text == "aZcd"
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_sees_changes_from_its_upper_bound() {
+        run("
+            fn modify(mut a: [i32]) -> u64 {
+                a[1] = 9
+                3
+            }
+            fn set(mut a: [i32]) { a[0] = 50 }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                set(mut a[0..modify(mut a)])
+                assert a == [50, 9, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_reads_an_earlier_mutable_argument() {
+        run("
+            fn set(mut pos: u64, mut a: [i32]) {
+                a[0] = 50
+                pos += 1
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 1u64
+                set(mut i, mut a[i..3])
+                assert i == 2
+                assert a == [0, 50, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_temporaries_run_once_before_slicing_the_next_argument() {
+        run("
+            fn prepare(mut a: [i32]) -> [i32; 1] {
+                a[1] += 9
+                [42]
+            }
+            fn set(mut scratch: [i32], mut target: [i32]) {
+                target[0] = scratch[0] + 8
+            }
+            fn main() {
+                let a: [i32; 3] = [0; 3]
+                set(mut prepare(mut a), mut a.slice_mut(0, 3))
+                assert a == [50, 9, 0]
+                set(mut prepare(mut a), mut a[0..3])
+                assert a == [50, 18, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_evaluates_bounds_in_argument_order() {
+        run("
+            fn next(mut i: u64) -> u64 {
+                i += 1
+                i
+            }
+            fn set(mut a: [i32], n: u64) {
+                assert n == 2
+                a[0] = 50
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 0u64
+                set(mut a[next(mut i)..3], next(mut i))
+                assert i == 2
+                assert a == [0, 50, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn reentrant_calls_keep_their_own_mutable_ranges() {
+        run("
+            fn fill_then(mut a: [i32], again: ||, v: i32) {
+                a[0] = v
+                again()
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 0u64
+                let visit = || {}
+                visit = || {
+                    if i < 2 {
+                        i += 1
+                        fill_then(mut a[i..i+1], visit, i.to_i32())
+                    }
+                }
+                visit()
+                assert a == [0, 1, 2, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn nested_mutable_ranges_are_relative_to_the_previous_window() {
+        run("
+            fn set(mut a: [i32]) { a[0] = 50 }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                set(mut a[1..4][1..2])
+                assert a == [0, 0, 50, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn failing_range_bound_leaves_earlier_arguments_in_place() {
+        run("
+            fn stop() -> u64 fails { i32 } { fail 1 }
+            fn set(mut i: u64, mut a: [i32]) { i = 0 }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 1u64
+                try { set(mut i, mut a[..stop()?]) } catch { _ => {} }
+                assert i == 1
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn failing_callee_writes_back_to_the_original_ranges() {
+        run("
+            fn set(mut a: [i32], mut i: u64, mut b: [i32]) fails { i32 } {
+                a[0] = 50
+                b[0] = 60
+                i += 1
+                fail 1
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let i = 1u64
+                try { set(mut a[..1], mut i, mut a[i..3])? } catch { _ => {} }
+                assert a == [50, 60, 0, 0]
+                assert i == 2
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn function_references_write_back_mutable_ranges() {
+        run("
+            fn set(mut a: [i32]) { a[0] = 50 }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let f = set
+                f(mut a[1..3])
+                assert a == [0, 50, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn failing_closures_write_back_mutable_ranges() {
+        run("
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let f = |mut b: [i32]| {
+                    b[0] = 50
+                    fail 1
+                }
+                try { f(mut a[1..3])? } catch { _ => {} }
+                assert a == [0, 50, 0, 0]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_range_cannot_overwrite_the_next_element_by_growing() {
+        for ty in ["i32", "u8"] {
+            let src = format!(
+                "
+                fn grow(mut part: [{ty}]) {{ part.push(88{ty}) }}
+                fn main() {{
+                    let data: [{ty}; 4] = [7{ty}; 4]
+                    grow(mut data[1..3])
+                }}"
+            );
+            assert!(matches!(run(&src), Err(m) if m.contains("slice write-back out of range")), "{ty}");
+        }
+    }
+
+    #[test]
+    fn mutable_range_rejects_invalid_bounds() {
+        for range in ["[-1..1]", "[2..1]", "[0..=2]", "[0..1][0..2]"] {
+            let src = format!(
+                "
+                fn take(mut a: [i32]) {{}}
+                fn main() {{
+                    let a: [i32; 2] = [0; 2]
+                    take(mut a{range})
+                }}"
+            );
+            assert!(matches!(run(&src), Err(m) if m.contains("out of range")), "{range}");
+        }
+    }
+
+    #[test]
+    fn mut_method_views_keep_their_start_through_indirect_calls() {
+        run("
+            fn noop(mut a: [i32]) {}
+            fn next(mut i: u64) -> u64 { i += 1; i }
+            fn main() {
+                let a: [i32; 4] = [1,2,3,4]
+                let i = 0u64
+                let f = noop
+                f(mut a.slice_mut(next(mut i), 2))
+                assert i == 1
+                assert a == [1,2,3,4]
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_indices_and_bounds_follow_source_order() {
+        run("
+            fn next(mut i: u64) -> u64 { i += 1; i }
+            fn both(mut x: i32, mut a: [i32]) {
+                x = 30
+                a[0] = 50
+            }
+            fn main() {
+                let a: [i32; 4] = [0; 4]
+                let b: [i32; 4] = [0; 4]
+                let i = 0u64
+                both(mut b[next(mut i)], mut a[next(mut i)..3])
+                assert i == 2
+                assert b[1] == 30
+                assert a[2] == 50
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn captured_closure_parameter_survives_recursive_returns() {
+        run("
+            fn main() {
+                let saved = || 99
+                let visit = |n: i32| {}
+                visit = |n: i32| {
+                    if n == 0 { saved = || n }
+                    else {
+                        visit(n - 1)
+                        assert saved() == 0
+                        assert n > 0
+                    }
+                }
+                visit(2)
+                assert saved() == 0
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn captured_parameters_are_shared_only_with_sibling_closures() {
+        run("
+            fn main() {
+                let earlier = || 99
+                let update = || {}
+                let later = || 99
+                let install = |n: i32| {
+                    if n == 1 {
+                        earlier = || n
+                        update = || { n += 5 }
+                        n += 1
+                        assert earlier() == 2
+                    } else {
+                        later = || n
+                        update()
+                        assert n == 3
+                        assert earlier() == 7
+                    }
+                }
+                install(1)
+                install(3)
+                update()
+                assert earlier() == 12
+                assert later() == 3
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn captured_closure_parameters_follow_the_lexical_parent() {
+        run("
+            fn main() {
+                let read = || 0
+                let install = |x: i32| {
+                    let nested = |y: i32| {
+                        if y < 5 { read = || x * 10 + y }
+                    }
+                    nested(x + 1)
+                }
+                install(2)
+                install(8)
+                assert read() == 23
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn captured_closure_parameters_fork_with_their_owning_frame() {
+        run("
+            fn main() {
+                let read = || 0
+                let bump = || {}
+                let save = |x: i32| {
+                    read = || x
+                    bump = || { x += 2 }
+                    let child = fork {
+                        bump()
+                        read() == 5 && x == 5
+                    }
+                    assert (child.join_ok() ?? false)
+                    assert x == 3
+                }
+                save(3)
+                let child = fork {
+                    bump()
+                    read() == 5
+                }
+                assert (child.join_ok() ?? false)
+                assert read() == 3
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn recursive_closure_mutations_and_captures_use_the_same_parameter() {
+        run("
+            fn main() {
+                let a: [i32; 4] = [0,1,2,0]
+                let save = || 99
+                let bump = || {}
+                let visit = |mut x: [i32]| {}
+                visit = |mut x: [i32]| {
+                    if x[0] == 1 {
+                        bump = || { x[0] += 10 }
+                        visit(mut a[2..3])
+                        assert x[0] == 11
+                        assert save() == 20
+                    } else {
+                        save = || x[0]
+                        bump()
+                        x[0] *= 10
+                    }
+                }
+                visit(mut a[1..2])
+                assert a == [0,11,20,0]
+                assert save() == 20
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn captured_closure_can_cross_a_task_boundary() {
+        run("
+            fn main() {
+                let read = |n: i32| {
+                    let child = fork { || n }
+                    let f = child.join_ok() ?? (|| 99)
+                    assert f() == n
+                }
+                read(7)
+                let make = |n: i32| { || n }
+                let child = fork { make(8) }
+                let f = child.join_ok() ?? (|| 99)
+                assert f() == 8
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn joined_callback_does_not_share_mutations_with_a_second_task() {
+        run("
+            fn main() {
+                let make = |n: i32| { || { n += 1; n } }
+                let first = fork { make(7) }
+                let counter = first.join_ok() ?? (|| 99)
+                let second = fork { counter() }
+                assert (second.join_ok() ?? 99) == 8
+                assert counter() == 8
+                let third = fork { counter() }
+                assert (third.join_ok() ?? 99) == 9
+                assert counter() == 9
+            }")
+        .unwrap();
+    }
+
+    #[test]
+    fn discarded_callback_does_not_retain_its_own_parameter() {
+        let mut prog = Program::new();
+        let source = b"namespace captures
+            fn make() -> || -> u8 {
+                let process = |cb: || -> u8, data: [u8]| {
+                    let run = || cb()
+                    assert run() == 99u8
+                    cb = || data[0]
+                    assert run() == 2u8
+                    cb
+                }
+                process(|| 99u8, [2u8])
+            }";
+        prog.load_source("main.blood", source, "captures");
+        prog.finish();
+        let fid = prog.fn_by_name("captures.make").unwrap();
+        let mut it = Interp::new(Rc::new(prog));
+        let Ok((Value::Closure(cb), _)) = it.call_fn(fid, vec![]) else { panic!("expected callback") };
+        let weak = Rc::downgrade(&cb);
+        drop(cb);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn recursive_closure_parameters_are_local_to_each_call() {
+        run("
+            fn main() {
+                let a: [i32; 4] = [0,1,2,0]
+                let visit = |mut x: [i32]| {}
+                visit = |mut x: [i32]| {
+                    if x[0] == 1 { visit(mut a[2..3]) }
+                }
+                visit(mut a[1..2])
+                assert a == [0,1,2,0]
+            }")
+        .unwrap();
     }
 }

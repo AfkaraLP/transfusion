@@ -45,7 +45,7 @@ pub fn overwrite_prefix(v: &mut Value, b: &[u8]) {
 
 pub fn write_at(v: &mut Value, at: usize, b: &[u8]) -> R<()> {
     match v {
-        Value::Str(s) | Value::Bytes(s) => {
+        Value::Str(s) | Value::Bytes(s) | Value::CStr(s) => {
             let s = Rc::make_mut(s);
             if at + b.len() > s.len() {
                 return trap(format!("store out of bounds: {}+{} > {}", at, b.len(), s.len()));
