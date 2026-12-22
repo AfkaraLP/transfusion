@@ -674,7 +674,11 @@ impl Interp {
                     let part = bound.check(window.len())?;
                     window = window.start + part.start..window.start + part.end;
                 }
-                vals[index] = slice_value(&whole, window.clone());
+                let kind = match args[index].place {
+                    Some(Place::Slice(..)) => SliceKind::View,
+                    _ => SliceKind::Range,
+                };
+                vals[index] = slice_value(&whole, window.clone(), kind);
                 Some(window)
             };
             places.push(ArgPlace { index, base, window });
@@ -1016,7 +1020,7 @@ impl Interp {
     fn slice_of(&mut self, base: &Place, start: &Node, end: &Option<Box<Node>>) -> R<Value> {
         let whole = self.peek_place(base)?;
         let (x, y) = self.slice_bounds(start, end, self.slice_len(&whole)?)?;
-        Ok(slice_value(&whole, x..y))
+        Ok(slice_value(&whole, x..y, SliceKind::View))
     }
 
     fn slice_len(&self, whole: &Value) -> R<usize> {
@@ -1286,9 +1290,15 @@ struct ArgPlace {
     window: Option<std::ops::Range<usize>>,
 }
 
-fn slice_value(whole: &Value, window: std::ops::Range<usize>) -> Value {
+enum SliceKind {
+    Range,
+    View,
+}
+
+fn slice_value(whole: &Value, window: std::ops::Range<usize>, kind: SliceKind) -> Value {
     match whole {
-        Value::Bytes(b) | Value::Str(b) => Value::bytes(b[window].to_vec()),
+        Value::Str(b) if matches!(kind, SliceKind::Range) => Value::bytes_str(b[window].to_vec()),
+        Value::Bytes(b) | Value::Str(b) | Value::CStr(b) => Value::bytes(b[window].to_vec()),
         Value::List(l) => Value::list(l[window].to_vec()),
         _ => unreachable!(),
     }
@@ -3070,13 +3080,7 @@ pub fn index_value(bv: &Value, iv: &Value) -> R<Value> {
         if l < 0 || h > len || l > h {
             return trap(format!("slice index {}..{} out of range for length {}", l, h, len));
         }
-        let (l, h) = (l as usize, h as usize);
-        return Ok(match bv {
-            Value::Str(s) => Value::Str(Rc::new(s[l..h].to_vec())),
-            Value::Bytes(s) | Value::CStr(s) => Value::Bytes(Rc::new(s[l..h].to_vec())),
-            Value::List(v) => Value::List(Rc::new(v[l..h].to_vec())),
-            _ => unreachable!(),
-        });
+        return Ok(slice_value(bv, l as usize..h as usize, SliceKind::Range));
     }
     match bv {
         Value::Map(m) => match m.get(iv) {
@@ -3418,6 +3422,36 @@ mod tests {
                 assert rows[1][2] == 50
                 assert rows[0][2] == 0
             }")
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_brackets_preserve_text_through_nested_ranges() {
+        run(r#"
+            fn upper(mut part: str) {
+                part = part.to_uppercase()
+            }
+            fn main() {
+                let text = "abcde"
+                upper(mut text[1..3])
+                assert text == "aBCde"
+                upper(mut text[2..][1..=1])
+                assert text == "aBCDe"
+            }"#)
+        .unwrap();
+    }
+
+    #[test]
+    fn mutable_views_of_text_still_expose_bytes() {
+        run(r#"
+            fn set(mut part: [u8]) {
+                part[0] = 90u8
+            }
+            fn main() {
+                let text = "abcd"
+                set(mut text.slice_mut(1, 3))
+                assert text == "aZcd"
+            }"#)
         .unwrap();
     }
 
