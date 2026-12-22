@@ -740,17 +740,6 @@ fn is_cmp(op: &str) -> bool {
     matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=")
 }
 
-/// Literals, `name` and arithmetic of them: an expression that takes `name`'s type from its context.
-fn lit_or(e: &Expr, name: &str) -> bool {
-    match &e.kind {
-        ExprKind::Int(_, None) | ExprKind::Float(_, None) => true,
-        ExprKind::Ident(n) => n == name,
-        ExprKind::Unary("-", x) => lit_or(x, name),
-        ExprKind::Binary(op, a, b) if is_arith(op) => lit_or(a, name) && lit_or(b, name),
-        _ => false,
-    }
-}
-
 fn mentions(e: &Expr, name: &str) -> bool {
     match &e.kind {
         ExprKind::Ident(n) => n == name,
@@ -758,10 +747,6 @@ fn mentions(e: &Expr, name: &str) -> bool {
         ExprKind::Binary(_, a, b) => mentions(a, name) || mentions(b, name),
         _ => false,
     }
-}
-
-fn bare(e: &Expr, name: &str) -> bool {
-    lit_or(e, name) && mentions(e, name)
 }
 
 fn attr_string(a: &Attr) -> Option<String> {
@@ -1162,6 +1147,20 @@ impl<'w> Fx<'w> {
         Ok(if fa.is_float() || fb.is_float() { Ty::F64 } else { Ty::Int(IntTy::I64) })
     }
 
+    fn untyped_arithmetic(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_, None) | ExprKind::Float(_, None) => true,
+            ExprKind::Ident(n) => self.find(n).is_some_and(|i| self.locals[i].ty.is_lit()),
+            ExprKind::Unary("-", x) => self.untyped_arithmetic(x),
+            ExprKind::Binary(op, a, b) if is_arith(op) => self.untyped_arithmetic(a) && self.untyped_arithmetic(b),
+            _ => false,
+        }
+    }
+
+    fn bare(&self, e: &Expr, name: &str) -> bool {
+        self.untyped_arithmetic(e) && mentions(e, name)
+    }
+
     /// The type a variable initialised by a bare literal takes, from its first use in `rest`.
     fn infer_from_uses(&mut self, name: &str, literal: &Ty, rest: &[Stmt]) -> Option<Ty> {
         // later statements are typed with their own variables declared: in a snapshot
@@ -1185,7 +1184,7 @@ impl<'w> Fx<'w> {
                         if let Some(t) = self.use_in(name, init) {
                             return Some(t);
                         }
-                        if bare(init, name) {
+                        if self.bare(init, name) {
                             if let Some(te) = ty {
                                 let ns = self.ns.clone();
                                 if let Ok(t) = self.w.resolve_type(&ns, te, init.line) {
@@ -1201,7 +1200,7 @@ impl<'w> Fx<'w> {
                         let ns = self.ns.clone();
                         let t = match (ty, init) {
                             (Some(te), _) => self.w.resolve_type(&ns, te, 0).ok(),
-                            (None, Some(e)) => self.ty(e, None).ok().map(settle),
+                            (None, Some(e)) => self.ty(e, None).ok(),
                             _ => None,
                         };
                         if let Some(t) = t {
@@ -1233,12 +1232,12 @@ impl<'w> Fx<'w> {
         match &e.kind {
             ExprKind::Binary(op, a, b) => {
                 if *op != "<<" && *op != ">>" && *op != "&&" && *op != "||" {
-                    if bare(a, name) && !self.is_literal(b) {
+                    if self.bare(a, name) && !self.is_literal(b) {
                         if let Some(t) = self.try_ty(b).and_then(|t| t.concrete()) {
                             return Some(t);
                         }
                     }
-                    if bare(b, name) && !self.is_literal(a) {
+                    if self.bare(b, name) && !self.is_literal(a) {
                         if let Some(t) = self.try_ty(a).and_then(|t| t.concrete()) {
                             return Some(t);
                         }
@@ -1248,12 +1247,12 @@ impl<'w> Fx<'w> {
             }
             ExprKind::Assign(op, l, r) => {
                 if *op != "<<=" && *op != ">>=" {
-                    if bare(r, name) {
+                    if self.bare(r, name) {
                         if let Some(t) = self.try_ty(l).and_then(|t| t.concrete()) {
                             return Some(t);
                         }
                     }
-                    if bare(l, name) && !self.is_literal(r) {
+                    if self.bare(l, name) && !self.is_literal(r) {
                         if let Some(t) = self.try_ty(r).and_then(|t| t.concrete()) {
                             return Some(t);
                         }
@@ -1262,11 +1261,12 @@ impl<'w> Fx<'w> {
                 self.use_in(name, l).or_else(|| self.use_in(name, r))
             }
             ExprKind::Index(b, i) => {
-                if bare(i, name) {
+                if self.bare(i, name) {
                     return Some(Ty::Int(IntTy::U64));
                 }
                 if let ExprKind::Range(lo, hi, _) = &i.kind {
-                    if lo.as_ref().map(|x| bare(x, name)).unwrap_or(false) || hi.as_ref().map(|x| bare(x, name)).unwrap_or(false) {
+                    if lo.as_ref().map(|x| self.bare(x, name)).unwrap_or(false) || hi.as_ref().map(|x| self.bare(x, name)).unwrap_or(false)
+                    {
                         return Some(Ty::Int(IntTy::U64));
                     }
                 }
@@ -1275,7 +1275,7 @@ impl<'w> Fx<'w> {
             ExprKind::Call(callee, args) => {
                 if let Some(ps) = self.param_types(callee) {
                     for (k, a) in args.iter().enumerate() {
-                        if bare(&a.expr, name) {
+                        if self.bare(&a.expr, name) {
                             if let Some(t) = ps.get(k) {
                                 return Some(t.clone());
                             }
@@ -1284,7 +1284,7 @@ impl<'w> Fx<'w> {
                 }
                 if let ExprKind::Field(recv, m) = &callee.kind {
                     if matches!(m.as_str(), "min" | "max" | "clamp" | "pow" | "atan2" | "hypot") {
-                        if bare(recv, name) {
+                        if self.bare(recv, name) {
                             for a in args {
                                 if let Some(t) = self.try_ty(&a.expr).and_then(|t| t.concrete()) {
                                     return Some(t);
@@ -1304,7 +1304,7 @@ impl<'w> Fx<'w> {
                 None
             }
             ExprKind::Return(Some(x)) => {
-                if bare(x, name) {
+                if self.bare(x, name) {
                     return self.ret.concrete();
                 }
                 self.use_in(name, x)
