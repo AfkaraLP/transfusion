@@ -158,6 +158,14 @@ const F_TRAP_PTR: u32 = 3;
 const F_TRAP: u32 = 4;
 const N_RUNTIME: u32 = 5;
 
+const RUNTIME_EXPORTS: [(&str, u8, u32); 5] = [
+    ("memory", 2, 0),
+    ("__wasm_call_ctors", 0, F_CTORS),
+    ("blood_alloc", 0, F_ALLOC),
+    ("blood_free", 0, F_FREE),
+    ("__blood_last_trap_ptr", 0, F_TRAP_PTR),
+];
+
 struct Sig {
     params: Vec<(String, Ty, Mode)>,
     ret: Ty,
@@ -4784,20 +4792,13 @@ impl Wasm {
             b.push(0x0b);
         }
         section(&mut out, 6, &b);
-        let mut ex: Vec<(String, u8, u32)> = vec![("memory".into(), 2, 0)];
-        ex.push(("__wasm_call_ctors".into(), 0, F_CTORS));
-        ex.push(("blood_alloc".into(), 0, F_ALLOC));
-        ex.push(("blood_free".into(), 0, F_FREE));
-        ex.push(("__blood_last_trap_ptr".into(), 0, F_TRAP_PTR));
-        for (n, i) in &self.exports {
-            ex.push((n.clone(), 0, *i));
-        }
         let mut b = vec![];
-        uleb(&mut b, ex.len() as u64);
-        for (n, k, i) in &ex {
-            name_bytes(&mut b, n);
-            b.push(*k);
-            uleb(&mut b, *i as u64);
+        uleb(&mut b, (RUNTIME_EXPORTS.len() + self.exports.len()) as u64);
+        let functions = self.exports.iter().map(|(name, i)| (name.as_str(), 0, *i));
+        for (name, kind, i) in RUNTIME_EXPORTS.into_iter().chain(functions) {
+            name_bytes(&mut b, name);
+            b.push(kind);
+            uleb(&mut b, i as u64);
         }
         section(&mut out, 7, &b);
         if !self.table.is_empty() {
@@ -4917,6 +4918,7 @@ pub fn build(prog: Rc<Program>, entry: &str) -> Result<Vec<u8>, String> {
         Some((ItemRef::Fn(_), _)) => {}
         _ => return Err(format!("no function {}", entry)),
     }
+    let mut owners: HashMap<String, &str> = RUNTIME_EXPORTS.iter().map(|(n, ..)| (n.to_string(), "the runtime")).collect();
     for (fid, f) in prog.fns.iter().enumerate() {
         if f.ns.first() != Some(&root) {
             continue;
@@ -4924,6 +4926,9 @@ pub fn build(prog: Rc<Program>, entry: &str) -> Result<Vec<u8>, String> {
         for a in &f.decl.attrs {
             if a.path.last().map(|s| s == "export").unwrap_or(false) {
                 let name = attr_string(a).unwrap_or_else(|| f.decl.name.last().cloned().unwrap_or_default());
+                if let Some(first) = owners.insert(name.clone(), &f.name) {
+                    return err(f.decl.line, format!("{}: duplicate WebAssembly export {:?}, already exported by {}", f.name, name, first));
+                }
                 let i = w.fn_ref(fid as u32);
                 w.exports.push((name, i));
             }
@@ -5295,12 +5300,40 @@ mod tests {
     use super::*;
 
     fn build_start(body: &str) -> CResult<Vec<u8>> {
+        compile_exports(&format!("\n@export(\"start\")\nfn start() -> u64 {{\n{body}\n}}"))
+    }
+
+    fn compile_exports(declarations: &str) -> CResult<Vec<u8>> {
         let mut prog = Program::new();
-        let src = format!("namespace game\n\n@export(\"start\")\nfn start() -> u64 {{\n{body}\n}}");
-        prog.load_source("main.blood", src.as_bytes(), "game");
+        let src = format!("namespace game\n{declarations}");
+        prog.load_source("exports.blood", src.as_bytes(), "game");
         prog.finish();
         assert!(prog.errors.is_empty(), "{:?}", prog.errors);
         build(Rc::new(prog), "game.start")
+    }
+
+    #[test]
+    fn wasm_exports_cannot_shadow_the_runtime() {
+        for name in ["memory", "__wasm_call_ctors", "blood_alloc", "blood_free", "__blood_last_trap_ptr"] {
+            let src = format!(r#"@export("{name}") fn start() {{}}"#);
+            let error = compile_exports(&src).expect_err("reused a runtime export");
+            assert!(error.contains("duplicate WebAssembly export") && error.contains(name), "{error}");
+        }
+    }
+
+    #[test]
+    fn wasm_export_names_are_unique_even_with_different_function_names() {
+        let src = r#"
+            @export("paint") fn start() {}
+            @export("paint") fn draw() {}
+        "#;
+        let error = compile_exports(src).expect_err("duplicate external name");
+        assert!(error.contains("paint") && error.contains("game.draw"), "{error}");
+    }
+
+    #[test]
+    fn wasm_exports_are_case_sensitive_and_allow_distinct_aliases() {
+        compile_exports(r#"@export("Memory") @export("memory_size") fn start() {}"#).unwrap();
     }
 
     #[test]
